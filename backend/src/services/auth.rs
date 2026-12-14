@@ -756,10 +756,12 @@ impl AuthService {
                         break None;
                     }
                     offset += page.len() as i64;
-                    if let Some(candidate) = page
-                        .into_iter()
-                        .find(|candidate| candidate.token == raw_token)
-                    {
+                    if let Some(candidate) = page.into_iter().find(|candidate| {
+                        crate::services::account_security::invite_token_matches(
+                            &candidate.token,
+                            &raw_token,
+                        )
+                    }) {
                         break Some(candidate);
                     }
                 }

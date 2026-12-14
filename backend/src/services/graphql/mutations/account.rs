@@ -31,6 +31,9 @@ const PUBLIC_MESSAGES: &[&str] = &[
     "This needs an administrator",
     "Account not found",
     "The credential key is not loaded, so two-factor sign-in is unavailable",
+    "Role must be 'member' or 'admin'",
+    "Maximum uses must be between 1 and 100",
+    "Expiry must be between 1 and 365 days",
 ];
 
 fn public_message(operation: &'static str, error: &anyhow::Error) -> String {
@@ -133,6 +136,38 @@ pub struct PasswordResetLinkResult {
     pub path: Option<String>,
     #[graphql(name = "expiresAt")]
     pub expires_at: Option<String>,
+}
+
+/// An invite link for an administrator to pass on. The token is shown this once.
+#[derive(Clone, SimpleObject)]
+#[graphql(name = "InviteLinkResult")]
+pub struct InviteLinkResult {
+    #[graphql(name = "success")]
+    pub success: bool,
+    #[graphql(name = "error")]
+    pub error: Option<String>,
+    /// The page to open, relative to the web app: `/register?invite=…`.
+    #[graphql(name = "path")]
+    pub path: Option<String>,
+    /// The invite code to type in manually on `/register`.
+    #[graphql(name = "token")]
+    pub token: Option<String>,
+    /// The created `InviteToken` row's id.
+    #[graphql(name = "inviteId")]
+    pub invite_id: Option<String>,
+    #[graphql(name = "expiresAt")]
+    pub expires_at: Option<String>,
+}
+
+#[derive(InputObject)]
+#[graphql(name = "CreateInviteLinkInput")]
+pub struct CreateInviteLinkInput {
+    #[graphql(name = "role")]
+    pub role: String,
+    #[graphql(name = "maxUses")]
+    pub max_uses: Option<i32>,
+    #[graphql(name = "expiresInDays")]
+    pub expires_in_days: Option<i32>,
 }
 
 #[derive(InputObject)]
@@ -406,6 +441,47 @@ impl AccountMutations {
                     success: false,
                     error: Some(public_message("auth.resetLink", &error)),
                     path: None,
+                    expires_at: None,
+                },
+            },
+        )
+    }
+
+    /// Administrators: create an invite link to share yourself. The token is shown this once.
+    #[graphql(name = "createInviteLink")]
+    async fn create_invite_link(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(name = "input")] input: CreateInviteLinkInput,
+    ) -> Result<InviteLinkResult> {
+        let admin = ctx.require_admin()?;
+        Ok(
+            match auth(ctx)?
+                .admin_create_invite(
+                    &admin.user_id,
+                    &input.role,
+                    input.max_uses,
+                    input.expires_in_days,
+                )
+                .await
+            {
+                Ok(created) => InviteLinkResult {
+                    success: true,
+                    error: None,
+                    path: Some(format!(
+                        "/register?invite={}",
+                        urlencoding::encode(&created.token)
+                    )),
+                    token: Some(created.token),
+                    invite_id: Some(created.invite_id),
+                    expires_at: created.expires_at,
+                },
+                Err(error) => InviteLinkResult {
+                    success: false,
+                    error: Some(public_message("auth.inviteLink", &error)),
+                    path: None,
+                    token: None,
+                    invite_id: None,
                     expires_at: None,
                 },
             },

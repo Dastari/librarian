@@ -13,6 +13,8 @@ const mocks = vi.hoisted(() => ({
   retry: vi.fn(),
   source: vi.fn(),
   connect: vi.fn(),
+  mediaSource: null as { url: string; isHls: boolean; duration: number; info: null } | null,
+  mediaError: null as string | null,
   audio: [] as Array<{ streamIndex: number; title: string; language: string; isDefault: boolean }>,
   subtitles: [] as Array<{ id: string; title: string; language: string; codec: string; sourceType: string }>,
 }));
@@ -29,7 +31,7 @@ vi.mock("../CastButton", () => ({ CastButton: () => null }));
 vi.mock("../useMediaSource", () => ({
   useMediaSource: (fileId: string | null, _element: unknown, _start: unknown, options: { audioStreamIndex?: number; burnSubtitleId?: string }) => {
     mocks.source(fileId, options.audioStreamIndex, options.burnSubtitleId);
-    return { source: null, loading: false, error: null, duration: 300, hls: null, retry: mocks.retry, isTransitioning: () => false };
+    return { source: mocks.mediaSource, loading: false, error: mocks.mediaError, duration: 300, hls: null, retry: mocks.retry, isTransitioning: () => false };
   },
 }));
 vi.mock("../useProgressSync", () => ({ useProgressSync: () => ({ loading: false, resumePosition: 0, report: vi.fn(), flush: vi.fn(), describe: vi.fn() }), playbackDetails: () => null }));
@@ -48,6 +50,8 @@ const item = { mediaFileId: "file-1", title: "Film", entity: { kind: "movie" as 
 describe("VideoPlayer", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.mediaSource = null;
+    mocks.mediaError = null;
     mocks.audio = [];
     mocks.subtitles = [];
   });
@@ -122,5 +126,62 @@ describe("VideoPlayer", () => {
     await renderWithProviders(<VideoPlayer item={item} onBack={vi.fn()} />);
     await userEvent.click(screen.getByRole("button", { name: "Cast to a device" }));
     expect(mocks.connect).toHaveBeenCalledTimes(1);
+  });
+
+  it("stays paused when subtitle tracks update and trigger a controller re-attach", async () => {
+    const { useState } = await import("react");
+    // jsdom has no HTMLTrackElement.track; provide a minimal TextTrack stub so Glass's writeTracks completes.
+    const originalTrack = Object.getOwnPropertyDescriptor(HTMLTrackElement.prototype, "track");
+    const tracksMap = new WeakMap<HTMLTrackElement, { mode: string; activeCues: null; addEventListener: () => void; removeEventListener: () => void }>();
+    Object.defineProperty(HTMLTrackElement.prototype, "track", {
+      configurable: true,
+      get(this: HTMLTrackElement) {
+        let track = tracksMap.get(this);
+        if (!track) {
+          track = { mode: "disabled", activeCues: null, addEventListener: () => {}, removeEventListener: () => {} };
+          tracksMap.set(this, track);
+        }
+        return track;
+      },
+    });
+    const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+    try {
+      mocks.mediaSource = { url: "/api/media/file-1/stream", isHls: false, duration: 300, info: null };
+      let triggerUpdate!: () => void;
+      function Harness() {
+        const [, setTick] = useState(0);
+        triggerUpdate = () => setTick((value) => value + 1);
+        return <VideoPlayer item={item} onBack={vi.fn()} />;
+      }
+      const { container } = await renderWithProviders(<Harness />);
+      const video = container.querySelector("video")!;
+      expect(play).toHaveBeenCalledTimes(1);
+
+      // Pause playback, then simulate a background scan adding a subtitle track (changing Glass's track signature).
+      fireEvent.pause(video);
+      play.mockClear();
+      mocks.retry.mockClear();
+      mocks.subtitles = [{ id: "sub-1", title: "English", language: "en", codec: "subrip", sourceType: "sidecar" }];
+      mocks.mediaSource = { url: "/api/media/file-1/stream", isHls: false, duration: 300, info: null };
+      await act(async () => { triggerUpdate(); });
+
+      expect(mocks.retry).toHaveBeenCalledTimes(1);
+      expect(play).not.toHaveBeenCalled();
+
+      // An explicit Retry after a stream error still resumes playback.
+      mocks.mediaError = "Stream dropped";
+      await act(async () => { triggerUpdate(); });
+      mocks.retry.mockClear();
+      await userEvent.click(await screen.findByRole("button", { name: "Retry" }));
+      expect(mocks.retry).toHaveBeenCalledTimes(1);
+      mocks.mediaError = null;
+      mocks.mediaSource = { url: "/api/media/file-1/stream", isHls: false, duration: 300, info: null };
+      await act(async () => { triggerUpdate(); });
+      expect(play).toHaveBeenCalledTimes(1);
+    } finally {
+      play.mockRestore();
+      if (originalTrack) Object.defineProperty(HTMLTrackElement.prototype, "track", originalTrack);
+      else delete (HTMLTrackElement.prototype as { track?: unknown }).track;
+    }
   });
 });

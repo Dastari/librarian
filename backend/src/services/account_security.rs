@@ -89,6 +89,8 @@ pub struct PendingSignIns {
     entries: Mutex<HashMap<String, PendingSignIn>>,
 }
 
+const INVITE_TOKEN_HASH_PREFIX: &str = "sha256:";
+
 fn token_key(token: &str) -> String {
     hex::encode(Sha256::digest(token.trim().as_bytes()))
 }
@@ -97,6 +99,42 @@ fn random_bytes<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
     rand::rng().fill_bytes(&mut bytes);
     bytes
+}
+
+/// Generate a 256-bit URL-safe invite token, returned once to the administrator who created it.
+pub fn generate_invite_token() -> String {
+    URL_SAFE_NO_PAD.encode(random_bytes::<32>())
+}
+
+/// Hash an invite token for persistence in `InviteToken.token`.
+pub fn hash_invite_token(raw: &str) -> String {
+    format!("{INVITE_TOKEN_HASH_PREFIX}{}", token_key(raw))
+}
+
+/// Check a submitted invite token against a persisted `InviteToken.token`.
+/// Empty stored values never match. Hashed tokens (`sha256:…`) compare by SHA-256;
+/// unprefixed legacy/test values compare directly.
+pub fn invite_token_matches(stored: &str, raw: &str) -> bool {
+    let raw = raw.trim();
+    if stored.is_empty() || raw.is_empty() {
+        return false;
+    }
+    if let Some(expected_hex) = stored.strip_prefix(INVITE_TOKEN_HASH_PREFIX) {
+        constant_time_eq(expected_hex.as_bytes(), token_key(raw).as_bytes())
+    } else {
+        constant_time_eq(stored.as_bytes(), raw.as_bytes())
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (left, right) in a.iter().zip(b.iter()) {
+        diff |= left ^ right;
+    }
+    diff == 0
 }
 
 impl PendingSignIns {

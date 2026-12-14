@@ -118,6 +118,25 @@ describe("Glass authentication flows", () => {
     await vi.waitFor(() => expect(establish).toHaveBeenCalledWith(user, 3600));
   });
 
+  it("extracts the invite token when someone pastes a full invite link", async () => {
+    const establish = vi.spyOn(session, "establish").mockImplementation(() => {});
+    const register = vi.fn(() => ({ data: { register: { success: true, error: null, user, tokens } } }));
+    await renderWithProviders(<RegisterForm isSetup={false} />, {
+      path: "/register",
+      routes: ["/login"],
+      mocks: [{
+        request: { query: RegisterDocument, variables: { input: { name: "Reader", email: "reader@example.com", password: "aaaaaaaaaa", inviteToken: "secret-from-link" } } },
+        result: register,
+      }],
+    });
+    await userEvent.type(screen.getByLabelText("Invite code"), "https://librarian.example/register?invite=secret-from-link");
+    await userEvent.click(screen.getByRole("button", { name: "Continue" }));
+    await fillAccount();
+    await userEvent.click(screen.getByRole("button", { name: "Create account" }));
+    await vi.waitFor(() => expect(register).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(establish).toHaveBeenCalledWith(user, 3600));
+  });
+
   it("creates the first administrator without collecting an invite", async () => {
     vi.spyOn(session, "establish").mockImplementation(() => {});
     const register = vi.fn(() => ({ data: { register: { success: true, error: null, user: { ...user, role: "admin" }, tokens } } }));

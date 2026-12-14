@@ -7,9 +7,10 @@ use anyhow::{Result, anyhow};
 use time::{Duration, OffsetDateTime};
 use tracing::{info, warn};
 
-use super::{AuthService, LoginResult, format_time, to_login_result};
+use super::{AuthService, LoginResult, Role, format_time, to_login_result};
 use crate::graphql::entities::{
-    PasswordResetToken, PasswordResetTokenWhereInput, UpdateUserInput, User,
+    CreateInviteTokenInput, InviteToken, PasswordResetToken, PasswordResetTokenWhereInput,
+    UpdateUserInput, User,
 };
 use crate::services::account_security::{
     self as security, ChallengeStage, PendingSignIn, ResetLinkStore, TOTP_FACTOR, TOTP_ISSUER,
@@ -54,6 +55,24 @@ pub struct TwoFactorEnrollment {
 impl std::fmt::Debug for TwoFactorEnrollment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("TwoFactorEnrollment([redacted])")
+    }
+}
+
+/// A newly created invite and its one-time raw token.
+#[derive(Clone)]
+pub struct CreatedInvite {
+    pub invite_id: String,
+    pub token: String,
+    pub expires_at: Option<String>,
+}
+
+impl std::fmt::Debug for CreatedInvite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatedInvite")
+            .field("invite_id", &self.invite_id)
+            .field("token", &"[redacted]")
+            .field("expires_at", &self.expires_at)
+            .finish()
     }
 }
 
@@ -508,18 +527,83 @@ impl AuthService {
         Ok(())
     }
 
-    async fn admin_and_target(&self, admin_id: &str, user_id: &str) -> Result<(User, User)> {
-        let db = self.db().await?;
-        let admin = self
-            .current_user(admin_id)
+    async fn require_admin_user(&self, admin_id: &str) -> Result<User> {
+        self.current_user(admin_id)
             .await
             .ok()
             .filter(|admin| admin.role == "admin")
-            .ok_or_else(|| anyhow!("This needs an administrator"))?;
+            .ok_or_else(|| anyhow!("This needs an administrator"))
+    }
+
+    async fn admin_and_target(&self, admin_id: &str, user_id: &str) -> Result<(User, User)> {
+        let db = self.db().await?;
+        let admin = self.require_admin_user(admin_id).await?;
         let target = User::get(db.pool(), &user_id.to_string())
             .await?
             .ok_or_else(|| anyhow!("Account not found"))?;
         Ok((admin, target))
+    }
+
+    /// Create an invite token as an administrator. Only the SHA-256 hash is persisted; the
+    /// raw token is returned once so the caller can share `/register?invite=…`.
+    pub async fn admin_create_invite(
+        &self,
+        admin_id: &str,
+        role: &str,
+        max_uses: Option<i32>,
+        expires_in_days: Option<i32>,
+    ) -> Result<CreatedInvite> {
+        let admin = self.require_admin_user(admin_id).await?;
+        let parsed_role =
+            Role::parse(role.trim()).ok_or_else(|| anyhow!("Role must be 'member' or 'admin'"))?;
+        if let Some(uses) = max_uses {
+            if !(1..=100).contains(&uses) {
+                return Err(anyhow!("Maximum uses must be between 1 and 100"));
+            }
+        }
+        let expires_at = match expires_in_days {
+            Some(days) => {
+                if !(1..=365).contains(&days) {
+                    return Err(anyhow!("Expiry must be between 1 and 365 days"));
+                }
+                Some(format_time(
+                    OffsetDateTime::now_utc() + Duration::days(i64::from(days)),
+                ))
+            }
+            None => None,
+        };
+        let raw_token = security::generate_invite_token();
+        let db = self.db().await?;
+        let invite = InviteToken::insert(
+            &db,
+            CreateInviteTokenInput {
+                token: security::hash_invite_token(&raw_token),
+                created_by: admin.id.clone(),
+                library_ids: Vec::new(),
+                role: parsed_role.as_str().to_string(),
+                access_level: "full".to_string(),
+                expires_at: expires_at.clone(),
+                max_uses,
+                use_count: 0,
+                apply_restrictions: false,
+                restrictions_template: None,
+                is_active: true,
+            },
+        )
+        .await?;
+        info!(
+            admin = %admin.username,
+            invite_id = %invite.id,
+            role = %invite.role,
+            max_uses = ?invite.max_uses,
+            "Administrator '{}' created an invite link",
+            admin.username
+        );
+        Ok(CreatedInvite {
+            invite_id: invite.id,
+            token: raw_token,
+            expires_at: invite.expires_at,
+        })
     }
 
     /// Account recovery: an administrator turns someone's two-factor sign-in off. Logged.

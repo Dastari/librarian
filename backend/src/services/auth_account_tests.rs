@@ -520,3 +520,101 @@ async fn changing_your_password_needs_the_current_one_and_reissues_this_session(
         .unwrap();
     assert!(reload(&f, &f.member.id).await.password_changed_at.is_some());
 }
+
+#[tokio::test]
+async fn admin_invite_link_hashes_token_and_redeems_through_register() {
+    let f = fixture().await;
+    assert!(
+        f.auth
+            .admin_create_invite(&f.member.id, "member", Some(1), Some(7))
+            .await
+            .is_err(),
+        "members cannot create invite links"
+    );
+    assert!(
+        f.auth
+            .admin_create_invite(&f.admin.id, "superuser", Some(1), Some(7))
+            .await
+            .is_err()
+    );
+    assert!(
+        f.auth
+            .admin_create_invite(&f.admin.id, "member", Some(0), Some(7))
+            .await
+            .is_err()
+    );
+    assert!(
+        f.auth
+            .admin_create_invite(&f.admin.id, "member", Some(1), Some(0))
+            .await
+            .is_err()
+    );
+
+    let created = f
+        .auth
+        .admin_create_invite(&f.admin.id, "admin", Some(1), Some(7))
+        .await
+        .unwrap();
+    assert!(!created.token.is_empty());
+    assert!(created.expires_at.is_some());
+    assert!(
+        !format!("{created:?}").contains(&created.token),
+        "raw token is redacted from Debug"
+    );
+
+    let stored = crate::graphql::entities::InviteToken::get(f.db.pool(), &created.invite_id)
+        .await
+        .unwrap()
+        .expect("invite row persisted");
+    assert_ne!(
+        stored.token, created.token,
+        "raw invite token must not be stored in plaintext"
+    );
+    assert!(stored.token.starts_with("sha256:"));
+
+    // Passing the row's UUID id instead of the token must fail.
+    assert!(
+        f.auth
+            .register(RegisterInput {
+                email: "wrong@example.test".into(),
+                name: "Wrong".into(),
+                password: PASSWORD.into(),
+                invite_token: Some(stored.id.clone()),
+            })
+            .await
+            .is_err()
+    );
+
+    // Passing the returned token redeems the invite, assigns its role, and exhausts max_uses=1.
+    let registered = f
+        .auth
+        .register(RegisterInput {
+            email: "invited@example.test".into(),
+            name: "Invited".into(),
+            password: PASSWORD.into(),
+            invite_token: Some(created.token.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(registered.user.role, "admin");
+
+    let exhausted = crate::graphql::entities::InviteToken::get(f.db.pool(), &created.invite_id)
+        .await
+        .unwrap()
+        .expect("invite row still exists");
+    assert_eq!(exhausted.use_count, 1);
+    assert!(!exhausted.is_active);
+
+    assert!(
+        f.auth
+            .register(RegisterInput {
+                email: "second@example.test".into(),
+                name: "Second".into(),
+                password: PASSWORD.into(),
+                invite_token: Some(created.token),
+            })
+            .await
+            .is_err(),
+        "exhausted invite cannot be reused"
+    );
+}

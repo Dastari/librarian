@@ -2374,6 +2374,12 @@ input CreateIdentifiedItemInput {
 	addsCount: Int
 }
 
+input CreateInviteLinkInput {
+	role: String!
+	maxUses: Int
+	expiresInDays: Int
+}
+
 input CreateInviteTokenInput {
 	createdBy: String!
 	libraryIds: JSON!
@@ -4661,6 +4667,27 @@ input IntFilter {
 	inList: [Int!]
 	notIn: [Int!]
 	isNull: Boolean
+}
+
+"""
+An invite link for an administrator to pass on. The token is shown this once.
+"""
+type InviteLinkResult {
+	success: Boolean!
+	error: String
+	"""
+	The page to open, relative to the web app: `/register?invite=…`.
+	"""
+	path: String
+	"""
+	The invite code to type in manually on `/register`.
+	"""
+	token: String
+	"""
+	The created `InviteToken` row's id.
+	"""
+	inviteId: String
+	expiresAt: String
 }
 
 """
@@ -7152,6 +7179,10 @@ type Mutation {
 	It replaces any earlier link.
 	"""
 	createPasswordResetLink(userId: String!): PasswordResetLinkResult!
+	"""
+	Administrators: create an invite link to share yourself. The token is shown this once.
+	"""
+	createInviteLink(input: CreateInviteLinkInput!): InviteLinkResult!
 	"""
 	Create a new #struct_name_str
 	Create one Library records

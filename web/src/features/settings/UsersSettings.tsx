@@ -1,12 +1,13 @@
 import { LoadedDataTable } from "@/components/ui/LoadedDataTable";
-import { copyText } from "glass-ux/copy-button";
+import { CopyButton, copyText } from "glass-ux/copy-button";
 import { useMutation } from "@apollo/client/react";
+import { Surface } from "glass-ux/surface";
 import { toast } from "glass-ux/toast";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { defineActions } from "glass-ux/actions";
 import { Badge } from "glass-ux/badge";
 import { createDataTableColumns, RelativeTime, TextCell } from "glass-ux/data-table";
-import { IconCopy, IconPlus, IconTrash } from "glass-ux/icons";
+import { IconPlus, IconTrash } from "glass-ux/icons";
 import { MeterCell } from "glass-ux/meter-cell";
 import { useCallback, useMemo, useState } from "react";
 import { useForm } from "react-hook-form";
@@ -14,16 +15,15 @@ import { z } from "zod";
 
 import { Button, Dialog, FieldGroup, FormNumberField, FormSelectField } from "@/components/ui";
 import {
-  EntityInviteTokenCreateDocument,
+  CreateInviteLinkDocument,
   EntityInviteTokenDeleteDocument,
   EntityInviteTokenListDocument,
   EntityUserListDocument,
-  EntityLibraryListDocument,
   type InviteTokenFieldsFragment,
   type UserFieldsFragment,
 } from "@/graphql/generated/graphql";
 import { useSession } from "@/lib/auth/useSession";
-import { parseTimestamp } from "@/lib/format";
+import { formatDateTime, parseTimestamp } from "@/lib/format";
 import { assertSuccess, errorMessage } from "@/lib/graphql/errors";
 
 import { TableBulkActions } from "@/components/ui/TableBulkActions";
@@ -36,7 +36,7 @@ import { SettingsLoadError } from "./SettingsLoadError";
 import { SettingsPage, SettingsSection } from "./SettingsSection";
 import { useSettingsConnection } from "./useSettingsConnection";
 
-const inviteSchema = z.object({ role: z.enum(["member", "admin"]), accessLevel: z.string(), maxUses: z.number().int().min(1).max(100), expiresInDays: z.number().int().min(1).max(365) });
+const inviteSchema = z.object({ role: z.enum(["member", "admin"]), maxUses: z.number().int().min(1).max(100), expiresInDays: z.number().int().min(1).max(365) });
 type InviteValues = z.infer<typeof inviteSchema>;
 
 const userColumn = createDataTableColumns<UserFieldsFragment>();
@@ -55,29 +55,32 @@ export function UsersSettings() {
   const { user: me } = useSession();
   const users = useSettingsConnection(EntityUserListDocument, { orderBy: [{ username: "ASC" }] }, (data) => data.users);
   const invites = useSettingsConnection(EntityInviteTokenListDocument, { where: { isActive: { eq: true } }, orderBy: [{ createdAt: "DESC" }] }, (data) => data.inviteTokens);
-  const libraries = useSettingsConnection(EntityLibraryListDocument, { orderBy: [{ name: "ASC" }] }, (data) => data.libraries);
   const userRows = users.rows;
   const inviteRows = invites.rows;
 
-  const [createInvite, { loading: creatingInvite }] = useMutation(EntityInviteTokenCreateDocument);
+  const [createInvite, { loading: creatingInvite }] = useMutation(CreateInviteLinkDocument);
   const [deleteInvite] = useMutation(EntityInviteTokenDeleteDocument);
   const [inviting, setInviting] = useState(false);
-  const inviteForm = useForm<InviteValues>({ resolver: zodResolver(inviteSchema), defaultValues: { role: "member", accessLevel: "full", maxUses: 1, expiresInDays: 7 } });
+  const [createdInvite, setCreatedInvite] = useState<{ url: string; expiresAt: string | null } | null>(null);
+  const inviteForm = useForm<InviteValues>({ resolver: zodResolver(inviteSchema), defaultValues: { role: "member", maxUses: 1, expiresInDays: 7 } });
 
-  const inviteLink = (token: InviteTokenFieldsFragment) => `${window.location.origin}/register?invite=${encodeURIComponent(token.id)}`;
-  const copy = async (token: InviteTokenFieldsFragment) => {
-    await copyText(inviteLink(token));
-    toast.success("Invite link copied");
+  const handleInviteDialogChange = (open: boolean) => {
+    setInviting(open);
+    if (!open) {
+      setCreatedInvite(null);
+      inviteForm.reset();
+    }
   };
 
   const submitInvite = inviteForm.handleSubmit(async (values) => {
-    if (!me || libraries.loading || libraries.error) return;
+    if (!me) return;
     try {
-      const expiresAt = new Date(Date.now() + values.expiresInDays * 86400_000).toISOString();
-      const { data } = await createInvite({ variables: { input: { createdBy: me.id, libraryIds: libraries.rows.map((library) => library.id), role: values.role, accessLevel: values.accessLevel, maxUses: values.maxUses, useCount: 0, applyRestrictions: false, isActive: true, expiresAt } } });
-      const token = assertSuccess(data?.createInviteToken, "Could not create invite").inviteToken;
-      if (token) await copy(token);
-      setInviting(false);
+      const { data } = await createInvite({ variables: { input: { role: values.role, maxUses: values.maxUses, expiresInDays: values.expiresInDays } } });
+      const result = assertSuccess(data?.createInviteLink, "Could not create invite");
+      if (!result.path) throw new Error("Could not create invite");
+      const url = `${window.location.origin}${result.path}`;
+      setCreatedInvite({ url, expiresAt: result.expiresAt ?? null });
+      void copyText(url).then(() => toast.success("Invite link copied"), () => undefined);
       void invites.refetch();
     } catch (error) {
       toast.danger(errorMessage(error));
@@ -104,7 +107,6 @@ export function UsersSettings() {
 
   const refreshInvites = invites.refetch;
   const inviteActions = useMemo(() => defineActions<InviteTokenFieldsFragment>("invite", [
-    { id: "copy", label: (rows) => rows.length === 1 ? "Copy link" : "Copy invite links", icon: IconCopy, group: "open", priority: 1, bulk: true, run: (rows) => copyText(rows.map(inviteLink).join("\n")), successMessage: (rows) => rows.length === 1 ? "Invite link copied" : "Invite links copied" },
     {
       id: "revoke", label: (rows) => rows.length === 1 ? "Revoke" : `Revoke ${rows.length} invites`, icon: IconTrash, group: "danger", bulk: true,
       confirm: (rows) => ({ title: rows.length === 1 ? "Revoke this invite?" : `Revoke ${rows.length} invites?`, body: "The links stop working immediately. Accounts already created with them are kept.", confirmLabel: "Revoke", tone: "danger" }),
@@ -115,11 +117,11 @@ export function UsersSettings() {
 
   return (
     <SettingsPage>
-      <SettingsSection title="Users" actions={<Button size="sm" variant="primary" onPress={() => setInviting(true)}><IconPlus /> Invite</Button>}>
+      <SettingsSection title="Users" actions={<Button size="sm" variant="primary" onPress={() => handleInviteDialogChange(true)}><IconPlus /> Invite</Button>}>
         <SettingsLoadError error={users.error} retry={users.refetch} hasRows={userRows.length > 0} />
         <LoadedDataTable<UserFieldsFragment> complete={!users.loading && !users.error} height="auto" selectable queryKey={me?.id} id={`librarian.${me?.id ?? "session"}.settings.users`} label="Users" columns={userColumns} defaultHiddenColumns={["twoFactor"]} rows={userRows} getRowId={(user) => user.id} getRowLabel={(user) => user.displayName ?? user.username} loading={users.loading && userRows.length === 0} actions={userActions} renderBulkActions={(rows) => <TableBulkActions set={userActions} rows={rows} noun={{ one: "user", other: "users" }} />} onRowOpen={(user) => openUser(user)} rowOpen="click" noun={{ one: "user", other: "users" }} emptyMessage="No users" />
       </SettingsSection>
-      <SettingsSection title="Open invites" description="Share a link; it stops working after the last use or when it expires.">
+      <SettingsSection title="Open invites" description="Active invites that can still be used. Links are shown only once when created; revoke an invite if a link was lost.">
         <SettingsLoadError error={invites.error} retry={invites.refetch} hasRows={inviteRows.length > 0} />
         <LoadedDataTable<InviteTokenFieldsFragment> complete={!invites.loading && !invites.error} height="auto" selectable queryKey={me?.id} id={`librarian.${me?.id ?? "session"}.settings.invites`} label="Open invites" columns={inviteColumns} rows={inviteRows} getRowId={(token) => token.id} getRowLabel={(token) => `Invite ${token.id}`} loading={invites.loading && inviteRows.length === 0} actions={inviteActions} renderBulkActions={(rows) => <TableBulkActions set={inviteActions} rows={rows} noun={{ one: "invite", other: "invites" }} />} noun={{ one: "invite", other: "invites" }} emptyMessage="No open invites" />
       </SettingsSection>
@@ -135,16 +137,39 @@ export function UsersSettings() {
           onChanged={refreshAfterChange}
         />
       ) : null}
-      <Dialog isOpen={inviting} onOpenChange={setInviting} title="Invite someone" size="sm" footer={<><Button variant="ghost" onPress={() => setInviting(false)}>Cancel</Button><Button variant="primary" onPress={() => void submitInvite()} isPending={creatingInvite} isDisabled={libraries.loading || Boolean(libraries.error)}>Create and copy link</Button></>}>
-        <SettingsLoadError error={libraries.error} retry={libraries.refetch} />
-        <form onSubmit={submitInvite} noValidate>
-          <FieldGroup>
-            <FormSelectField control={inviteForm.control} name="role" label="Role" options={[{ key: "member", label: "Member", description: "Browse and play" }, { key: "admin", label: "Admin", description: "Manage libraries, sources and users" }]} />
-            <FormSelectField control={inviteForm.control} name="accessLevel" label="Library access" options={[{ key: "full", label: "All libraries" }, { key: "restricted", label: "Restricted" }]} />
-            <FormNumberField control={inviteForm.control} name="maxUses" label="Maximum uses" min={1} max={100} suffix="uses" />
-            <FormNumberField control={inviteForm.control} name="expiresInDays" label="Expires in" min={1} max={365} suffix="days" />
-          </FieldGroup>
-        </form>
+      <Dialog
+        isOpen={inviting}
+        onOpenChange={handleInviteDialogChange}
+        title="Invite someone"
+        size="sm"
+        footer={createdInvite ? (
+          <Button variant="primary" onPress={() => handleInviteDialogChange(false)}>Done</Button>
+        ) : (
+          <>
+            <Button variant="ghost" onPress={() => handleInviteDialogChange(false)}>Cancel</Button>
+            <Button variant="primary" onPress={() => void submitInvite()} isPending={creatingInvite}>Create link</Button>
+          </>
+        )}
+      >
+        {createdInvite ? (
+          <div className="flex min-w-0 flex-col gap-3">
+            <p className="text-body-sm text-muted">
+              Share this link yourself — it is only shown once{createdInvite.expiresAt ? ` and expires ${formatDateTime(createdInvite.expiresAt)}` : ""}.
+            </p>
+            <Surface material="inset" padding="tile" radius="tile" className="flex min-w-0 items-center gap-2">
+              <code className="min-w-0 flex-1 font-mono text-body-sm [overflow-wrap:anywhere]">{createdInvite.url}</code>
+              <CopyButton value={createdInvite.url} label="Copy link" />
+            </Surface>
+          </div>
+        ) : (
+          <form onSubmit={submitInvite} noValidate>
+            <FieldGroup>
+              <FormSelectField control={inviteForm.control} name="role" label="Role" options={[{ key: "member", label: "Member", description: "Browse and play" }, { key: "admin", label: "Admin", description: "Manage libraries, sources and users" }]} />
+              <FormNumberField control={inviteForm.control} name="maxUses" label="Maximum uses" min={1} max={100} suffix="uses" />
+              <FormNumberField control={inviteForm.control} name="expiresInDays" label="Expires in" min={1} max={365} suffix="days" />
+            </FieldGroup>
+          </form>
+        )}
       </Dialog>
     </SettingsPage>
   );

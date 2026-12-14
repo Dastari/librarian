@@ -656,3 +656,74 @@ fn unauthenticated_requests_are_rejected_by_the_policy_layer() {
         app.shutdown().await;
     });
 }
+
+#[test]
+fn admin_create_invite_link_works_end_to_end_through_register() {
+    common::run_app_test(|| async {
+        let app = TestApp::start().await;
+        let mut admin = app.admin_client().await;
+
+        const CREATE_INVITE: &str = "mutation CreateInviteLink($input: CreateInviteLinkInput!) {
+            createInviteLink(input: $input) {
+                success
+                error
+                path
+                token
+                inviteId
+                expiresAt
+            }
+        }";
+
+        let created = admin
+            .query(
+                CREATE_INVITE,
+                json!({ "input": { "role": "member", "maxUses": 1, "expiresInDays": 7 } }),
+            )
+            .await;
+        let payload = &created["createInviteLink"];
+        assert_eq!(payload["success"], true, "{created}");
+        let token = payload["token"].as_str().expect("one-time token");
+        let path = payload["path"].as_str().expect("invite path");
+        let invite_id = payload["inviteId"].as_str().expect("invite id");
+        assert!(path.starts_with("/register?invite="));
+        assert!(path.contains(token));
+        assert!(payload["expiresAt"].as_str().is_some());
+
+        // Using the row id instead of the secret token must be rejected.
+        let mut wrong = app.client();
+        let bad = wrong
+            .query(
+                REGISTER_MUTATION,
+                json!({ "input": { "email": "bad@example.test", "name": "Bad",
+                                   "password": DEFAULT_PASSWORD, "inviteToken": invite_id } }),
+            )
+            .await;
+        assert_eq!(bad["register"]["success"], false);
+
+        // Using the generated token creates the member account and consumes the invite.
+        let mut member = app.client();
+        let registered = member
+            .query(
+                REGISTER_MUTATION,
+                json!({ "input": { "email": "invited-via-link@example.test", "name": "Invited",
+                                   "password": DEFAULT_PASSWORD, "inviteToken": token } }),
+            )
+            .await;
+        assert_eq!(registered["register"]["success"], true, "{registered}");
+        assert_eq!(registered["register"]["user"]["role"], "member");
+
+        // A member cannot mint invite links.
+        let forbidden = member
+            .post(
+                CREATE_INVITE,
+                json!({ "input": { "role": "member", "maxUses": 1, "expiresInDays": 7 } }),
+            )
+            .await;
+        assert!(
+            !forbidden.errors().is_empty(),
+            "non-admins must not be allowed to call createInviteLink"
+        );
+
+        app.shutdown().await;
+    });
+}

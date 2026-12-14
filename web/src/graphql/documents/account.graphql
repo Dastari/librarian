@@ -102,6 +102,17 @@ mutation CreatePasswordResetLink($userId: String!) {
   }
 }
 
+mutation CreateInviteLink($input: CreateInviteLinkInput!) {
+  createInviteLink(input: $input) {
+    success
+    error
+    path
+    token
+    inviteId
+    expiresAt
+  }
+}
+
 query GenreChoices {
   genreChoices {
     genre

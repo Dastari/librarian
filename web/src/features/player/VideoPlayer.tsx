@@ -89,6 +89,8 @@ export function VideoPlayer({ item, onBack, onEnded, nextLabel, onNext, mini = f
     },
   });
   const media = useMediaSource(progress.loading ? null : item.mediaFileId, element, progress.resumePosition, { audioStreamIndex: selectedAudio, burnSubtitleId: burned });
+  const mediaErrorRef = useRef<string | null>(null);
+  mediaErrorRef.current = media.error;
   const { describe } = progress;
   useEffect(() => { describe(playbackDetails(media.source)); }, [describe, media.source]);
   const cast = useCastAdapter(item.mediaFileId);
@@ -166,19 +168,22 @@ export function VideoPlayer({ item, onBack, onEnded, nextLabel, onNext, mini = f
     setFindOpen(true);
   };
 
-  // The player hands over its element here; a second call is its Retry button.
+  // The player hands over its element here; later calls happen on Retry or when tracks change.
   const attach = useCallback<MediaAttach>((node, context) => {
+    const wasAttached = attached.current;
     element.current = node;
     stream.current = context;
     setVideo(node);
-    if (attached.current) {
-      playIntent.current = true;
+    if (wasAttached) {
+      // Only force playIntent back on when retrying an error; background track refreshes
+      // (e.g. a library scan updating subtitles) must not resume a paused player.
+      if (mediaErrorRef.current) playIntent.current = true;
       media.retry();
     }
     attached.current = true;
     // Shortcuts work while focus is inside the player, without holding the controls open.
     node.tabIndex = -1;
-    if (!miniRef.current) node.focus({ preventScroll: true });
+    if (!wasAttached && !miniRef.current) node.focus({ preventScroll: true });
     // `media.retry` is stable; the source hook owns everything else.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -298,7 +303,11 @@ export function VideoPlayer({ item, onBack, onEnded, nextLabel, onNext, mini = f
       // that was playing carries on silently; its volume control brings the sound back.
       if (miniRef.current && error instanceof DOMException && error.name === "NotAllowedError") {
         video.muted = true;
-        void video.play().catch(() => undefined);
+        void video.play().catch(() => { playIntent.current = false; });
+        return;
+      }
+      if (error instanceof DOMException && error.name === "NotAllowedError") {
+        playIntent.current = false;
       }
     });
   }, [media.source, video]);

@@ -22,5 +22,5 @@ export const Route = createFileRoute("/_auth/register")({
 function RegisterPage() {
   const { needsSetup } = Route.useLoaderData();
   const { invite } = Route.useSearch();
-  return <RegisterForm isSetup={needsSetup} inviteToken={invite} />;
+  return <RegisterForm key={invite ?? ""} isSetup={needsSetup} inviteToken={invite} />;
 }

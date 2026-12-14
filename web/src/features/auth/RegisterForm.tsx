@@ -16,18 +16,32 @@ interface RegisterFormProps {
   inviteToken?: string;
 }
 
+/** Accepts either a raw invite code or a full `/register?invite=…` link. */
+export function extractInviteToken(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed, "http://localhost");
+    const fromQuery = parsed.searchParams.get("invite")?.trim();
+    if (fromQuery) return fromQuery;
+  } catch {
+    // Plain code, not a URL.
+  }
+  return trimmed;
+}
+
 export function RegisterForm({ isSetup, inviteToken }: RegisterFormProps) {
   const navigate = useNavigate();
   const [register] = useMutation(RegisterDocument);
   const [pending, setPending] = useState(false);
-  const [code, setCode] = useState(inviteToken ?? "");
-  const [ready, setReady] = useState(isSetup || Boolean(inviteToken?.trim()));
+  const [code, setCode] = useState(() => extractInviteToken(inviteToken ?? ""));
+  const [ready, setReady] = useState(isSetup || Boolean(extractInviteToken(inviteToken ?? "")));
 
   // LoginFlow owns the account fields. Invite collection is a host-owned step because
   // the public sign-up contract has no arbitrary-field slot.
   if (!ready) {
     return (
-      <form onSubmit={(event) => { event.preventDefault(); setCode(code.trim()); setReady(true); }} className="flex flex-col gap-5">
+      <form onSubmit={(event) => { event.preventDefault(); setCode(extractInviteToken(code)); setReady(true); }} className="flex flex-col gap-5">
         <h1 className="text-display-md text-foreground">Create your account</h1>
         <Field label="Invite code">
           <Input value={code} onValueChange={setCode} autoFocus autoComplete="off" className="font-mono" />
@@ -58,7 +72,7 @@ export function RegisterForm({ isSetup, inviteToken }: RegisterFormProps) {
         if (name.length > 80) return { status: "error", field: "name", message: "Use at most 80 characters" };
         setPending(true);
         try {
-          const { data } = await register({ variables: { input: { name, email: values.email ?? "", password: values.password, inviteToken: isSetup ? null : code.trim() || null } } });
+          const { data } = await register({ variables: { input: { name, email: values.email ?? "", password: values.password, inviteToken: isSetup ? null : extractInviteToken(code) || null } } });
           const payload = data?.register;
           if (!payload?.success || !payload.user || !payload.tokens) {
             return { status: "error", message: payload?.error ?? "Couldn't create the account" };
