@@ -1,0 +1,63 @@
+# Offline full backup with the installed binary: `librarian backup create` in BACKUP_PATH.
+#
+# Starting this unit stops librarian.service first (Conflicts=), so nothing writes to the database
+# while the backup is taken. It does not start the server again: librarian-release upgrade does,
+# and by hand it is `systemctl start librarian`.
+#
+# The sandbox is identical to librarian.service; deploy/tests/test_deploy.py checks that.
+
+[Unit]
+Description=Librarian offline backup
+Documentation=https://github.com/Dastari/librarian/blob/main/docs/deployment-systemd.md
+Conflicts=librarian.service
+After=librarian.service
+
+[Service]
+Type=oneshot
+User=librarian
+Group=librarian
+ExecStart=/opt/librarian/current/librarian backup create
+WorkingDirectory=/var/lib/librarian
+
+EnvironmentFile=/etc/librarian/librarian.env
+Environment=LIBRARIAN_HEADLESS=1
+LoadCredential=source-credential-key:/etc/librarian/credentials/source-credential-key
+# $CREDENTIALS_DIRECTORY; spelled out because the %d specifier needs systemd 250 or later.
+Environment=LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE=/run/credentials/%n/source-credential-key
+
+TimeoutStartSec=2h
+LimitNOFILE=65536
+
+StateDirectory=librarian
+StateDirectoryMode=0750
+CacheDirectory=librarian
+CacheDirectoryMode=0750
+UMask=0027
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SecureBits=noroot-locked
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

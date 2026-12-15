@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# Read-only smoke checks for a Librarian service: health, the systemd unit, transcoding and NAS paths.
+#
+#   librarian-smoke [--url http://127.0.0.1:3000] [--unit librarian.service | --no-unit]
+#                   [--ffmpeg ffmpeg] [--no-transcode]
+#                   [--nas /mnt/nas/media]... [--require-mount] [--nas-write-probe]
+#
+# Run it as the service user to test that user's access, e.g.
+#   sudo -u librarian librarian-smoke --nas /mnt/nas/media
+#
+# Nothing is changed unless --nas-write-probe is given, which creates and removes one empty
+# hidden file in each --nas path. The transcode check writes only into a private temporary folder.
+# Exit status: 0 when every check passes, 1 when any fails.
+set -uo pipefail
+
+url=http://127.0.0.1:3000
+unit=librarian.service
+ffmpeg_bin=${FFMPEG_PATH:-ffmpeg}
+transcode=true
+require_mount=false
+write_probe=false
+nas_paths=()
+systemctl_cmd=${SYSTEMCTL:-systemctl}
+
+while (($#)); do
+  case $1 in
+    --url) url=${2:?--url needs a value}; shift 2 ;;
+    --unit) unit=${2:?--unit needs a value}; shift 2 ;;
+    --no-unit) unit=""; shift ;;
+    --ffmpeg) ffmpeg_bin=${2:?--ffmpeg needs a value}; shift 2 ;;
+    --no-transcode) transcode=false; shift ;;
+    --nas) nas_paths+=("${2:?--nas needs a path}"); shift 2 ;;
+    --require-mount) require_mount=true; shift ;;
+    --nas-write-probe) write_probe=true; shift ;;
+    -h | --help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "librarian-smoke: unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+url=${url%/}
+
+failures=0
+pass() { echo "PASS  $*"; }
+fail() { echo "FAIL  $*"; failures=$((failures + 1)); }
+info() { echo "INFO  $*"; }
+
+# --- Service health ---------------------------------------------------------------------------
+if body=$(curl -fsS --max-time 10 "$url/healthz" 2>&1); then
+  if [[ "$body" == *'"status":"healthy"'* ]]; then
+    version=$(sed -n 's/.*"version":"\([^"]*\)".*/\1/p' <<<"$body")
+    pass "health: $url/healthz is healthy (version ${version:-unknown})"
+  else
+    fail "health: $url/healthz answered without status healthy: $body"
+  fi
+else
+  fail "health: $url/healthz is unreachable: $body"
+fi
+if body=$(curl -fsS --max-time 10 "$url/readyz" 2>&1) && [[ "$body" == *'"ready":true'* ]]; then
+  pass "health: $url/readyz is ready"
+else
+  fail "health: $url/readyz is not ready: $body"
+fi
+
+# --- systemd unit -----------------------------------------------------------------------------
+if [[ -n "$unit" ]]; then
+  if ! command -v "$systemctl_cmd" >/dev/null 2>&1; then
+    fail "unit: $systemctl_cmd is not available (use --no-unit when not under systemd)"
+  else
+    enabled=$("$systemctl_cmd" is-enabled "$unit" 2>/dev/null)
+    [[ "$enabled" == enabled ]] && pass "unit: $unit starts at boot" || fail "unit: $unit is '$enabled', not enabled (systemctl enable $unit)"
+    active=$("$systemctl_cmd" is-active "$unit" 2>/dev/null)
+    [[ "$active" == active ]] && pass "unit: $unit is active" || fail "unit: $unit is '$active'"
+    user=$("$systemctl_cmd" show -p User --value "$unit" 2>/dev/null)
+    if [[ -n "$user" && "$user" != root && "$user" != 0 ]]; then
+      pass "unit: runs as '$user', not root"
+    else
+      fail "unit: runs as '${user:-root}'; it must run as the dedicated librarian user"
+    fi
+    restart=$("$systemctl_cmd" show -p Restart --value "$unit" 2>/dev/null)
+    [[ "$restart" == on-failure || "$restart" == always ]] && pass "unit: Restart=$restart" || fail "unit: Restart=${restart:-unset}; crashes would not be recovered"
+    restarts=$("$systemctl_cmd" show -p NRestarts --value "$unit" 2>/dev/null)
+    info "unit: restarted ${restarts:-?} time(s) since it was last started by hand"
+  fi
+fi
+
+# --- Transcoding ------------------------------------------------------------------------------
+if $transcode; then
+  ffprobe_bin=$(dirname -- "$(command -v "$ffmpeg_bin" 2>/dev/null || echo "$ffmpeg_bin")")/ffprobe
+  [[ -x "$ffprobe_bin" ]] || ffprobe_bin=ffprobe
+  if ! command -v "$ffmpeg_bin" >/dev/null 2>&1; then
+    fail "transcode: $ffmpeg_bin not found (install ffmpeg or set FFMPEG_PATH)"
+  elif ! command -v "$ffprobe_bin" >/dev/null 2>&1; then
+    fail "transcode: ffprobe not found beside $ffmpeg_bin or on PATH"
+  else
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    # Two seconds of generated video and audio to H.264/AAC HLS, as the player's transcodes are.
+    if timeout 60 "$ffmpeg_bin" -hide_banner -loglevel error -nostdin \
+      -f lavfi -i testsrc2=size=640x360:rate=25 -f lavfi -i sine=frequency=440:sample_rate=48000 \
+      -t 2 -c:v libx264 -preset veryfast -pix_fmt yuv420p -c:a aac -b:a 128k \
+      -f hls -hls_time 1 -hls_playlist_type vod "$work/index.m3u8" >"$work/ffmpeg.log" 2>&1; then
+      duration=$("$ffprobe_bin" -v error -show_entries format=duration -of default=nw=1:nk=1 "$work/index.m3u8" 2>/dev/null)
+      if [[ -n "$duration" ]] && awk -v d="$duration" 'BEGIN { exit !(d >= 1.5) }'; then
+        pass "transcode: $ffmpeg_bin encoded H.264/AAC HLS (${duration}s)"
+      else
+        fail "transcode: the HLS output could not be probed (duration '${duration}')"
+      fi
+    else
+      fail "transcode: $ffmpeg_bin could not encode H.264/AAC HLS: $(tail -n 3 "$work/ffmpeg.log" | tr '\n' ' ')"
+    fi
+  fi
+fi
+
+# --- NAS / media paths ------------------------------------------------------------------------
+for path in "${nas_paths[@]}"; do
+  if [[ ! -d "$path" ]]; then
+    fail "nas: $path is not a directory this user can see"
+    continue
+  fi
+  if command -v findmnt >/dev/null 2>&1 && source=$(findmnt -n -o SOURCE,FSTYPE --target "$path" 2>/dev/null | head -n1) &&
+    [[ "$(findmnt -n -o TARGET --target "$path" 2>/dev/null | head -n1)" != / ]]; then
+    pass "nas: $path is on a mount ($source)"
+  elif $require_mount; then
+    fail "nas: $path is not on a mount of its own; an absent share would look like an empty library"
+  else
+    info "nas: $path is on the root filesystem (use --require-mount for a NAS path)"
+  fi
+  if listing=$(timeout 20 ls -A -- "$path" 2>&1); then
+    count=$(grep -c . <<<"$listing")
+    pass "nas: $path is readable ($count entries)"
+  else
+    fail "nas: $path cannot be listed: $listing"
+  fi
+  if $write_probe; then
+    probe="$path/.librarian-smoke-$$"
+    if timeout 20 sh -c ': > "$1" && rm -f -- "$1"' _ "$probe" 2>/dev/null; then
+      pass "nas: $path is writable (probe file created and removed)"
+    else
+      rm -f -- "$probe" 2>/dev/null
+      fail "nas: $path is not writable by $(id -un)"
+    fi
+  fi
+done
+
+if ((failures)); then
+  echo "librarian-smoke: $failures check(s) failed"
+  exit 1
+fi
+echo "librarian-smoke: all checks passed"

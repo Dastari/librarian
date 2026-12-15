@@ -12,7 +12,7 @@ Librarian is a local‑first media library that downloads, organizes, and stream
 ## How It Runs
 - Distributed as a **single binary** with the frontend bundled inside
 - Runs in server mode on Linux, macOS, and Windows
-- Linux/NAS friendly; service-manager packaging is deployment-specific
+- Linux/NAS friendly; a hardened systemd service with upgrade, rollback and smoke checks is in `deploy/` ([docs/deployment-systemd.md](docs/deployment-systemd.md))
 - No nginx required
 
 Usenet/NNTP acquisition, first-party AirPlay control, DLNA playback, automated archive extraction,
