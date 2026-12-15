@@ -207,6 +207,8 @@ impl TestApp {
             downloads_path: path_string(&root.join("downloads")),
             cache_path: path_string(&root.join("cache")),
             ffmpeg_path: None,
+            transcode_hw_accel: None,
+            transcode_hw_device: None,
             session_path: path_string(&root.join("session")),
             storage_backend: "local".to_string(),
             storage_path: path_string(&root.join("storage")),

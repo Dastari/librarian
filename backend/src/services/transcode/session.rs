@@ -14,6 +14,8 @@ use tokio::process::Child;
 use tokio::sync::RwLock;
 use tracing::warn;
 
+use super::hwaccel::{HwAccel, VideoEncoder};
+
 /// Which `ffmpeg` invocation produced a session's segments — kept so logs and
 /// health/debug views can distinguish the fast (remux) path from the
 /// expensive (transcode) path.
@@ -23,6 +25,19 @@ pub enum TranscodeKind {
     Remux,
     /// Full re-encode (`-c:v libx264 -c:a aac`) — incompatible codec (HEVC/DV).
     Transcode,
+    /// Video copied, audio converted to AAC — browser-decodable H.264 with an
+    /// audio codec a browser can't decode (DTS, AC-3, E-AC-3, TrueHD, FLAC).
+    AudioTranscode,
+}
+
+impl TranscodeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Remux => "remux",
+            Self::Transcode => "transcode",
+            Self::AudioTranscode => "audio_transcode",
+        }
+    }
 }
 
 /// Independent output namespace for each file/kind/audio selection.
@@ -69,6 +84,12 @@ pub struct TranscodeSession {
     on_demand: bool,
     /// The segment the current encoder started from (on-demand sessions).
     encoder_start: u32,
+    /// The video encoder of the current run (on-demand sessions).
+    encoder: VideoEncoder,
+    /// Hardware runs of this session that failed; see [`SessionRegistry::encoder_for`].
+    hw_failures: u32,
+    /// A packaged session whose first run failed and was restarted as a full re-encode.
+    fallback_used: bool,
     last_accessed: DateTime<Utc>,
 }
 
@@ -90,6 +111,9 @@ impl TranscodeSession {
             child: Some(child),
             on_demand: false,
             encoder_start: 0,
+            encoder: VideoEncoder::Software,
+            hw_failures: 0,
+            fallback_used: false,
             last_accessed: Utc::now(),
         }
     }
@@ -112,6 +136,9 @@ impl TranscodeSession {
             child: None,
             on_demand: true,
             encoder_start: 0,
+            encoder: VideoEncoder::Software,
+            hw_failures: 0,
+            fallback_used: false,
             last_accessed: Utc::now(),
         }
     }
@@ -132,6 +159,39 @@ pub fn session_is_idle(
     idle_minutes: i64,
 ) -> bool {
     now.signed_duration_since(last_accessed) >= chrono::Duration::minutes(idle_minutes)
+}
+
+/// Hardware runs one session may lose before the rest of it is encoded in software. Bounded so
+/// a device that fails on one file cannot turn every seek into a failed start.
+pub const HW_SESSION_ATTEMPTS: u32 = 2;
+
+/// The encoder for a session's next run: the preferred one, unless hardware has already failed
+/// [`HW_SESSION_ATTEMPTS`] times in this session.
+pub fn session_encoder(preferred: &VideoEncoder, hw_failures: u32) -> VideoEncoder {
+    if preferred.accel().is_some() && hw_failures >= HW_SESSION_ATTEMPTS {
+        VideoEncoder::Software
+    } else {
+        preferred.clone()
+    }
+}
+
+/// How a session's current `ffmpeg` run is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunState {
+    /// No run (an on-demand session before its first segment).
+    Idle,
+    Running,
+    Finished,
+    /// Exited unsuccessfully (or could not be inspected).
+    Failed,
+}
+
+/// A packaged session's state, for the playlist wait; see [`SessionRegistry::packaged_state`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackagedState {
+    pub output_dir: PathBuf,
+    pub run: RunState,
+    pub fallback_used: bool,
 }
 
 /// How close ahead of the encoder a request can be and still be worth waiting for. Encoding
@@ -279,6 +339,15 @@ impl SessionRegistry {
             let status = session.child.as_mut().map(Child::try_wait);
             let start = session.encoder_start;
             let reached = next_missing_segment(&dir, start);
+            if let Some(Ok(Some(exit))) = &status
+                && !exit.success()
+                && let Some(accel) = session.encoder.accel()
+            {
+                session.hw_failures += 1;
+                warn!(media_file_id = %session.media_file_id, session_id = %session.session_id,
+                    hw_accel = %accel, status = ?exit.code(), failures = session.hw_failures,
+                    "Transcode: hardware encoder stopped with an error mid-session");
+            }
             match status {
                 Some(Ok(None)) if segment_is_coming(start, reached, segment) => {
                     SegmentPlan::Wait(dir)
@@ -302,10 +371,104 @@ impl SessionRegistry {
     }
 
     /// Hand a freshly spawned encoder to its session.
-    pub async fn set_encoder(&self, key: &SessionKey, child: Child) {
+    pub async fn set_encoder(&self, key: &SessionKey, child: Child, encoder: VideoEncoder) {
         if let Some(session) = self.sessions.write().await.get_mut(key) {
             session.child = Some(child);
+            session.encoder = encoder;
         }
+    }
+
+    /// The encoder for this session's next run; see [`session_encoder`].
+    pub async fn encoder_for(&self, key: &SessionKey, preferred: &VideoEncoder) -> VideoEncoder {
+        let hw_failures = self
+            .sessions
+            .read()
+            .await
+            .get(key)
+            .map_or(0, |session| session.hw_failures);
+        session_encoder(preferred, hw_failures)
+    }
+
+    /// Record a hardware run that failed to start, stopping and forgetting it. Returns the
+    /// session's failure count and the hardware that failed.
+    pub async fn hardware_start_failed(&self, key: &SessionKey) -> Option<(HwAccel, u32)> {
+        let (accel, failures, child) = {
+            let mut guard = self.sessions.write().await;
+            let session = guard.get_mut(key)?;
+            let accel = session.encoder.accel()?;
+            session.hw_failures += 1;
+            session.encoder = VideoEncoder::Software;
+            (accel, session.hw_failures, session.child.take())
+        };
+        if let Some(mut child) = child {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+        }
+        Some((accel, failures))
+    }
+
+    /// Hardware failures recorded for a session (diagnostics and tests).
+    pub async fn hw_failures(&self, key: &SessionKey) -> Option<u32> {
+        self.sessions
+            .read()
+            .await
+            .get(key)
+            .map(|session| session.hw_failures)
+    }
+
+    /// The video encoder of a session's current run (diagnostics and tests).
+    pub async fn current_encoder(&self, key: &SessionKey) -> Option<VideoEncoder> {
+        self.sessions
+            .read()
+            .await
+            .get(key)
+            .map(|session| session.encoder.clone())
+    }
+
+    /// How the current run of a session is doing, without evicting it.
+    pub async fn run_state(&self, key: &SessionKey) -> Option<RunState> {
+        let mut guard = self.sessions.write().await;
+        let session = guard.get_mut(key)?;
+        Some(match session.child.as_mut().map(Child::try_wait) {
+            None => RunState::Idle,
+            Some(Ok(None)) => RunState::Running,
+            Some(Ok(Some(status))) if status.success() => RunState::Finished,
+            Some(_) => RunState::Failed,
+        })
+    }
+
+    /// A packaged session's directory, run state and whether it already fell back.
+    pub async fn packaged_state(&self, key: &SessionKey) -> Option<PackagedState> {
+        let run = self.run_state(key).await?;
+        let guard = self.sessions.read().await;
+        let session = guard.get(key)?;
+        Some(PackagedState {
+            output_dir: session.output_dir.clone(),
+            run,
+            fallback_used: session.fallback_used,
+        })
+    }
+
+    /// Replace a packaged session's failed run with its fallback (at most once per session).
+    /// Returns false, leaving the session as it was, if it already fell back or is gone.
+    pub async fn replace_with_fallback(&self, key: &SessionKey, child: Child) -> bool {
+        let previous = {
+            let mut guard = self.sessions.write().await;
+            let Some(session) = guard.get_mut(key) else {
+                return false;
+            };
+            if session.fallback_used {
+                return false;
+            }
+            session.fallback_used = true;
+            session.last_accessed = Utc::now();
+            session.child.replace(child)
+        };
+        if let Some(mut child) = previous {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+        }
+        true
     }
 
     /// Stop and remove one active session, if present.
@@ -465,6 +628,36 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn hardware_is_retried_a_bounded_number_of_times_per_session() {
+        let vaapi =
+            VideoEncoder::hardware(HwAccel::Vaapi, std::path::Path::new("/dev/dri/renderD128"));
+        assert_eq!(session_encoder(&vaapi, 0), vaapi);
+        assert_eq!(session_encoder(&vaapi, HW_SESSION_ATTEMPTS - 1), vaapi);
+        assert_eq!(
+            session_encoder(&vaapi, HW_SESSION_ATTEMPTS),
+            VideoEncoder::Software
+        );
+        assert_eq!(session_encoder(&vaapi, 99), VideoEncoder::Software);
+        // Software is never "retried away".
+        assert_eq!(
+            session_encoder(&VideoEncoder::Software, 99),
+            VideoEncoder::Software
+        );
+    }
+
+    #[test]
+    fn variant_kinds_name_themselves() {
+        assert_eq!(TranscodeKind::Remux.as_str(), "remux");
+        assert_eq!(TranscodeKind::Transcode.as_str(), "transcode");
+        assert_eq!(TranscodeKind::AudioTranscode.as_str(), "audio_transcode");
+        // Each kind is its own session namespace.
+        assert_ne!(
+            SessionKey::new("f", TranscodeKind::Remux, None),
+            SessionKey::new("f", TranscodeKind::AudioTranscode, None)
+        );
+    }
 
     #[test]
     fn session_is_idle_false_before_cutoff() {

@@ -47,6 +47,7 @@ describe("now playing", () => {
   it("reports the play method from the media source", () => {
     expect(playbackDetails({ isHls: false, info: { transcode_decision: "none", resolution: "1080p", size_bytes: 1_000_000_000, duration: 1000 } })).toEqual({ method: "direct", quality: "1080p", bitrate: 8_000_000 });
     expect(playbackDetails({ isHls: true, info: { transcode_decision: "remux", resolution: "4K" } })?.method).toBe("hls");
+    expect(playbackDetails({ isHls: true, info: { transcode_decision: "audio_transcode", resolution: "1080p" } })?.method).toBe("transcode");
     expect(playbackDetails({ isHls: true, info: { transcode_decision: "transcode", resolution: null, audio_codec: "flac" } })).toMatchObject({ method: "transcode", quality: "FLAC", bitrate: null });
     expect(playbackDetails(null)).toBeNull();
   });

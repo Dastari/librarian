@@ -1070,11 +1070,12 @@ remain ordinary generated notification mutations.
 | yes | yes | yes | `None` — direct play via `/stream` |
 | no | yes | yes | `Remux` — stream-copy repackage into HLS (`-c copy`), no re-encode |
 | — | no | — | `Transcode` — full re-encode (`-c:v libx264 -c:a aac`) |
-| — | — | no | `Transcode` |
+| — | H.264 | no | `AudioTranscode` — video copied, audio converted to AAC (Q157) |
+| — | other | no | `Transcode` |
 
 "Container OK" means ffprobe's `format_name` contains `mp4`/`webm`/`mp3` **and does not contain `matroska`** — ffprobe reports the same `format_name` (`"matroska,webm"`) for both genuine WebM and Matroska/MKV files (WebM is a constrained Matroska profile using the same demuxer), so a real MKV file cannot be distinguished from a real WebM file by container name alone; treating any `matroska`-containing name as incompatible correctly catches the common MKV-rip case at the cost of conservatively remuxing rare standalone `.webm` files too (still fully correct, just not the fastest path). Unknown video/audio codec (`None`, e.g. an audio-only or video-only stream) defaults to "assume compatible"; unknown container defaults to "assume incompatible" — so a file with no probed data at all resolves to `Remux`, not `Transcode`.
 
-`GET /api/media/{id}/info` exposes this as `needs_hls: bool`, `transcode_decision: "none"|"remux"|"transcode"`, and `playback_url` (either `/stream` or `/hls/playlist.m3u8`), so the frontend never re-implements the codec logic.
+`GET /api/media/{id}/info` exposes this as `needs_hls: bool`, `transcode_decision: "none"|"remux"|"audio_transcode"|"transcode"`, and `playback_url` (either `/stream` or `/hls/playlist.m3u8`), so the frontend never re-implements the codec logic.
 
 ### Q58: Does casting use the same transcode decision as browser playback?
 **Answer:** No — deliberately separate. `CastService::decide_playback` produces `DIRECT`, `REMUX`,
@@ -3300,3 +3301,57 @@ in the URL (Chrome on desktop and Android only); (2) "Play on" a Librarian app: 
 browser) holds a live connection to the server, so a phone anywhere can tell it what to play, as Plex and Spotify
 Connect do; (3) a small helper on the home network that relays discovery and control for DLNA, which browsers
 cannot speak.
+
+### Q157: When is only the audio converted, and what happens if a stream copy fails?
+**Answer:** When the picture is H.264 a browser decodes and only the audio is not (DTS, AC-3, E-AC-3, TrueHD,
+FLAC, PCM). `needs_transcode` then returns `AudioTranscode` (`transcode_decision: "audio_transcode"`), and the HLS
+variant runs `-map 0:v:0 -map <audio> -c:v copy -sn -dn -af aformat=channel_layouts=stereo|mono -c:a aac`. The
+picture keeps its own quality and costs no encode: on a synthetic 30 s 720p H.264 + 5.1 AC-3 file it took a small
+fraction of a full software re-encode's CPU (`tests/transcode_plans.rs` prints both).
+- **Which path:** direct play (container, video and audio fine), remux (only the container), audio-only conversion
+  (H.264 + unplayable audio), full conversion (everything else). Before copying, `browser_decision` reads the file's
+  first `VideoStream` through the generated entity query and keeps a full conversion for HDR, more than 8 bits
+  (Hi10P) or other than 4:2:0 chroma, which browsers do not decode. VP8/VP9 with unplayable audio are re-encoded:
+  MPEG-TS cannot carry them. Audio-only files and burned-in subtitles stay on-demand full encodes. Cast keeps its own
+  `REMUX`/`TRANSCODE` decision (Q58).
+- **Stream choice and timing:** the selected absolute audio index is mapped exactly as for a remux; subtitles stay on
+  their own route; timestamps are the source's.
+- **Seeking:** a copied picture can only be cut at the source's key frames, so where a segment starts is not known
+  until it is written. Like a remux, the variant is packaged start to finish with an `EVENT` playlist that grows as
+  ffmpeg works (copying video and encoding AAC runs far faster than playback), rather than the up-front `VOD` list of
+  a full on-demand transcode. A seek past what has been written waits for it.
+- **Fallback:** the playlist route waits with `TranscodeService::wait_for_packaged_playlist`. If a remux or an
+  audio-only conversion exits with an error before writing its playlist, its partial output is cleared and the same
+  session is restarted once as a full software re-encode with the same audio selection. A second failure is an error
+  (503), never a loop.
+
+### Q158: How is hardware encoding chosen, and what if it fails?
+**Answer:** It is optional and off by default. `TRANSCODE_HW_ACCEL` is `software` (default), `auto`, `vaapi`,
+`qsv` or `nvenc`; `TRANSCODE_HW_DEVICE` is the render node VAAPI and Quick Sync use (default `/dev/dri/renderD128`).
+An unreadable value is logged and read as `software`.
+- **Detection** (`services/transcode/hwaccel.rs`, in the background at service start): `ffmpeg -encoders` says which
+  of `h264_vaapi`, `h264_qsv` and `h264_nvenc` are built in, and the render node is checked for VAAPI and Quick Sync.
+  Unless the preference is `software`, each candidate then encodes one second of generated video with exactly the
+  options a session uses (15 s limit). Only an encoder that passes is selected: the preferred one, or under `auto` the
+  first of NVENC, Quick Sync, VAAPI. With `software` no device is opened. Until detection finishes, runs use software.
+- **Encoding:** decoding always stays in software and only the encode moves to the device, so any codec ffmpeg
+  decodes works with any encoder. VAAPI uploads 8-bit NV12 (`format=nv12,hwupload`, after a burned-in subtitle's
+  overlay); Quick Sync takes NV12 and NVENC yuv420p. Key frames are forced at segment boundaries as IDR frames, so
+  on-demand segments line up whoever encoded them, and the rate is capped (8 Mb/s, 12 Mb/s peak) rather than left to
+  driver defaults. Software is unchanged (`libx264 -preset veryfast`). Audio-only and packaged runs always use
+  software.
+- **Fallback:** a hardware run is watched for 5 s (until its first segment). If it fails first, the same segment is
+  started again in software, so the request still gets its segment. A session that loses two hardware runs (at start
+  or mid-stream) uses software for the rest of its life. Three failed hardware runs in a row across sessions set the
+  encoder aside until the transcode service restarts.
+- **Status:** `/healthz` gives signed-in callers `videoEncoding` (preference, each encoder's built-in/device/probe
+  result and reason, the active encoder, why it fell back, failures in a row), and the transcode service's health
+  message summarises it. Hardware trouble is reported, not a degradation: software still plays everything.
+- **Verification:** tests use generated media and a stand-in ffmpeg for missing, failing and set-aside hardware
+  (`tests/transcode_plans.rs`). `LIBRARIAN_TEST_HW_ACCEL=nvenc|qsv|vaapi` runs the same checks on a real device:
+  detection selects it, segments start on the same IDR boundaries as software, and SSIM against the source. Run so
+  far on an RTX 4080 Laptop GPU under WSL2 with ffmpeg 4.4.2: NVENC selected, segment starts identical to
+  libx264's, SSIM 0.9996 (libx264 0.9958), 1.26 CPU-s against 3.56 for 18 s of 720p. On the same host VAAPI's render
+  node exists but cannot be opened and Quick Sync cannot start an MFX session; both are reported as failed probes
+  and never selected. Still to check on real Intel hosts (VAAPI, Quick Sync), on NVIDIA under native Linux and in
+  Docker (device permissions, `render` group), and with 10-bit/HDR sources through the 8-bit upload.

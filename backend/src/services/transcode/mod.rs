@@ -2,6 +2,8 @@
 //!
 //! - [`ffmpeg`]: `ffmpeg` availability check + remux/transcode process
 //!   spawning, mirroring `library_scan.rs`'s `ffprobe` invocation pattern.
+//! - [`hwaccel`]: optional VAAPI / Quick Sync / NVENC encoders, detected and
+//!   probed at startup, with software fallback (Q158).
 //! - [`session`]: in-memory (not a DB entity) bookkeeping for live HLS
 //!   sessions, keyed by `media_file_id`.
 //! - [`service`]: `TranscodeService: Service`, the idle-session reaper loop,
@@ -13,6 +15,7 @@
 //! `stream_media` route.
 
 pub mod ffmpeg;
+pub mod hwaccel;
 pub mod service;
 pub mod session;
 

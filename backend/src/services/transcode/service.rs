@@ -30,11 +30,26 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::services::manager::{Service, ServiceHealth, ServicesManager};
+use crate::services::manager::{HealthStatus, Service, ServiceHealth, ServicesManager};
 use crate::services::transcode::ffmpeg;
-use crate::services::transcode::session::{
-    SegmentPlan, SessionKey, SessionRegistry, TranscodeKind, TranscodeSession, segment_path,
+use crate::services::transcode::hwaccel::{
+    self, HwAccel, HwCapability, HwConfig, HwPreference, VideoEncoder,
 };
+use crate::services::transcode::session::{
+    RunState, SegmentPlan, SessionKey, SessionRegistry, TranscodeKind, TranscodeSession,
+    segment_path,
+};
+
+/// Hardware runs that may fail in a row, across sessions, before hardware is set aside and
+/// every new run uses software until the service restarts.
+pub const HW_GLOBAL_FAILURE_LIMIT: u32 = 3;
+
+/// How long a new hardware run is watched for a start failure before it is trusted. The
+/// request is waiting for this segment anyway, so watching adds no delay of its own.
+const HW_START_WINDOW: Duration = Duration::from_secs(5);
+
+/// How often a starting run is checked.
+const START_POLL: Duration = Duration::from_millis(100);
 
 /// Config for [`TranscodeService`]. `ffmpeg_path` mirrors `Config::cache_path`'s
 /// shape: read once at startup (see `config/mod.rs`'s `FFMPEG_PATH` env var),
@@ -47,6 +62,8 @@ pub struct TranscodeServiceConfig {
     pub ffmpeg_path: String,
     pub idle_timeout_minutes: i64,
     pub reaper_interval_minutes: u64,
+    /// Optional hardware encoding (`TRANSCODE_HW_ACCEL`, `TRANSCODE_HW_DEVICE`).
+    pub hw: HwConfig,
 }
 
 impl Default for TranscodeServiceConfig {
@@ -56,6 +73,7 @@ impl Default for TranscodeServiceConfig {
             ffmpeg_path: "ffmpeg".to_string(),
             idle_timeout_minutes: 30,
             reaper_interval_minutes: 5,
+            hw: HwConfig::default(),
         }
     }
 }
@@ -63,6 +81,13 @@ impl Default for TranscodeServiceConfig {
 struct TranscodeRuntime {
     cancel_token: CancellationToken,
     reaper_handle: tokio::task::JoinHandle<()>,
+    detect_handle: tokio::task::JoinHandle<()>,
+}
+
+/// The hardware encoder in use and how it has been doing.
+struct HwRuntime {
+    capability: HwCapability,
+    selected: Option<HwAccel>,
 }
 
 /// HLS/ffmpeg transcode service: owns the in-memory session registry, spawns
@@ -74,18 +99,70 @@ pub struct TranscodeService {
     starts: tokio::sync::Mutex<HashMap<SessionKey, Weak<tokio::sync::Mutex<()>>>>,
     subtitle_slots: tokio::sync::Semaphore,
     ffmpeg_available: tokio::sync::RwLock<bool>,
+    hw: Arc<tokio::sync::RwLock<HwRuntime>>,
     inner: tokio::sync::RwLock<Option<TranscodeRuntime>>,
 }
 
 impl TranscodeService {
     pub fn new(_manager: Arc<ServicesManager>, config: TranscodeServiceConfig) -> Self {
         Self {
-            config,
             sessions: Arc::new(SessionRegistry::new()),
             starts: tokio::sync::Mutex::new(HashMap::new()),
             subtitle_slots: tokio::sync::Semaphore::new(2),
             ffmpeg_available: tokio::sync::RwLock::new(true),
+            hw: Arc::new(tokio::sync::RwLock::new(HwRuntime {
+                capability: HwCapability::pending(&config.hw),
+                selected: None,
+            })),
             inner: tokio::sync::RwLock::new(None),
+            config,
+        }
+    }
+
+    /// The host's hardware encoders and the one in use (`/healthz`, service health).
+    pub async fn hw_capability(&self) -> HwCapability {
+        self.hw.read().await.capability.clone()
+    }
+
+    /// The encoder new on-demand runs start with.
+    pub async fn preferred_encoder(&self) -> VideoEncoder {
+        match self.hw.read().await.selected {
+            Some(accel) => VideoEncoder::hardware(accel, &self.config.hw.render_device),
+            None => VideoEncoder::Software,
+        }
+    }
+
+    /// A hardware run failed. After [`HW_GLOBAL_FAILURE_LIMIT`] in a row hardware is set
+    /// aside until restart, with the reason kept for the status.
+    async fn record_hw_failure(&self, accel: HwAccel, media_file_id: &str, why: &str) {
+        let mut hw = self.hw.write().await;
+        hw.capability.consecutive_failures += 1;
+        let failures = hw.capability.consecutive_failures;
+        warn!(
+            media_file_id = %media_file_id,
+            hw_accel = %accel,
+            consecutive_failures = failures,
+            reason = why,
+            "Transcode: {accel} encoder failed for media file {media_file_id} ({why}); {failures} hardware failure(s) in a row"
+        );
+        if failures >= HW_GLOBAL_FAILURE_LIMIT && hw.selected == Some(accel) {
+            hw.selected = None;
+            hw.capability.active = "software".to_owned();
+            hw.capability.fallback_reason = Some(format!(
+                "{accel} set aside after {failures} failed runs in a row (last: {why}); using software until the transcode service restarts"
+            ));
+            warn!(
+                hw_accel = %accel,
+                consecutive_failures = failures,
+                "Transcode: {accel} encoder set aside after {failures} failures in a row; all new transcodes use software"
+            );
+        }
+    }
+
+    async fn record_hw_success(&self) {
+        let mut hw = self.hw.write().await;
+        if hw.capability.consecutive_failures != 0 {
+            hw.capability.consecutive_failures = 0;
         }
     }
 
@@ -235,31 +312,217 @@ impl TranscodeService {
         let start_lock = self.start_lock(&key).await;
         let _start = start_lock.lock().await;
         self.ensure_on_demand_session(&key).await?;
+        let failures_before = self.sessions.hw_failures(&key).await.unwrap_or(0);
+        let previous_encoder = self.sessions.current_encoder(&key).await;
         let plan = self
             .sessions
             .plan_segment(&key, segment)
             .await
             .context("HLS session disappeared while it was in use")?;
+        if self.sessions.hw_failures(&key).await.unwrap_or(0) > failures_before
+            && let Some(accel) = previous_encoder.as_ref().and_then(VideoEncoder::accel)
+        {
+            self.record_hw_failure(accel, media_file_id, "stopped with an error mid-session")
+                .await;
+        }
         let dir = match plan {
             SegmentPlan::PastEnd => return Ok(None),
             SegmentPlan::Ready(dir) | SegmentPlan::Wait(dir) => dir,
             SegmentPlan::Restart(dir) => {
-                info!(media_file_id = %media_file_id, segment, "Transcode: encoding from segment");
+                let preferred = self.preferred_encoder().await;
+                let encoder = if audio_only {
+                    VideoEncoder::Software
+                } else {
+                    self.sessions.encoder_for(&key, &preferred).await
+                };
+                info!(
+                    media_file_id = %media_file_id,
+                    segment,
+                    video_encoder = encoder.label(),
+                    "Transcode: encoding media file {media_file_id} from segment {segment} with the {} encoder",
+                    encoder.label()
+                );
+                let run = ffmpeg::OnDemandEncode {
+                    start_segment: segment,
+                    audio_stream,
+                    audio_only,
+                    burn,
+                    encoder: &encoder,
+                };
                 let child = ffmpeg::spawn_on_demand_transcode(
                     &self.config.ffmpeg_path,
                     input_path,
                     &dir,
                     media_file_id,
-                    segment,
-                    audio_stream,
-                    audio_only,
-                    burn,
+                    &run,
                 )?;
-                self.sessions.set_encoder(&key, child).await;
+                self.sessions
+                    .set_encoder(&key, child, encoder.clone())
+                    .await;
+                if encoder.accel().is_some() {
+                    self.confirm_hardware_start(&key, input_path, &dir, &run)
+                        .await?;
+                }
                 dir
             }
         };
         Ok(Some(segment_path(&dir, segment)))
+    }
+
+    /// Watch a new hardware run until it writes its first segment, finishes, or has run for
+    /// [`HW_START_WINDOW`]. If it fails first, the same segment is started again in software,
+    /// so the request that hit the failure still gets its segment.
+    async fn confirm_hardware_start(
+        &self,
+        key: &SessionKey,
+        input_path: &Path,
+        dir: &Path,
+        run: &ffmpeg::OnDemandEncode<'_>,
+    ) -> Result<()> {
+        let first = segment_path(dir, run.start_segment);
+        let started = tokio::time::Instant::now();
+        loop {
+            if first.exists() {
+                self.record_hw_success().await;
+                return Ok(());
+            }
+            match self.sessions.run_state(key).await {
+                Some(RunState::Failed) => break,
+                Some(RunState::Finished) => {
+                    self.record_hw_success().await;
+                    return Ok(());
+                }
+                // Gone (reaped or removed): nothing left to confirm.
+                None => return Ok(()),
+                Some(RunState::Running | RunState::Idle) => {}
+            }
+            if started.elapsed() >= HW_START_WINDOW {
+                return Ok(());
+            }
+            tokio::time::sleep(START_POLL).await;
+        }
+        let Some((accel, session_failures)) = self.sessions.hardware_start_failed(key).await else {
+            return Ok(());
+        };
+        self.record_hw_failure(accel, &key.media_file_id, "failed to start")
+            .await;
+        info!(
+            media_file_id = %key.media_file_id,
+            segment = run.start_segment,
+            hw_accel = %accel,
+            session_failures,
+            "Transcode: restarting media file {} at segment {} in software after the {accel} encoder failed",
+            key.media_file_id,
+            run.start_segment
+        );
+        let software = VideoEncoder::Software;
+        let retry = ffmpeg::OnDemandEncode {
+            encoder: &software,
+            ..*run
+        };
+        let child = ffmpeg::spawn_on_demand_transcode(
+            &self.config.ffmpeg_path,
+            input_path,
+            dir,
+            &key.media_file_id,
+            &retry,
+        )?;
+        self.sessions.set_encoder(key, child, software).await;
+        Ok(())
+    }
+
+    /// Wait for a packaged variant's playlist. If its run fails before writing one, it is
+    /// restarted once as a full software re-encode ([`ffmpeg::packaged_fallback`]); a second
+    /// failure is an error. `Ok(None)` is a timeout.
+    pub async fn wait_for_packaged_playlist(
+        &self,
+        media_file_id: &str,
+        input_path: &Path,
+        kind: TranscodeKind,
+        audio_stream: Option<i32>,
+        timeout: Duration,
+    ) -> Result<Option<PathBuf>> {
+        let key = SessionKey::new(media_file_id, kind, audio_stream);
+        let started = tokio::time::Instant::now();
+        loop {
+            let state = self
+                .sessions
+                .packaged_state(&key)
+                .await
+                .with_context(|| {
+                    format!("HLS {} session for media file {media_file_id} ended before its playlist was written", kind.as_str())
+                })?;
+            let playlist = ffmpeg::playlist_path(&state.output_dir);
+            if tokio::fs::metadata(&playlist)
+                .await
+                .is_ok_and(|metadata| metadata.len() > 0)
+            {
+                return Ok(Some(playlist));
+            }
+            match state.run {
+                RunState::Failed if !state.fallback_used => {
+                    let Some(fallback) = ffmpeg::packaged_fallback(kind) else {
+                        anyhow::bail!(
+                            "ffmpeg failed before writing the HLS {} playlist for media file {media_file_id}",
+                            kind.as_str()
+                        );
+                    };
+                    self.start_packaged_fallback(&key, input_path, &state.output_dir, fallback)
+                        .await?;
+                }
+                RunState::Failed => anyhow::bail!(
+                    "ffmpeg failed before writing the HLS playlist for media file {media_file_id}, also after falling back to a full re-encode"
+                ),
+                RunState::Finished => anyhow::bail!(
+                    "ffmpeg finished without writing the HLS {} playlist for media file {media_file_id}",
+                    kind.as_str()
+                ),
+                RunState::Running | RunState::Idle => {}
+            }
+            if started.elapsed() >= timeout {
+                return Ok(None);
+            }
+            tokio::time::sleep(START_POLL).await;
+        }
+    }
+
+    async fn start_packaged_fallback(
+        &self,
+        key: &SessionKey,
+        input_path: &Path,
+        output_dir: &Path,
+        fallback: TranscodeKind,
+    ) -> Result<()> {
+        let start_lock = self.start_lock(key).await;
+        let _start = start_lock.lock().await;
+        // Partial output of the failed run must not be mixed into the fallback's.
+        clear_dir(output_dir).await?;
+        warn!(
+            media_file_id = %key.media_file_id,
+            kind = key.kind.as_str(),
+            fallback = fallback.as_str(),
+            audio_stream = ?key.audio_stream,
+            "Transcode: {} of media file {} failed before its playlist; falling back to a full {} re-encode",
+            key.kind.as_str(),
+            key.media_file_id,
+            fallback.as_str()
+        );
+        let session_id = format!("{}-fallback", key.media_file_id);
+        let child = ffmpeg::spawn_hls_with_audio(
+            &self.config.ffmpeg_path,
+            input_path,
+            output_dir,
+            &session_id,
+            fallback,
+            key.audio_stream,
+        )?;
+        if !self.sessions.replace_with_fallback(key, child).await {
+            anyhow::bail!(
+                "HLS session for media file {} already fell back or ended",
+                key.media_file_id
+            );
+        }
+        Ok(())
     }
 
     /// Bump `last_accessed` for an existing session and return its output
@@ -323,6 +586,7 @@ impl Service for TranscodeService {
         let previous = self.inner.write().await.take();
         if let Some(runtime) = previous {
             runtime.cancel_token.cancel();
+            runtime.detect_handle.abort();
             let _ = runtime.reaper_handle.await;
         }
 
@@ -340,6 +604,17 @@ impl Service for TranscodeService {
         if let Err(e) = cleanup_orphaned_dirs(&self.hls_root()).await {
             warn!(error = %e, "Transcode: failed to clean up orphaned HLS cache directory at startup");
         }
+
+        // Hardware detection runs beside startup: new runs use software until it settles.
+        *self.hw.write().await = HwRuntime {
+            capability: HwCapability::pending(&self.config.hw),
+            selected: None,
+        };
+        let detect_handle = tokio::spawn(detect_hardware(
+            self.config.ffmpeg_path.clone(),
+            self.config.hw.clone(),
+            self.hw.clone(),
+        ));
 
         let cancel_token = CancellationToken::new();
         let token = cancel_token.clone();
@@ -359,6 +634,7 @@ impl Service for TranscodeService {
         *self.inner.write().await = Some(TranscodeRuntime {
             cancel_token,
             reaper_handle,
+            detect_handle,
         });
 
         info!(
@@ -373,6 +649,7 @@ impl Service for TranscodeService {
         let previous = self.inner.write().await.take();
         if let Some(runtime) = previous {
             runtime.cancel_token.cancel();
+            runtime.detect_handle.abort();
             let _ = runtime.reaper_handle.await;
         }
         // Kill every live ffmpeg child + delete its segment dir so graceful
@@ -397,8 +674,59 @@ impl Service for TranscodeService {
                 "ffmpeg is unavailable; HLS transcode/remux requests will fail",
             ));
         }
-        Ok(ServiceHealth::healthy())
+        // Software always works, so hardware state is reported, never a degradation.
+        Ok(ServiceHealth {
+            status: HealthStatus::Healthy,
+            message: Some(self.hw.read().await.capability.summary()),
+        })
     }
+}
+
+/// Probe the host's hardware encoders and select one if the preference allows.
+async fn detect_hardware(
+    ffmpeg_path: String,
+    config: HwConfig,
+    hw: Arc<tokio::sync::RwLock<HwRuntime>>,
+) {
+    let statuses = if config.preference == HwPreference::Software {
+        hwaccel::list_without_probing(&ffmpeg_path, &config).await
+    } else {
+        hwaccel::detect(&ffmpeg_path, &config).await
+    };
+    let (selected, fallback_reason) = hwaccel::select(config.preference, &statuses);
+    let mut runtime = hw.write().await;
+    runtime.selected = selected;
+    runtime.capability = HwCapability {
+        preference: config.preference.label(),
+        render_device: config.render_device.display().to_string(),
+        detected: true,
+        encoders: statuses,
+        active: selected.map_or("software", HwAccel::as_str).to_owned(),
+        fallback_reason,
+        consecutive_failures: 0,
+    };
+    if runtime.capability.fallback_reason.is_some() {
+        warn!(
+            ffmpeg_path = %ffmpeg_path,
+            "Transcode: hardware encoding was requested but is unavailable; {}",
+            runtime.capability.summary()
+        );
+    } else {
+        info!(ffmpeg_path = %ffmpeg_path, "Transcode: {}", runtime.capability.summary());
+    }
+}
+
+/// Empty a session directory, keeping the directory.
+async fn clear_dir(dir: &Path) -> Result<()> {
+    if let Err(error) = tokio::fs::remove_dir_all(dir).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error)
+            .with_context(|| format!("failed to clear HLS output dir {}", dir.display()));
+    }
+    tokio::fs::create_dir_all(dir)
+        .await
+        .with_context(|| format!("failed to recreate HLS output dir {}", dir.display()))
 }
 
 /// Delete and recreate `{cache_path}/hls`. Safe because sessions are
