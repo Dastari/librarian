@@ -41,6 +41,7 @@ pub struct ThePirateBaySource {
     name: String,
     site_link: String,
     client: Client,
+    downloader: crate::services::indexer_destination::IndexerDownloader,
     rate_limiter: RateLimitedClient,
     settings: HashMap<String, String>,
     capabilities: SourceCapabilities,
@@ -54,19 +55,28 @@ impl ThePirateBaySource {
         settings: HashMap<String, String>,
     ) -> Result<Self> {
         let site_link = site_url.unwrap_or_else(|| "https://thepiratebay.org/".to_string());
-        let client = crate::services::http_client::outbound_client_builder(
-            crate::services::http_client::OutboundHttpProfile::Indexer,
-        )
-        .gzip(true)
-        .timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(10))
-        .build()?;
+        let destination =
+            crate::services::indexer_destination::DestinationPolicy::for_site(&site_link);
+        let client =
+            crate::services::indexer_destination::indexer_client_builder(destination.clone())
+                .gzip(true)
+                .timeout(Duration::from_secs(30))
+                .connect_timeout(Duration::from_secs(10))
+                .build()?;
+        let downloader =
+            crate::services::indexer_destination::IndexerDownloader::new(destination, |builder| {
+                builder
+                    .gzip(true)
+                    .timeout(Duration::from_secs(30))
+                    .connect_timeout(Duration::from_secs(10))
+            })?;
 
         Ok(Self {
             id,
             name,
             site_link,
             client,
+            downloader,
             rate_limiter: RateLimitedClient::for_indexer(),
             settings,
             capabilities: Self::build_capabilities(),
@@ -201,7 +211,8 @@ impl Source for ThePirateBaySource {
             .client
             .get("https://apibay.org/precompiled/data_top100_recent.json")
             .send()
-            .await?;
+            .await
+            .map_err(crate::services::indexer_destination::redacted_send_error)?;
         Ok(response.status().is_success())
     }
 
@@ -326,12 +337,7 @@ impl Source for ThePirateBaySource {
             anyhow::bail!("Magnet links are not directly downloadable");
         }
         self.rate_limiter.wait_for_permit().await;
-        let response = crate::services::http_client::send_with_policy(
-            self.client.get(link),
-            "thepiratebay",
-            "download",
-        )
-        .await?;
+        let response = self.downloader.get(link, None).await?;
         let bytes = crate::services::http_client::response_bytes_limited(
             response,
             crate::services::http_client::DOWNLOAD_RESPONSE_LIMIT,

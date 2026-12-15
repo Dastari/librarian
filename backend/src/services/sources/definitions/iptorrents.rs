@@ -52,6 +52,8 @@ pub struct IPTorrentsSource {
     site_link: String,
     /// HTTP client
     client: Client,
+    /// Fetches torrent files; the session cookie goes only to the site's own origin.
+    downloader: crate::services::indexer_destination::IndexerDownloader,
     /// The session cookies requests carry; replaced by a fresh sign-in.
     cookie: parking_lot::RwLock<String>,
     /// Set when the source signs in with a username and password; then an ended session is
@@ -99,15 +101,24 @@ impl IPTorrentsSource {
             }
         }
 
-        let client = crate::services::http_client::outbound_client_builder(
-            crate::services::http_client::OutboundHttpProfile::Indexer,
+        // Search and download clients share one cookie jar (the site's own cookies, by domain).
+        let jar = Arc::new(reqwest::cookie::Jar::default());
+        let destination =
+            crate::services::indexer_destination::DestinationPolicy::for_site(&site_link);
+        let configure = |builder: reqwest::ClientBuilder| {
+            builder
+                .default_headers(headers.clone())
+                .cookie_provider(jar.clone())
+                .gzip(true)
+                .timeout(Duration::from_secs(30))
+                .connect_timeout(Duration::from_secs(10))
+        };
+        let client = configure(
+            crate::services::indexer_destination::indexer_client_builder(destination.clone()),
         )
-        .default_headers(headers)
-        .cookie_store(true)
-        .gzip(true)
-        .timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(10))
         .build()?;
+        let downloader =
+            crate::services::indexer_destination::IndexerDownloader::new(destination, configure)?;
 
         let capabilities = Self::build_capabilities();
 
@@ -116,6 +127,7 @@ impl IPTorrentsSource {
             name,
             site_link,
             client,
+            downloader,
             cookie: parking_lot::RwLock::new(cookie.to_string()),
             refresher: None,
             password_login: false,
@@ -150,7 +162,10 @@ impl IPTorrentsSource {
             if let Some(referer) = referer {
                 request = request.header(header::REFERER, referer);
             }
-            let response = request.send().await?;
+            let response = request
+                .send()
+                .await
+                .map_err(crate::services::indexer_destination::redacted_send_error)?;
             let text = crate::services::http_client::response_text_limited(
                 response,
                 crate::services::http_client::INDEXER_RESPONSE_LIMIT,
@@ -718,15 +733,19 @@ impl Source for IPTorrentsSource {
     async fn download(&self, link: &str) -> Result<Vec<u8>> {
         for attempt in 0..2 {
             self.rate_limiter.wait_for_permit().await;
-            let mut request = self
-                .client
-                .get(link)
-                .header(header::REFERER, &self.site_link);
+            let mut scoped = header::HeaderMap::new();
+            if let Ok(referer) = header::HeaderValue::from_str(&self.site_link) {
+                scoped.insert(header::REFERER, referer);
+            }
             let cookie = self.cookie.read().clone();
             if !cookie.is_empty() {
-                request = request.header(header::COOKIE, cookie);
+                scoped.insert(header::COOKIE, header::HeaderValue::from_str(&cookie)?);
             }
-            let response = request.send().await?;
+            let credentials = crate::services::indexer_destination::ScopedCredentials::for_site(
+                &self.site_link,
+                scoped,
+            );
+            let response = self.downloader.get(link, credentials.as_ref()).await?;
             let is_page = response
                 .headers()
                 .get(header::CONTENT_TYPE)

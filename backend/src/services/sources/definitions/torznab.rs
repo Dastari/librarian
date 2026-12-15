@@ -66,6 +66,8 @@ pub struct TorznabSource {
     /// Torznab category IDs used when a query specifies none.
     default_categories: Vec<i32>,
     client: Client,
+    /// Fetches result links under the site's destination policy.
+    downloader: crate::services::indexer_destination::IndexerDownloader,
     rate_limiter: RateLimitedClient,
     /// Populated once by `test_connection`'s `t=caps` call; falls back to
     /// `fallback_capabilities` until then (or forever, if `t=caps` fails).
@@ -107,6 +109,8 @@ impl TorznabSource {
             .unwrap_or_default();
 
         let fallback_capabilities = Self::default_capabilities(&default_categories);
+        let destination =
+            crate::services::indexer_destination::DestinationPolicy::for_site(&site_link);
 
         Ok(Self {
             id,
@@ -115,13 +119,22 @@ impl TorznabSource {
             api_base,
             api_key: api_key.to_string(),
             default_categories,
-            client: crate::services::http_client::outbound_client_builder(
-                crate::services::http_client::OutboundHttpProfile::Indexer,
+            client: crate::services::indexer_destination::indexer_client_builder(
+                destination.clone(),
             )
             .gzip(true)
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
             .build()?,
+            downloader: crate::services::indexer_destination::IndexerDownloader::new(
+                destination,
+                |builder| {
+                    builder
+                        .gzip(true)
+                        .timeout(Duration::from_secs(30))
+                        .connect_timeout(Duration::from_secs(10))
+                },
+            )?,
             rate_limiter: RateLimitedClient::for_indexer(),
             capabilities: OnceLock::new(),
             fallback_capabilities,
@@ -340,7 +353,8 @@ impl Source for TorznabSource {
             .get(&self.api_base)
             .query(&[("t", "caps"), ("apikey", self.api_key.as_str())])
             .send()
-            .await?;
+            .await
+            .map_err(crate::services::indexer_destination::redacted_send_error)?;
 
         let status = response.status();
         let body = crate::services::http_client::response_text_limited(
@@ -417,7 +431,8 @@ impl Source for TorznabSource {
             .get(&self.api_base)
             .query(&params)
             .send()
-            .await?;
+            .await
+            .map_err(crate::services::indexer_destination::redacted_send_error)?;
         let status = response.status();
         let body = crate::services::http_client::response_text_limited(
             response,
@@ -445,7 +460,7 @@ impl Source for TorznabSource {
             anyhow::bail!("Magnet links are not directly downloadable");
         }
         self.rate_limiter.wait_for_permit().await;
-        let response = self.client.get(link).send().await?;
+        let response = self.downloader.get(link, None).await?;
         if !response.status().is_success() {
             return Err(anyhow!(
                 "Download failed with status: {}",

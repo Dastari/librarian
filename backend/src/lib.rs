@@ -170,6 +170,15 @@ async fn async_main() -> anyhow::Result<()> {
             "Forwarded scheme headers will only be accepted from configured trusted proxies"
         );
     }
+    crate::services::indexer_destination::set_trusted_networks(
+        config.indexer_trusted_networks.clone(),
+    );
+    if !config.indexer_trusted_networks.is_empty() {
+        tracing::info!(
+            trusted_network_count = config.indexer_trusted_networks.len(),
+            "Indexer sources may also reach the configured trusted local networks"
+        );
+    }
     if let Some(command) = cli.backup_restore {
         return run_backup_restore(config.as_ref(), command).await;
     }
