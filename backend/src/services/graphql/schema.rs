@@ -19,8 +19,8 @@ use crate::services::graphql::mutations::{
     ServerUpdateMutations, ServerUpdateQueries, SubtitleActionMutations,
 };
 use crate::services::graphql::queries::{
-    ArtworkQueries, BackupQueries, ContentStatusQueries, FilesystemQueries, GenreQueries,
-    ResumeQueries, SourceCapabilityQueries, StatisticsQueries,
+    AcquisitionReadinessQueries, ArtworkQueries, BackupQueries, ContentStatusQueries,
+    FilesystemQueries, GenreQueries, ResumeQueries, SourceCapabilityQueries, StatisticsQueries,
 };
 use crate::services::graphql::subscriptions::filesystem::FilesystemChangeBroker;
 use crate::services::graphql::subscriptions::{
@@ -130,7 +130,7 @@ macro_rules! librarian_schema_roots {
         // Written only by the capacity job (Q146): a client must not fake a reading.
         StorageVolume,
     ],
-    extra_query_types: [ArtworkQueries, FilesystemQueries, ServerConnectionQueries, DownloadsMoveQueries, SourceCustomQueries, BackupQueries, ContentStatusQueries, ResumeQueries, SourceCapabilityQueries, GenreQueries, StatisticsQueries, ServerUpdateQueries],
+    extra_query_types: [ArtworkQueries, FilesystemQueries, ServerConnectionQueries, DownloadsMoveQueries, SourceCustomQueries, BackupQueries, ContentStatusQueries, ResumeQueries, SourceCapabilityQueries, GenreQueries, StatisticsQueries, ServerUpdateQueries, AcquisitionReadinessQueries],
     extra_mutation_types: [ArtworkMutations, AuthMutations, FilesystemMutations, LibraryScanMutations, TorrentClientMutations, MovieMetadataMutations, PersonMetadataMutations, ShowMetadataMutations, AlbumMetadataMutations, AudiobookMetadataMutations, SourceCustomMutations, CastMutations, BackupMutations, AutoDownloadMutations, QualityMutations, NotificationFeedMutations, MaintenanceMutations, FeedMutations, RecommendationMutations, ServerConnectionMutations, DownloadsMoveMutations, SubtitleActionMutations, DeviceActionMutations, ServerUpdateMutations, AccountMutations],
     extra_subscription_types: [BackupSubscriptions, FilesystemSubscriptions, TorrentRuntimeSubscriptions, SessionSubscriptions, SourceCapabilitySubscriptions],
         }

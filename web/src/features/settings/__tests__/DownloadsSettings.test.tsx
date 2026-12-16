@@ -5,6 +5,7 @@ import { useReducer } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  AcquisitionReadinessDocument,
   AppSettingsByCategoryDocument,
   EntityAppSettingCreateDocument,
   EntityAppSettingUpdateDocument,
@@ -54,6 +55,13 @@ const createMock = (key: string, value: string, category: string) => {
   return { called, mock: { request: { query: EntityAppSettingCreateDocument, variables: { input: { key, value, category } } }, result: called } };
 };
 
+/** Nothing to fix: the client's readiness notice stays hidden. */
+const readinessMock = {
+  request: { query: AcquisitionReadinessDocument, variables: {} },
+  variableMatcher: () => true,
+  result: { data: { acquisitionReadiness: { __typename: "AcquisitionReadiness", ready: true, schedulerEnabled: true, usableSources: 1, watchedFeeds: 0, qualityProfile: null, suggestedDownloadDir: null, checks: [] } } },
+};
+
 const base = (extra: unknown[] = []) => [
   categoryMock("torrent", TORRENT),
   categoryMock("auto_download", [
@@ -62,6 +70,7 @@ const base = (extra: unknown[] = []) => [
     ["auto_download.search_backoff_minutes", "360"],
   ]),
   blocklistMock,
+  readinessMock,
   ...extra,
 ];
 
@@ -69,7 +78,7 @@ const mount = (extra: unknown[] = []) => renderWithProviders(<DownloadsSettings 
 
 /** A server that has never been given an automatic-downloads setting. */
 const mountFresh = (extra: unknown[] = []) => renderWithProviders(<DownloadsSettings />, {
-  mocks: [categoryMock("torrent", TORRENT), categoryMock("auto_download", []), blocklistMock, ...extra] as never,
+  mocks: [categoryMock("torrent", TORRENT), categoryMock("auto_download", []), blocklistMock, readinessMock, ...extra] as never,
 });
 
 /** Duration and size fields read what was typed and commit on blur. */

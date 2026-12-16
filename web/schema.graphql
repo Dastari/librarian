@@ -3,6 +3,134 @@ type AccountActionResult {
 	error: String
 }
 
+"""
+The kind of media a request is for, which decides the sources that can search for it.
+"""
+enum AcquisitionKind {
+	TV
+	MOVIE
+	MUSIC
+	AUDIOBOOK
+}
+
+"""
+What a request's search truly did.
+"""
+enum AcquisitionOutcome {
+	"""
+	A release was sent to the download client (or was already there).
+	"""
+	QUEUED
+	"""
+	Nothing was searched now; the scheduler searches it on its next pass.
+	"""
+	SCHEDULED
+	"""
+	Wanted, but not out yet (an episode before air time and grace, a movie before release).
+	"""
+	WAITING_FOR_RELEASE
+	"""
+	Releases were found and none was acceptable (quality profile, wrong title, blocklist).
+	"""
+	FILTERED
+	"""
+	No source returned a release.
+	"""
+	UNAVAILABLE
+	"""
+	Something must be fixed first: no usable source, the client or its folder, disk space.
+	"""
+	BLOCKED
+	"""
+	A grab was attempted and failed.
+	"""
+	FAILED
+	"""
+	Nothing in scope is missing and wanted.
+	"""
+	NOTHING_MISSING
+}
+
+"""
+Everything a request depends on, for one kind of media and optionally one title.
+"""
+type AcquisitionReadiness {
+	"""
+	Nothing is blocked: a release that is found can be downloaded.
+	"""
+	ready: Boolean!
+	"""
+	Automatic downloads are on, so what is not found now is searched again.
+	"""
+	schedulerEnabled: Boolean!
+	"""
+	Sources that can search for this kind now.
+	"""
+	usableSources: Int!
+	"""
+	Enabled RSS feeds, which the scheduler reads whether or not a source can search.
+	"""
+	watchedFeeds: Int!
+	"""
+	The quality profile that applies, when a library or title was named.
+	"""
+	qualityProfile: String
+	"""
+	A folder Librarian can write to, offered when the download folder is unusable.
+	"""
+	suggestedDownloadDir: String
+	checks: [AcquisitionReadinessCheck!]!
+}
+
+"""
+What part of acquisition a check is about.
+"""
+enum AcquisitionReadinessArea {
+	SCHEDULER
+	SOURCES
+	CLIENT
+	DOWNLOAD_FOLDER
+	SESSION_FOLDER
+	SPACE
+	QUALITY_PROFILE
+}
+
+"""
+One finding, with where to fix it. Never carries a credential value.
+"""
+type AcquisitionReadinessCheck {
+	area: AcquisitionReadinessArea!
+	level: AcquisitionReadinessLevel!
+	title: String!
+	detail: String
+	"""
+	An app path that fixes it (`/settings/sources`), when there is one.
+	"""
+	fixPath: String
+	fixLabel: String
+}
+
+"""
+What to check. Everything is optional: with nothing set the report covers every source.
+"""
+input AcquisitionReadinessInput {
+	kind: AcquisitionKind
+	libraryId: String
+	showId: String
+	movieId: String
+	albumId: String
+	audiobookId: String
+}
+
+"""
+How a check stands. `Blocked` means a request cannot be downloaded until it is fixed.
+"""
+enum AcquisitionReadinessLevel {
+	READY
+	WARNING
+	BLOCKED
+}
+
 input AddAlbumInput {
 	libraryId: String!
 	musicbrainzId: String!
@@ -12468,6 +12596,11 @@ type Query {
 	"""
 	tvAppRelease: TvAppRelease
 	"""
+	The scheduler, sources, download client, folders, free space and quality profile a request
+	depends on. Credentials are named, never shown.
+	"""
+	acquisitionReadiness(input: AcquisitionReadinessInput): AcquisitionReadiness!
+	"""
 	Get a list of #plural_name with optional filtering, sorting, and pagination
 	List Library records
 	"""
@@ -15632,6 +15765,9 @@ input SearchMissingInput {
 }
 
 type SearchMissingPayload {
+	"""
+	The search ran. False when it was blocked (`outcome` BLOCKED) or every grab failed.
+	"""
 	success: Boolean!
 	error: String
 	"""
@@ -15642,6 +15778,27 @@ type SearchMissingPayload {
 	Targets actually searched for.
 	"""
 	searched: Int!
+	"""
+	What the search truly did (design.md Q157).
+	"""
+	outcome: AcquisitionOutcome!
+	"""
+	The scheduler will search what is left again. False while automatic downloads are off,
+	when nothing is left, and when something must be fixed first.
+	"""
+	retryScheduled: Boolean!
+	"""
+	Why, in one line for people: the first blocker or the first reason nothing was taken.
+	"""
+	detail: String
+	"""
+	What must be fixed before anything can download, with where to fix it.
+	"""
+	blockers: [AcquisitionReadinessCheck!]!
+	"""
+	Wanted items in scope that are not out yet.
+	"""
+	upcoming: Int!
 }
 
 """

@@ -9,6 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
 
 import { Button } from "@/components/ui";
+import { AcquisitionReadinessPanel } from "@/features/acquisition/AcquisitionReadinessPanel";
 import { MODE_HELP } from "@/features/acquisition/mode";
 import { FreeSpaceCell } from "@/features/libraries/FreeSpaceCell";
 import { spaceThresholds } from "@/features/libraries/volumeSpace";
@@ -56,6 +57,9 @@ const schema = z.object({
   removeAfterImport: z.boolean(),
 });
 type Values = z.input<typeof schema>;
+
+/** The client's own readiness: shown here only when something needs fixing (design.md Q157). */
+const CLIENT_READINESS = ["CLIENT", "DOWNLOAD_FOLDER", "SESSION_FOLDER"] as const;
 
 export function DownloadsSettings() {
   const torrent = useAppSettings("torrent");
@@ -151,6 +155,7 @@ export function DownloadsSettings() {
         </SettingsSection>
 
         <SettingsSection title="Torrent client" width="readable" description="The client reads these settings when it starts, so every change on this page, including seeding, takes effect after the server restarts. Moving the download folder restarts the client itself.">
+          <AcquisitionReadinessPanel areas={CLIENT_READINESS} hideWhenReady />
           <SettingRow
             label="Download folder"
             description={<><span className="font-mono text-foreground [overflow-wrap:anywhere]">{downloadDir || "/data/downloads"}</span><br />A folder on this server or on a saved network share. Moving it checks a copy you made first, then points every torrent at it.</>}

@@ -8,6 +8,7 @@ import { useMemo, type ReactNode } from "react";
 
 import { Button } from "@/components/ui";
 import { MODE_HELP, MODE_SEGMENTS } from "@/features/acquisition/mode";
+import { useSearchOutcomeToast } from "@/features/acquisition/useSearchOutcomeToast";
 import { EntityLibraryGetDocument, QualityProfilesListDocument, SearchMissingDocument, type AutoDownloadMode, type SearchMissingInput } from "@/graphql/generated/graphql";
 import { errorMessage } from "@/lib/graphql/errors";
 import { useLiveQuery as useQuery } from "@/lib/graphql/live/hooks";
@@ -60,11 +61,12 @@ export function DownloadSettingsFields({ libraryId, scope, active, mode, profile
 /** Search for whatever a title is still missing, now, ignoring the usual retry delay. */
 export function SearchNowRow({ scope }: { scope: SearchMissingInput }) {
   const [searchMissing, { loading }] = useMutation(SearchMissingDocument);
+  const showOutcome = useSearchOutcomeToast();
   const search = async () => {
     try {
       const result = (await searchMissing({ variables: { input: scope } })).data?.searchMissing;
-      if (result?.success) toast.success(result.searched === 0 ? "Nothing is missing here" : `Searched ${result.searched}, grabbed ${result.queued}`);
-      else toast.warning(result?.error ?? "The search did not run");
+      if (result) showOutcome(result, scope.season != null ? `season ${scope.season}` : "this title");
+      else toast.warning("The search did not run");
     } catch (error) {
       toast.danger(errorMessage(error));
     }

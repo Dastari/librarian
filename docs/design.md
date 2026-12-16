@@ -3300,3 +3300,40 @@ in the URL (Chrome on desktop and Android only); (2) "Play on" a Librarian app: 
 browser) holds a live connection to the server, so a phone anywhere can tell it what to play, as Plex and Spotify
 Connect do; (3) a small helper on the home network that relays discovery and control for DLNA, which browsers
 cannot speak.
+
+### Q157: How does Librarian know a request can really download, and what does it say happened?
+**Answer:** By checking everything a download depends on before accepting a request, and by reporting what the search
+truly did instead of promising a download (`services/acquisition_readiness.rs`; issues #55 and #56).
+- **Readiness** (`acquisitionReadiness(input)`, admin-only, read-only) reports, for a kind of media, a library or one
+  title: the scheduler (`auto_download.enabled`); the sources that can search that kind, and each enabled source whose
+  required credentials are empty (named by key, e.g. "Needs: ApiKey"), whose saved sign-in cannot be decrypted, or whose
+  sign-in was refused; the download client; the download folder; the session folder; the download disk's stored
+  free-space reading (Q146); and the quality profile that applies. Each check is `READY`, `WARNING` or `BLOCKED`, says
+  why, and links to the screen that fixes it. Credential values never leave the server.
+- **Folders are inspected, not probed.** A local folder is checked with `faccessat(W_OK|X_OK, AT_EACCESS)`, so the answer
+  is for the account Librarian runs as (named with its uid). A missing folder is fine when its nearest existing parent is
+  writable (a fresh install makes it on the first download); otherwise it is blocked, and a writable default is
+  suggested (`DOWNLOADS_PATH` or `./data/downloads`, then `downloads` beside the database). A share folder is looked up
+  only: an unreachable share is *offline* (the setting is kept and downloads wait, Q103), while a share that answers
+  without the folder is a *bad path*. A session folder the client could not use (it fell back to a temporary folder) or
+  that is on a share is a warning: downloads work, progress does not survive a restart (Q106). Nothing is changed
+  for anyone: no setting is rewritten and no existing torrent or path is touched.
+- **A repaired folder is used without a restart.** The client remembers a download folder that was unusable at start;
+  every add, `searchMissing` and scheduled pass probes it again (make, write and remove a probe file) and clears the
+  problem once it works. While it is still unusable a pass searches nothing (no backoff is spent and no grab is recorded
+  as failed).
+- **Accepting a request:** `searchMissing` refuses with `outcome: BLOCKED`, `success: false` and the blockers when no
+  source can search (and no RSS feed is watched), the client is not running, or the download folder cannot be used.
+  Automatic downloads being off is not a blocker for a search someone starts.
+- **Outcomes:** `QUEUED` (sent to the client, or already there), `SCHEDULED` (left for the next pass), `WAITING_FOR_RELEASE`
+  (wanted but not aired or released yet; `upcoming` counts them), `FILTERED` (releases found, none acceptable: profile,
+  wrong title, blocklist, pack contents), `UNAVAILABLE` (nothing found), `BLOCKED`, `FAILED` (a grab failed) and
+  `NOTHING_MISSING`. `retryScheduled` is true only when automatic downloads are on and something is left, so "it will
+  download when a match turns up" is said only when the scheduler will look again. With no searchable source but RSS
+  feeds watched and automatic downloads on, a request is `SCHEDULED` (a feed may list it).
+- **UI:** the after-add dialog shows the readiness for the title (one line when nothing needs doing, otherwise each
+  blocker and warning with its fix); the outcome toast comes from one helper (`features/acquisition/readiness.ts`) used
+  by the after-add dialog and a title's Search now; Settings › Downloads shows the client and folder problems.
+- **Limits:** the share check cannot prove a share folder writable without writing (the client's start-up and add-time
+  probes do); feeds are counted, not matched to the title's library; albums and audiobooks are never reported as waiting
+  for release.

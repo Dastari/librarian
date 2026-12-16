@@ -1,5 +1,6 @@
 //! GraphQL query modules (non-entity, domain-specific).
 
+pub mod acquisition_readiness;
 pub mod artwork;
 pub mod backup;
 pub mod content_status;
@@ -9,6 +10,7 @@ pub mod resume;
 pub mod source_capabilities;
 pub mod statistics;
 
+pub use acquisition_readiness::AcquisitionReadinessQueries;
 pub use artwork::ArtworkQueries;
 pub use backup::BackupQueries;
 pub use content_status::ContentStatusQueries;

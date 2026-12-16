@@ -239,6 +239,35 @@ pub struct AutoDownloadRunSummary {
     /// Left for the next tick because the hourly search budget was used up (air-time pass).
     pub budget_skipped: usize,
     pub errors: Vec<String>,
+    /// Searched, and no source returned a release (`describe_no_grab`: "no release found").
+    pub unavailable: usize,
+    /// Searched, releases were found, and none was acceptable: below the quality profile, for
+    /// something else, blocklisted, or a pack without the missing files.
+    pub filtered: usize,
+    /// Not searchable: no enabled source can take this kind of search.
+    pub no_source: usize,
+    /// A release was chosen but not sent: the download folder's disk is too full for it.
+    pub storage_refused: usize,
+    /// The chosen release was already in the download client.
+    pub already_queued: usize,
+    /// Grabs that were attempted and failed (also listed in `errors`).
+    pub failed: usize,
+    /// The first few reasons nothing was taken, one line each, for people (no secrets).
+    pub reasons: Vec<String>,
+    /// Set when the pass did not search at all because the download client cannot accept a
+    /// download (its folder is unusable or not reachable). Nothing was searched or grabbed.
+    pub blocked: Option<String>,
+}
+
+/// How many reasons a summary keeps.
+const MAX_SUMMARY_REASONS: usize = 3;
+
+impl AutoDownloadRunSummary {
+    fn note_reason(&mut self, label: &str, why: &str) {
+        if self.reasons.len() < MAX_SUMMARY_REASONS {
+            self.reasons.push(format!("{label}: {why}"));
+        }
+    }
 }
 
 fn string_eq(value: &str) -> StringFilter {
@@ -1210,6 +1239,90 @@ async fn discover_movie_candidates(
     Ok(out)
 }
 
+/// How many items the scope wants that are not out yet: episodes before their air time and grace
+/// period, movies before their release. Discovery leaves these out; the scheduler searches them
+/// once they are out, so a request that finds nothing to search now is waiting, not done. Shows
+/// and movies only (albums and audiobooks are searched once their date has passed, with no
+/// waiting state to report).
+pub async fn count_upcoming(
+    db: &Database,
+    scope: &HuntScope,
+    settings: &AutoDownloadSettings,
+    now: DateTime<Utc>,
+) -> Result<usize> {
+    let mut upcoming = 0;
+    if scope.wants_shows() {
+        let mut filter = ShowWhereInput::default();
+        if let Some(library_id) = &scope.library_id {
+            filter.library_id = Some(string_eq(library_id));
+        }
+        if let Some(show_id) = &scope.show_id {
+            filter.id = Some(string_eq(show_id));
+        }
+        for show in Show::query(db.pool()).filter(filter).fetch_all().await? {
+            let (enabled, mode) =
+                normalize_auto_download(show.auto_download, show.auto_download_mode);
+            if !enabled {
+                continue;
+            }
+            let episodes = Episode::query(db.pool())
+                .filter(EpisodeWhereInput {
+                    show_id: Some(string_eq(&show.id)),
+                    ..Default::default()
+                })
+                .fetch_all()
+                .await?;
+            upcoming += episodes
+                .iter()
+                .filter(|episode| {
+                    episode.media_file_id.is_none()
+                        && !is_ignored(episode.ignored)
+                        && (mode == AutoDownloadMode::All || episode.wanted)
+                        && scope.season.is_none_or(|season| episode.season == season)
+                        && not_yet(classify_episode(
+                            episode.air_date.as_deref(),
+                            episode.air_stamp.as_deref(),
+                            now,
+                            settings,
+                        ))
+                })
+                .count();
+        }
+    }
+    if scope.wants_movies() {
+        let mut filter = MovieWhereInput {
+            monitored: Some(bool_eq(true)),
+            wanted: Some(bool_eq(true)),
+            ..Default::default()
+        };
+        if let Some(library_id) = &scope.library_id {
+            filter.library_id = Some(string_eq(library_id));
+        }
+        if let Some(movie_id) = &scope.movie_id {
+            filter.id = Some(string_eq(movie_id));
+            filter.wanted = None;
+        }
+        for movie in Movie::query(db.pool()).filter(filter).fetch_all().await? {
+            if is_ignored(movie.ignored) || movie.media_file_id.is_some() {
+                continue;
+            }
+            let home_release = home_release_instant(
+                movie.digital_release_date.as_deref(),
+                movie.physical_release_date.as_deref(),
+            );
+            if not_yet(movie_timing(
+                movie.release_date.as_deref(),
+                home_release,
+                now,
+                settings,
+            )) {
+                upcoming += 1;
+            }
+        }
+    }
+    Ok(upcoming)
+}
+
 /// Everything the scope names that is wanted right now, with each target's timing and identity.
 /// `now` and the settings are parameters so a pass is reproducible.
 pub async fn discover_candidates(
@@ -1981,6 +2094,14 @@ async fn try_candidate(
         Ok(ranked) => ranked,
         Err(facts) => {
             let why = describe_no_grab(&facts);
+            if facts.sources == 0 {
+                summary.no_source += 1;
+            } else if facts.seen == 0 {
+                summary.unavailable += 1;
+            } else {
+                summary.filtered += 1;
+            }
+            summary.note_reason(&candidate.label, &why);
             info!(
                 candidate = %candidate.label,
                 trigger = ctx.trigger.tag(),
@@ -2007,6 +2128,8 @@ async fn try_candidate(
     let (best, wanted_files) = match choose_by_contents(ctx, candidate, ranked).await {
         Ok(choice) => choice,
         Err(why) => {
+            summary.filtered += 1;
+            summary.note_reason(&candidate.label, &why);
             info!(
                 candidate = %candidate.label,
                 trigger = ctx.trigger.tag(),
@@ -2033,6 +2156,11 @@ async fn try_candidate(
             release = %release.title,
             "Auto-download: best release had neither a magnet URI nor a download link; skipping"
         );
+        summary.filtered += 1;
+        summary.note_reason(
+            &candidate.label,
+            &format!("'{}' has no magnet or download link", release.title),
+        );
         ctx.trail
             .waiting(
                 &candidate.library_id,
@@ -2050,6 +2178,8 @@ async fn try_candidate(
     // counting it as a failed grab.
     if let Some(reason) = super::storage_capacity::download_refusal(&ctx.env.db, release.size).await
     {
+        summary.storage_refused += 1;
+        summary.note_reason(&candidate.label, &reason);
         info!(
             candidate = %candidate.label,
             release = %release.title,
@@ -2100,6 +2230,7 @@ async fn try_candidate(
             Ok(true)
         }
         Ok(None) => {
+            summary.already_queued += 1;
             ctx.trail
                 .waiting(
                     &candidate.library_id,
@@ -2121,6 +2252,7 @@ async fn try_candidate(
                 release.title,
                 candidate.label
             );
+            summary.failed += 1;
             summary
                 .errors
                 .push(format!("{}: {}", candidate.label, error));
@@ -2213,6 +2345,18 @@ pub async fn run_pass(
         ..Default::default()
     };
     if candidates.is_empty() {
+        return Ok(summary);
+    }
+
+    // Searching is pointless while the client cannot take a download: nothing is searched, so no
+    // backoff is spent and no grab is recorded as failed (Q157).
+    if let Some(problem) = torrent_service.recheck_download_dir().await {
+        warn!(
+            trigger = trigger.tag(),
+            count = summary.candidates_considered,
+            "Auto-download: not searching, the download client cannot accept downloads: {problem}"
+        );
+        summary.blocked = Some(problem);
         return Ok(summary);
     }
 

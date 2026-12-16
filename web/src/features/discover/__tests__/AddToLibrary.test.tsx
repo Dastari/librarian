@@ -14,6 +14,8 @@ const mocks = vi.hoisted(() => ({
   addMovie: vi.fn(),
   updateMovie: vi.fn(),
   searchMissing: vi.fn(),
+  readiness: null as unknown,
+  toast: { success: vi.fn(), info: vi.fn(), warning: vi.fn(), danger: vi.fn() },
 }));
 
 vi.mock("@tanstack/react-router", async (original) => ({ ...(await original<typeof import("@tanstack/react-router")>()), useNavigate: () => mocks.navigate }));
@@ -24,12 +26,22 @@ vi.mock("@/lib/graphql/live/hooks", () => ({
 vi.mock("@/features/downloads/ReleaseSearchDialog", () => ({
   ReleaseSearchDialog: ({ isOpen, target }: { isOpen: boolean; target?: { movieId?: string } }) => (isOpen ? <div>Releases for {target?.movieId}</div> : null),
 }));
+vi.mock("glass-ux/toast", async (original) => ({ ...(await original<typeof import("glass-ux/toast")>()), toast: mocks.toast }));
 vi.mock("@apollo/client/react", () => ({
+  useQuery: () => ({ data: mocks.readiness ? { acquisitionReadiness: mocks.readiness } : undefined, error: undefined }),
   useMutation: (document: { definitions: Array<{ name?: { value: string } }> }) => {
     const name = document.definitions[0]?.name?.value;
     return [name === "AddMovie" ? mocks.addMovie : name === "EntityMovieUpdate" ? mocks.updateMovie : name === "SearchMissing" ? mocks.searchMissing : vi.fn()];
   },
 }));
+
+const READY = {
+  ready: true, schedulerEnabled: true, usableSources: 2, watchedFeeds: 0, qualityProfile: "HD", suggestedDownloadDir: null,
+  checks: [{ area: "SCHEDULER", level: "READY", title: "Automatic downloads are on", detail: null, fixPath: null, fixLabel: null }],
+};
+const outcome = (patch: Record<string, unknown>) => ({
+  success: true, error: null, queued: 0, searched: 1, outcome: "UNAVAILABLE", retryScheduled: false, detail: null, upcoming: 0, blockers: [], ...patch,
+});
 
 const movie: AddTarget = { kind: "movie", tmdbId: 27205, title: "Inception", year: 2010, imdbId: "tt1375666" };
 const wrapper = ({ children }: { children: ReactNode }) => <TooltipProvider><ActionProvider navigate={vi.fn()}>{children}</ActionProvider></TooltipProvider>;
@@ -45,7 +57,8 @@ describe("AddToLibrary", () => {
     mocks.libraries = [films];
     mocks.addMovie.mockResolvedValue({ data: { addMovie: { success: true, error: null, movie: { id: "m1" } } } });
     mocks.updateMovie.mockResolvedValue({ data: { updateMovie: { success: true, error: null } } });
-    mocks.searchMissing.mockResolvedValue({ data: { searchMissing: { success: true, searched: 1, queued: 1, error: null } } });
+    mocks.readiness = READY;
+    mocks.searchMissing.mockResolvedValue({ data: { searchMissing: outcome({ outcome: "QUEUED", queued: 1 }) } });
   });
 
   const add = async () => {
@@ -73,6 +86,46 @@ describe("AddToLibrary", () => {
     await waitFor(() => expect(mocks.searchMissing).toHaveBeenCalledWith({ variables: { input: { movieId: "m1" } } }));
     expect(mocks.updateMovie).toHaveBeenCalledWith({ variables: { id: "m1", input: { monitored: true, wanted: true } } });
     await waitFor(() => expect(mocks.navigate).toHaveBeenCalled());
+  });
+
+  it("says what it will use when nothing needs fixing", async () => {
+    await add();
+    expect(await screen.findByText("2 sources, HD quality. Automatic downloads are on.")).toBeInTheDocument();
+  });
+
+  it("shows what blocks a download, with its fix, before anything is chosen", async () => {
+    mocks.readiness = {
+      ...READY, ready: false, usableSources: 0,
+      checks: [{ area: "SOURCES", level: "BLOCKED", title: "No source can search for movies", detail: "No source is enabled.", fixPath: "/settings/sources", fixLabel: "Set up a source" }],
+    };
+    await add();
+    expect(await screen.findByText("No source can search for movies")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Set up a source" }));
+    expect(mocks.navigate).toHaveBeenCalledWith({ to: "/settings/sources" });
+  });
+
+  it("never promises a later download when nothing was found and automatic downloads are off", async () => {
+    mocks.searchMissing.mockResolvedValue({ data: { searchMissing: outcome({ outcome: "UNAVAILABLE", retryScheduled: false }) } });
+    await add();
+    await userEvent.click(await screen.findByText("Download automatically"));
+    await waitFor(() => expect(mocks.toast.warning).toHaveBeenCalled());
+    const [title, options] = mocks.toast.warning.mock.calls[0] as [string, { description?: string; action?: { label: string } }];
+    expect(title).toBe("No release found for Inception");
+    expect(options.description).toMatch(/will not be searched again/);
+    expect(options.action?.label).toBe("Turn on automatic downloads");
+    expect(mocks.toast.success).not.toHaveBeenCalled();
+  });
+
+  it("reports a blocked request as blocked, not as success", async () => {
+    mocks.searchMissing.mockResolvedValue({ data: { searchMissing: outcome({
+      success: false, outcome: "BLOCKED", searched: 0,
+      blockers: [{ area: "DOWNLOAD_FOLDER", level: "BLOCKED", title: "Librarian cannot write to the download folder", detail: "/data/downloads: Permission denied.", fixPath: "/settings/downloads", fixLabel: "Choose a download folder" }],
+    }) } });
+    await add();
+    await userEvent.click(await screen.findByText("Download automatically"));
+    await waitFor(() => expect(mocks.toast.danger).toHaveBeenCalled());
+    expect(mocks.toast.danger.mock.calls[0]?.[0]).toBe("Inception cannot download yet");
+    expect(mocks.toast.success).not.toHaveBeenCalled();
   });
 
   it("opens release search against the new title", async () => {

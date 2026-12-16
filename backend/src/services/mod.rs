@@ -31,6 +31,7 @@
 #![allow(unused_imports)]
 
 pub mod account_security;
+pub mod acquisition_readiness;
 pub mod artwork;
 pub mod artwork_choice;
 pub mod auth;
