@@ -74,6 +74,11 @@ pub struct RefreshToken {
     #[sortable]
     pub expires_at: String,
 
+    /// Absolute deadline for the session family (agql-auth 0.27+). Private: stored for
+    /// refresh rotation bounds and never exposed in the GraphQL schema.
+    #[graphql_orm(private)]
+    pub session_expires_at: Option<String>,
+
     #[graphql(name = "createdAt")]
     #[filterable(type = "date")]
     #[sortable]

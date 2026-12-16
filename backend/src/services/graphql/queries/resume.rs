@@ -50,6 +50,7 @@ impl ResumeShelf {
 #[derive(Default)]
 pub struct ResumeQueries;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl ResumeQueries {
     /// Latest personal checkpoint per readable movie, show, album or book.

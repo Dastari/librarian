@@ -11,6 +11,7 @@ async fn main() -> anyhow::Result<()> {
         "Schema-export-only build: exporting actual merged SDL; backend runtime qualification remains pending."
     );
     let db = librarian::db::Database::connect_sqlite("sqlite::memory:").await?;
+    let db = librarian::services::DatabaseService::new(db).pool().clone();
     let schema = librarian::graphql::build_schema(
         db,
         (),

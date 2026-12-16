@@ -828,7 +828,7 @@ async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
 }
 
 fn install_rustls_crypto_provider() {
-    if rustls::crypto::ring::default_provider()
+    if rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .is_err()
     {

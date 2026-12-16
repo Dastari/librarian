@@ -247,6 +247,7 @@ fn parse_bound(value: Option<&str>, name: &str) -> Result<Option<DateTime<Utc>>>
         .transpose()
 }
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl StatisticsQueries {
     /// Totals, days, weeks, top titles, genres, streaks and devices for one person (yours by

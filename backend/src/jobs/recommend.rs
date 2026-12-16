@@ -397,6 +397,7 @@ async fn catalogue_releases(
     }
     let items = match RssFeedItem::query(db.pool())
         .filter(filter)
+        .with_max_limit(400)
         .limit(400)
         .fetch_all()
         .await

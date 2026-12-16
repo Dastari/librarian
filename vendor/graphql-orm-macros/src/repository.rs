@@ -41,7 +41,7 @@ pub(crate) fn ensure_repository_declaration(input: &DeriveInput) -> syn::Result<
         ));
     }
     let backend = resolve_backend(
-        metadata.backend.as_deref(),
+        metadata.backend.as_ref(),
         input.ident.span(),
         "repository_entity",
     )?;
@@ -74,7 +74,12 @@ pub(crate) fn strip_entity_graphql_surface(
     let (create_authorizer, update_authorizer) = repository_write_authorizers(input)?;
 
     file.items.retain_mut(|item| match item {
-        Item::Impl(item_impl) if has_async_graphql_impl_attribute(&item_impl.attrs) => false,
+        Item::Impl(item_impl)
+            if has_async_graphql_impl_attribute(&item_impl.attrs)
+                || is_async_graphql_output_impl(item_impl) =>
+        {
+            false
+        }
         Item::Struct(item_struct) if item_struct.ident == where_name => {
             sanitize_plain_struct(item_struct, true, true);
             debug_impls.push(debug_impl(item_struct, &sensitive));
@@ -112,38 +117,33 @@ pub(crate) fn strip_entity_graphql_surface(
     Ok(output)
 }
 
-struct RepositorySensitiveEventRedactor<'a> {
+struct RepositorySensitiveEventRedactor {
     changed_event: syn::Ident,
-    fields: &'a BTreeSet<String>,
     redact_identity: bool,
 }
 
-impl VisitMut for RepositorySensitiveEventRedactor<'_> {
+impl VisitMut for RepositorySensitiveEventRedactor {
     fn visit_item_struct_mut(&mut self, item: &mut ItemStruct) {
-        if item.ident == self.changed_event {
-            if let Fields::Named(fields) = &mut item.fields {
-                fields.named = std::mem::take(&mut fields.named)
-                    .into_iter()
-                    .filter(|field| {
-                        field.ident.as_ref().is_none_or(|ident| {
-                            ident != "entity"
-                                && (!self.redact_identity || (ident != "id" && ident != "key"))
-                        })
+        if item.ident == self.changed_event
+            && let Fields::Named(fields) = &mut item.fields
+        {
+            fields.named = std::mem::take(&mut fields.named)
+                .into_iter()
+                .filter(|field| {
+                    field.ident.as_ref().is_none_or(|ident| {
+                        ident != "entity"
+                            && (!self.redact_identity || (ident != "id" && ident != "key"))
                     })
-                    .collect();
-            }
+                })
+                .collect();
         }
         visit_mut::visit_item_struct_mut(self, item);
     }
 
     fn visit_impl_item_fn_mut(&mut self, function: &mut syn::ImplItemFn) {
         if function.sig.ident == "__gom_capture_entity_state" {
-            let sensitive = self.fields.iter().collect::<Vec<_>>();
             function.block = parse_quote!({
-                ::graphql_orm::graphql::orm::entity_state_redacted(
-                    entity,
-                    &[#(#sensitive),*],
-                )
+                ::graphql_orm::graphql::orm::entity_state_redacted_for_entity(entity)
             });
         }
         visit_mut::visit_impl_item_fn_mut(self, function);
@@ -164,34 +164,6 @@ impl VisitMut for RepositorySensitiveEventRedactor<'_> {
                             || (self.redact_identity && (ident == "id" || ident == "key")))
                 })
                 .collect();
-        } else if type_name.is_some_and(|ident| ident == "MutationEvent") && self.redact_identity {
-            for field in &mut expression.fields {
-                if matches!(&field.member, syn::Member::Named(ident) if ident == "id") {
-                    field.expr = parse_quote!("[redacted]".to_string());
-                }
-            }
-        } else if type_name.is_some_and(|ident| ident == "MutationFieldValue") {
-            let sensitive = expression.fields.iter().any(|field| {
-                if !matches!(&field.member, syn::Member::Named(ident) if ident == "field") {
-                    return false;
-                }
-                let syn::Expr::Lit(literal) = &field.expr else {
-                    return false;
-                };
-                let syn::Lit::Str(value) = &literal.lit else {
-                    return false;
-                };
-                self.fields.contains(&value.value())
-            });
-            if sensitive {
-                for field in &mut expression.fields {
-                    if matches!(&field.member, syn::Member::Named(ident) if ident == "value") {
-                        field.expr = parse_quote!(::graphql_orm::graphql::orm::SqlValue::String(
-                            "[redacted]".to_string()
-                        ));
-                    }
-                }
-            }
         }
         visit_mut::visit_expr_struct_mut(self, expression);
     }
@@ -202,7 +174,7 @@ fn repository_write_authorizers(
 ) -> syn::Result<(Option<syn::ImplItem>, Option<syn::ImplItem>)> {
     let metadata = parse_entity_metadata(&input.attrs)?;
     let backend = resolve_backend(
-        metadata.backend.as_deref(),
+        metadata.backend.as_ref(),
         input.ident.span(),
         "repository_entity",
     )?;
@@ -215,11 +187,12 @@ fn repository_write_authorizers(
     let Fields::Named(fields) = &data.fields else {
         return Ok((None, None));
     };
-    let primary_keys = fields
-        .named
-        .iter()
-        .filter(|field| parse_field_metadata(field).is_ok_and(|meta| meta.is_primary_key))
-        .collect::<Vec<_>>();
+    let mut primary_keys = Vec::new();
+    for field in &fields.named {
+        if parse_field_metadata(field)?.is_primary_key {
+            primary_keys.push(field);
+        }
+    }
     let composite = primary_keys.len() > 1;
     let create_available = writable_backend && (!composite || metadata.repository_mutations);
     let update_available = create_available && !metadata.append_only;
@@ -232,14 +205,12 @@ fn repository_write_authorizers(
             .iter()
             .find(|field| field.ident.as_ref().is_some_and(|ident| ident == "id"))
     });
-    let auto_generated_pk = first_primary
-        .and_then(|field| {
-            parse_field_metadata(field).ok().map(|meta| {
-                meta.auto_generated
-                    .unwrap_or_else(|| field.ident.as_ref().is_some_and(|ident| ident == "id"))
-            })
-        })
-        .unwrap_or(false);
+    let auto_generated_pk = match first_primary {
+        Some(field) => parse_field_metadata(field)?
+            .auto_generated
+            .unwrap_or_else(|| field.ident.as_ref().is_some_and(|ident| ident == "id")),
+        None => false,
+    };
     let entity = &input.ident;
     let create_input = syn::Ident::new(&format!("Create{entity}Input"), entity.span());
     let update_input = syn::Ident::new(&format!("Update{entity}Input"), entity.span());
@@ -266,33 +237,33 @@ fn repository_write_authorizers(
         let policy = field_meta
             .write_policy
             .as_deref()
-            .map(|policy| quote! { Some(#policy) })
-            .unwrap_or_else(|| quote! { None });
+            .map(|policy| quote! { ::core::option::Option::Some(#policy) })
+            .unwrap_or_else(|| quote! { ::core::option::Option::None });
         let timestamp = field_meta.timestamp_behavior(&rust_name).exclude_input;
         let include_create =
             (!field_meta.is_primary_key || !auto_generated_pk) && !timestamp && field_meta.write;
         if include_create {
             create_checks.push(quote! {
                 db.ensure_repository_writable_field(
-                    None,
+                    ::core::option::Option::None,
                     #entity_name,
                     #api_name,
                     #policy,
-                    None,
-                    Some(&input.#ident as &(dyn ::std::any::Any + Send + Sync)),
+                    ::core::option::Option::None,
+                    ::core::option::Option::Some(&input.#ident as &(dyn ::std::any::Any + Send + Sync)),
                 ).await.map_err(::graphql_orm::graphql::errors::sqlx_error_from_public)?;
             });
         }
         if !field_meta.is_primary_key && !timestamp && field_meta.write {
             update_checks.push(quote! {
-                if let Some(value) = input.#ident.as_ref() {
+                if let ::core::option::Option::Some(value) = input.#ident.as_ref() {
                     db.ensure_repository_writable_field(
-                        None,
+                        ::core::option::Option::None,
                         #entity_name,
                         #api_name,
                         #policy,
                         existing,
-                        Some(value as &(dyn ::std::any::Any + Send + Sync)),
+                        ::core::option::Option::Some(value as &(dyn ::std::any::Any + Send + Sync)),
                     ).await.map_err(::graphql_orm::graphql::errors::sqlx_error_from_public)?;
                 }
             });
@@ -303,31 +274,31 @@ fn repository_write_authorizers(
             db: &'a ::graphql_orm::db::Database<B>,
             input: &'a (dyn ::std::any::Any + Send + Sync),
         ) -> ::graphql_orm::futures::future::BoxFuture<'a, ::graphql_orm::Result<()>> {
-            Box::pin(async move {
+            ::std::boxed::Box::pin(async move {
                 let input = input.downcast_ref::<#create_input>().ok_or_else(|| {
                     ::graphql_orm::sqlx::Error::Protocol(
                         concat!("repository create input type mismatch for ", stringify!(#entity)).to_string()
                     )
                 })?;
                 #(#create_checks)*
-                Ok(())
+                ::core::result::Result::Ok(())
             })
         }
     };
     let update_authorizer = update_available.then(|| parse_quote! {
         fn authorize_repository_update_fields<'a, B: ::graphql_orm::graphql::orm::OrmBackend>(
             db: &'a ::graphql_orm::db::Database<B>,
-            existing: Option<&'a (dyn ::std::any::Any + Send + Sync)>,
+            existing: ::core::option::Option<&'a (dyn ::std::any::Any + Send + Sync)>,
             input: &'a (dyn ::std::any::Any + Send + Sync),
         ) -> ::graphql_orm::futures::future::BoxFuture<'a, ::graphql_orm::Result<()>> {
-            Box::pin(async move {
+            ::std::boxed::Box::pin(async move {
                 let input = input.downcast_ref::<#update_input>().ok_or_else(|| {
                     ::graphql_orm::sqlx::Error::Protocol(
                         concat!("repository update input type mismatch for ", stringify!(#entity)).to_string()
                     )
                 })?;
                 #(#update_checks)*
-                Ok(())
+                ::core::result::Result::Ok(())
             })
         }
     });
@@ -342,7 +313,8 @@ pub(crate) fn strip_operations_graphql_surface(
     let metadata = parse_entity_metadata(&input.attrs)?;
     let plural_name = metadata
         .plural_name
-        .clone()
+        .as_ref()
+        .map(syn::LitStr::value)
         .unwrap_or_else(|| format!("{entity_name}s"));
     let removed = HashSet::from([
         format!("{entity_name}Edge"),
@@ -367,7 +339,7 @@ pub(crate) fn strip_operations_graphql_surface(
     let changed_event_name = format!("{entity_name}ChangedEvent");
     let sensitive = sensitive_fields(input)?;
     let backend = resolve_backend(
-        metadata.backend.as_deref(),
+        metadata.backend.as_ref(),
         input.ident.span(),
         "repository_entity",
     )?;
@@ -379,7 +351,6 @@ pub(crate) fn strip_operations_graphql_surface(
     if !sensitive.is_empty() {
         RepositorySensitiveEventRedactor {
             changed_event: syn::Ident::new(&changed_event_name, input.ident.span()),
-            fields: &sensitive,
             redact_identity: has_sensitive_primary_key(input)?,
         }
         .visit_file_mut(&mut file);
@@ -407,6 +378,12 @@ pub(crate) fn strip_operations_graphql_surface(
             true
         }
         Item::Impl(item_impl) if has_async_graphql_impl_attribute(&item_impl.attrs) => false,
+        // Hand-emitted wrapper object output (the retained ChangedEvent's).
+        Item::Impl(item_impl)
+            if is_async_graphql_output_impl(item_impl) || is_graphql_getter_impl(item_impl) =>
+        {
+            false
+        }
         Item::Impl(item_impl)
             if token_stream_mentions_any(&item_impl.to_token_stream(), &removed) =>
         {
@@ -416,7 +393,6 @@ pub(crate) fn strip_operations_graphql_surface(
             if impl_self_ident(item_impl).is_some_and(|ident| ident == entity_name) =>
         {
             remove_pool_bound_public_methods(item_impl);
-            rewrite_repository_search_method(item_impl, &where_ident, &backend_marker);
             true
         }
         _ => true,
@@ -448,32 +424,6 @@ pub(crate) fn strip_operations_graphql_surface(
         ));
     }
     Ok(output)
-}
-
-fn rewrite_repository_search_method(
-    item: &mut syn::ItemImpl,
-    where_input: &syn::Ident,
-    backend_marker: &TokenStream,
-) {
-    for member in &mut item.items {
-        let syn::ImplItem::Fn(function) = member else {
-            continue;
-        };
-        if function.sig.ident != "search_db" {
-            continue;
-        }
-        let attributes = std::mem::take(&mut function.attrs);
-        let mut replacement: syn::ImplItemFn = parse_quote! {
-            pub fn search_db<'a>(
-                db: &'a ::graphql_orm::db::Database<#backend_marker>,
-                search: ::graphql_orm::graphql::filters::SearchInput,
-            ) -> ::graphql_orm::graphql::orm::RepositorySearchQuery<'a, Self, #where_input, #backend_marker> {
-                ::graphql_orm::graphql::orm::RepositorySearchQuery::new(db, search)
-            }
-        };
-        replacement.attrs = attributes;
-        *function = replacement;
-    }
 }
 
 fn impl_self_ident(item: &syn::ItemImpl) -> Option<String> {
@@ -571,7 +521,8 @@ fn has_sensitive_primary_key(input: &DeriveInput) -> syn::Result<bool> {
 
 fn sanitize_plain_struct(item: &mut ItemStruct, default: bool, manual_debug: bool) {
     item.attrs.retain(|attribute| {
-        !attribute.path().is_ident("derive") && !attribute.path().is_ident("graphql")
+        let path = attribute.path();
+        !path.is_ident("derive") && !path.is_ident("graphql") && !path.is_ident("serde")
     });
     item.attrs.push(if default {
         if manual_debug {
@@ -579,8 +530,6 @@ fn sanitize_plain_struct(item: &mut ItemStruct, default: bool, manual_debug: boo
         } else {
             parse_quote!(#[derive(Clone, Debug, Default)])
         }
-    } else if manual_debug {
-        parse_quote!(#[derive(Clone)])
     } else {
         parse_quote!(#[derive(Clone)])
     });
@@ -638,6 +587,87 @@ fn has_async_graphql_impl_attribute(attributes: &[syn::Attribute]) -> bool {
     })
 }
 
+/// An `async_graphql` or hand-emitted GraphQL trait impl (output, input, or enum).
+fn is_async_graphql_output_impl(item: &syn::ItemImpl) -> bool {
+    let Some((_, path, _)) = item.trait_.as_ref() else {
+        return false;
+    };
+    if path
+        .segments
+        .iter()
+        .any(|segment| segment.ident == "async_graphql")
+        && path.segments.last().is_some_and(|segment| {
+            matches!(
+                segment.ident.to_string().as_str(),
+                "OutputType"
+                    | "ContainerType"
+                    | "ObjectType"
+                    | "InputType"
+                    | "InputObjectType"
+                    | "EnumType"
+            )
+        })
+    {
+        return true;
+    }
+    if path
+        .segments
+        .iter()
+        .any(|segment| segment.ident == "wrapper_object" || segment.ident == "scalar_object")
+        && path.segments.last().is_some_and(|segment| {
+            matches!(
+                segment.ident.to_string().as_str(),
+                "GeneratedScalarObjectFields" | "GeneratedContextScalarObjectFields"
+            )
+        })
+    {
+        return true;
+    }
+    if path
+        .segments
+        .iter()
+        .any(|segment| segment.ident == "input_object")
+        && path
+            .segments
+            .last()
+            .is_some_and(|segment| segment.ident == "GeneratedInputFields")
+    {
+        return true;
+    }
+    // Hand-emitted enums also emit `impl From<Enum> for async_graphql::Value`.
+    if path
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident == "From")
+    {
+        let self_ty = item.self_ty.to_token_stream().to_string();
+        if self_ty.contains("async_graphql") && self_ty.contains("Value") {
+            return true;
+        }
+    }
+    false
+}
+
+/// An inherent impl of GraphQL field getters only: every item is an
+/// `async fn` that takes an `async_graphql` context.
+fn is_graphql_getter_impl(item: &syn::ItemImpl) -> bool {
+    item.trait_.is_none()
+        && !item.items.is_empty()
+        && item.items.iter().all(|item| {
+            let syn::ImplItem::Fn(function) = item else {
+                return false;
+            };
+            function.sig.asyncness.is_some()
+                && function.sig.inputs.iter().any(|input| {
+                    let syn::FnArg::Typed(argument) = input else {
+                        return false;
+                    };
+                    let rendered = argument.ty.to_token_stream().to_string();
+                    rendered.contains("async_graphql") && rendered.contains("Context")
+                })
+        })
+}
+
 fn token_stream_mentions_any(tokens: &TokenStream, names: &HashSet<String>) -> bool {
     tokens.clone().into_iter().any(|token| match token {
         proc_macro2::TokenTree::Ident(ident) => names.contains(&ident.to_string()),
@@ -654,6 +684,14 @@ fn contains_generated_graphql_impl(tokens: &TokenStream) -> bool {
         "async_graphql :: SimpleObject",
         "async_graphql :: Subscription",
         "async_graphql :: Enum",
+        "async_graphql :: OutputType for",
+        "async_graphql :: resolver_utils :: ContainerType for",
+        "async_graphql :: ObjectType for",
+        "async_graphql :: InputType for",
+        "async_graphql :: InputObjectType for",
+        "async_graphql :: resolver_utils :: EnumType for",
+        "input_object ::",
+        "wrapper_object ::",
     ]
     .iter()
     .any(|needle| rendered.contains(needle))
@@ -805,7 +843,7 @@ mod aggregate_tests {
         let tokens =
             crate::entity::generate_graphql_entity(&input).expect("generate GraphQL entity");
         let file = syn::parse2::<syn::File>(tokens).expect("generated Rust");
-        let aggregate = file
+        let _aggregate = file
             .items
             .iter()
             .find_map(|item| match item {
@@ -813,18 +851,18 @@ mod aggregate_tests {
                 _ => None,
             })
             .expect("aggregate enum");
-        let attrs = aggregate
-            .attrs
-            .iter()
-            .map(ToTokens::to_token_stream)
-            .collect::<TokenStream>()
-            .to_string();
-        assert!(attrs.contains("async_graphql :: Enum"));
-        assert!(
-            aggregate
-                .attrs
-                .iter()
-                .any(|attr| attr.path().is_ident("graphql"))
-        );
+        let has_enum_type_impl = file.items.iter().any(|item| {
+            matches!(
+                item,
+                Item::Impl(item_impl)
+                    if impl_self_ident(item_impl).as_deref() == Some("PlainAggregateAggregateField")
+                        && item_impl
+                            .trait_
+                            .as_ref()
+                            .and_then(|(_, path, _)| path.segments.last())
+                            .is_some_and(|segment| segment.ident == "EnumType")
+            )
+        });
+        assert!(has_enum_type_impl);
     }
 }

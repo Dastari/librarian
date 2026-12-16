@@ -5,6 +5,19 @@ when a transfer is interrupted, power is lost, a NAS goes away or a disk fills u
 #68 and #69; design notes in [`design.md`](design.md) Q166. Service packaging is in
 [`deployment-systemd.md`](deployment-systemd.md).
 
+## Keep the manifest signing key for restores
+
+The service and offline commands need the same signing secret to verify a snapshot.
+Set `LIBRARIAN_BACKUP_MANIFEST_KEY` to a random secret of at least 32 bytes before
+creating backups. If it is absent or shorter than 32 bytes, Librarian uses
+`LIBRARIAN_JWT_SECRET` or the legacy `JWT_SECRET` when sufficiently long.
+Keep the signing secret in a separate secret store along with the source credential
+key. The latter decrypts credentials after restore.
+
+If you used the JWT secret for backups, preserve its old value as
+`LIBRARIAN_BACKUP_MANIFEST_KEY` before rotating JWTs. Keep the original application
+version and test a restore in isolation before retiring any older snapshots.
+
 ## What a backup holds, and what it does not
 
 `librarian backup create` (or the `librarian-backup.service` unit, which stops the server first)

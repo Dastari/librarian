@@ -695,6 +695,7 @@ async fn refresh_and_invite_lookups_stay_bounded_under_volume_and_sessions_still
                 ip_address: None,
                 user_agent: None,
                 expires_at: format_time(now + Duration::days(1)),
+                session_expires_at: None,
                 last_used_at: None,
                 revoked_at: None,
                 replaced_by_token_id: None,
@@ -783,6 +784,7 @@ async fn graphql_cannot_filter_on_the_refresh_token_hash() {
     let db = DatabaseService::new(fixture().await).pool().clone();
     let admin = account(&db, "admin").await;
     let schema = Schema::build(RefreshTokenQueries, EmptyMutation, EmptySubscription)
+        .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
         .data(db.clone())
         .finish();
     let run = |document: &'static str| {
@@ -837,7 +839,9 @@ async fn graphql_cannot_filter_on_the_refresh_token_hash() {
 async fn public_schema_has_no_refresh_token_hash_surface() {
     let pool = crate::db::DbPool::connect("sqlite::memory:").await.unwrap();
     let schema = crate::graphql::build_schema(
-        crate::db::Database::new(pool),
+        crate::services::DatabaseService::new(crate::db::Database::new(pool))
+            .pool()
+            .clone(),
         (),
         Arc::new(ServicesManager::new()),
     );

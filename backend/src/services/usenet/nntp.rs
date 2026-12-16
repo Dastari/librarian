@@ -100,11 +100,11 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
         .get_or_init(|| {
             let mut roots = rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
             Arc::new(
                 rustls::ClientConfig::builder_with_provider(provider)
                     .with_safe_default_protocol_versions()
-                    .expect("ring supports the default TLS versions")
+                    .expect("AWS-LC supports the default TLS versions")
                     .with_root_certificates(roots)
                     .with_no_client_auth(),
             )

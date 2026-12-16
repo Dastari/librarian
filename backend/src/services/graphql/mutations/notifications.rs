@@ -17,6 +17,7 @@ pub struct MarkAllNotificationsReadResult {
 #[derive(Default)]
 pub struct NotificationFeedMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl NotificationFeedMutations {
     /// Acknowledge the caller's complete feed, including scan issues on other pages.

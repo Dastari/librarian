@@ -900,6 +900,7 @@ pub async fn rematch_unmatched(db: &Database, feed: &RssFeed, index: &TitleIndex
             seen_at: Some(OrderDirection::Desc),
             ..Default::default()
         })
+        .with_max_limit(REMATCH_BATCH)
         .limit(REMATCH_BATCH)
         .fetch_all()
         .await

@@ -88,6 +88,7 @@ pub struct ConfirmAutomaticDownloadScopePayload {
 #[derive(Default)]
 pub struct MonitoringMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl MonitoringMutations {
     /// Choose what of a show is downloaded automatically. The show's owner or an admin.

@@ -1027,11 +1027,15 @@ async fn deleted_track_delivers_direct_surviving_album_payload_only_to_its_owner
         async_graphql::EmptyMutation,
         AlbumSubscriptions,
     )
+    .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
+    .extension(
+        graphql_orm::graphql::subscriptions::GeneratedSubscriptionAdmission(vec!["albumChanged"]),
+    )
     .data(db.clone())
     .finish();
     let request = |user: &User| {
         async_graphql::Request::new("subscription { albumChanged { action sourceEntity album { id name hasFiles sizeBytes } } }")
-        .data(user.id.clone()).data(AuthUser { user_id: user.id.clone(), email: None, role: Some("member".to_string()) })
+        .data(graphql_orm::graphql::auth::AuthSubject::from_parts(user.id.clone(),vec!["member".into()],vec![],None)).data(user.id.clone()).data(AuthUser { user_id: user.id.clone(), email: None, role: Some("member".to_string()) })
     };
     let mut owned = Box::pin(schema.execute_stream(request(&owner)));
     let mut foreign = Box::pin(schema.execute_stream(request(&outsider)));
@@ -1297,6 +1301,7 @@ pub(super) async fn session_token(db: &Database, owner: &User, revoked: bool) ->
             ip_address: None,
             user_agent: None,
             expires_at: "2099-01-01T00:00:00Z".to_string(),
+            session_expires_at: None,
             last_used_at: None,
             revoked_at: revoked.then(|| "2026-01-01T00:00:00Z".to_string()),
             replaced_by_token_id: None,

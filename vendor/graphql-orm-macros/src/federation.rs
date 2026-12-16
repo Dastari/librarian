@@ -183,7 +183,7 @@ pub(crate) fn resolve_federation_keys(
                     ),
                 ));
             }
-            if candidate.meta.is_private || !candidate.meta.read || candidate.meta.input_only {
+            if !candidate.meta.graphql_readable() {
                 return Err(syn::Error::new(
                     candidate.span,
                     format!(
@@ -328,9 +328,9 @@ pub(crate) fn federation_entity_resolver_tokens(
     entity_name_lit: &str,
     backend_marker: &proc_macro2::TokenStream,
     resolver_auth_mode: &proc_macro2::TokenStream,
-    relation_preload_single: &proc_macro2::TokenStream,
     keys: &[ResolvedFederationKey],
     scope_enforcements: &[proc_macro2::TokenStream],
+    single_read_field: &str,
 ) -> proc_macro2::TokenStream {
     let resolvers = keys
         .iter()
@@ -365,6 +365,19 @@ pub(crate) fn federation_entity_resolver_tokens(
                 .map(|argument| relation_key_part_kind_tokens(argument.kind))
                 .collect::<Vec<_>>();
 
+            let read_body = entity_read_body(
+                FederationRead {
+                    struct_name,
+                    entity_name_lit,
+                    backend_marker,
+                    single_read_field,
+                    loader_identity,
+                    key_columns: &key_columns,
+                    key_part_kinds: &key_part_kinds,
+                },
+                value_bindings,
+            );
+
             quote! {
                 #[doc = #description]
                 #[graphql(entity)]
@@ -372,73 +385,17 @@ pub(crate) fn federation_entity_resolver_tokens(
                     &self,
                     ctx: &::graphql_orm::async_graphql::Context<'_>,
                     #(#resolver_arguments)*
-                ) -> ::graphql_orm::async_graphql::Result<Option<#struct_name>> {
+                ) -> ::graphql_orm::async_graphql::Result<::std::option::Option<#struct_name>> {
                     let _auth_subject = ::graphql_orm::graphql::auth::enforce_resolver_auth(
                         ctx,
                         #resolver_auth_mode,
                     )?;
+            ::graphql_orm::graphql::orm::__ensure_entity_rls_request_context::<#struct_name, #backend_marker>(
+                ctx,
+                <#struct_name as ::graphql_orm::graphql::orm::Entity>::entity_name(),
+            )?;
                     #scope_enforcement
-                    ::graphql_orm::graphql::assurance::enforce_resolver_assurance(
-                        ctx,
-                        ::graphql_orm::graphql::orm::GraphqlOperationKind::Query,
-                    )?;
-                    let db = ctx.data_unchecked::<::graphql_orm::db::Database<#backend_marker>>();
-                    let pool = db.pool();
-                    let auth_context = ctx
-                        .data_opt::<::graphql_orm::graphql::orm::DbAuthContext>()
-                        .cloned();
-                    db.ensure_entity_access(
-                        Some(ctx),
-                        #entity_name_lit,
-                        <#struct_name as ::graphql_orm::graphql::orm::Entity>::metadata().read_policy,
-                        ::graphql_orm::graphql::orm::EntityAccessKind::Read,
-                        ::graphql_orm::graphql::orm::EntityAccessSurface::GraphqlQuery,
-                    ).await?;
-
-                    let mut __gom_federation_values = Vec::new();
-                    let mut __gom_federation_parts = Vec::new();
-                    #(#value_bindings)*
-
-                    let __gom_federation_loader = ctx.data_unchecked::<
-                        ::graphql_orm::async_graphql::dataloader::DataLoader<
-                            ::graphql_orm::graphql::loaders::FederationKeyLoader<
-                                #struct_name,
-                                #backend_marker,
-                            >,
-                        >,
-                    >();
-                    let __gom_federation_loaded = __gom_federation_loader
-                        .load_one(::graphql_orm::graphql::loaders::FederationEntityKey {
-                            key: #loader_identity,
-                            columns: vec![#(#key_columns),*],
-                            key_part_kinds: vec![#(#key_part_kinds),*],
-                            values: __gom_federation_values,
-                            representation: ::graphql_orm::graphql::loaders::RelationKey::from_projected_parts(
-                                __gom_federation_parts, &[#(#key_part_kinds),*],
-                            ),
-                            auth_context: auth_context.clone(),
-                        })
-                        .await
-                        .map_err(::graphql_orm::graphql::errors::graphql_error_from_loader)?;
-
-                    let mut entity = __gom_federation_loaded.flatten();
-
-                    if let Some(ref loaded) = entity {
-                        if !db.can_read_row(
-                            Some(ctx),
-                            #entity_name_lit,
-                            <#struct_name as ::graphql_orm::graphql::orm::Entity>::metadata().read_policy,
-                            ::graphql_orm::graphql::orm::EntityAccessSurface::GraphqlQuery,
-                            loaded as &(dyn ::std::any::Any + Send + Sync),
-                        ).await? {
-                            return Ok(None);
-                        }
-                    }
-
-                    let _ = pool;
-                    #relation_preload_single
-
-                    Ok(entity)
+                    #read_body
                 }
             }
         })
@@ -491,9 +448,9 @@ pub(crate) fn node_id_entity_resolver_tokens(
     entity_name_lit: &str,
     backend_marker: &proc_macro2::TokenStream,
     resolver_auth_mode: &proc_macro2::TokenStream,
-    relation_preload_single: &proc_macro2::TokenStream,
     parts: &[NodeIdPart],
     scope_enforcement: &proc_macro2::TokenStream,
+    single_read_field: &str,
 ) -> proc_macro2::TokenStream {
     let typename = struct_name.to_string();
     let part_count = parts.len();
@@ -503,11 +460,11 @@ pub(crate) fn node_id_entity_resolver_tokens(
     let decode_parts = parts.iter().zip(&idents).map(|(part, ident)| {
         let ty = &part.rust_type;
         quote! {
-            let Some(#ident) = __gom_node_parts
+            let ::std::option::Option::Some(#ident) = __gom_node_parts
                 .next()
                 .and_then(|part| ::graphql_orm::serde_json::from_value::<#ty>(part).ok())
             else {
-                return Ok(None);
+                return ::std::result::Result::Ok(::std::option::Option::None);
             };
         }
     });
@@ -519,14 +476,30 @@ pub(crate) fn node_id_entity_resolver_tokens(
         .iter()
         .zip(&idents)
         .map(|(part, ident)| key_value_binding(part.kind, ident));
-    let key_columns = parts.iter().map(|part| {
-        let column = &part.quoted_column;
-        quote! { #column }
-    });
+    let key_columns = parts
+        .iter()
+        .map(|part| {
+            let column = &part.quoted_column;
+            quote! { #column }
+        })
+        .collect::<Vec<_>>();
     let key_part_kinds = parts
         .iter()
         .map(|part| relation_key_part_kind_tokens(part.kind))
         .collect::<Vec<_>>();
+
+    let read_body = entity_read_body(
+        FederationRead {
+            struct_name,
+            entity_name_lit,
+            backend_marker,
+            single_read_field,
+            loader_identity: &loader_identity,
+            key_columns: &key_columns,
+            key_part_kinds: &key_part_kinds,
+        },
+        value_bindings,
+    );
 
     quote! {
         #[doc = #description]
@@ -535,89 +508,134 @@ pub(crate) fn node_id_entity_resolver_tokens(
             &self,
             ctx: &::graphql_orm::async_graphql::Context<'_>,
             #[graphql(name = "NodeId")] __gom_node_id: ::graphql_orm::async_graphql::ID,
-        ) -> ::graphql_orm::async_graphql::Result<Option<#struct_name>> {
+        ) -> ::graphql_orm::async_graphql::Result<::std::option::Option<#struct_name>> {
             let _auth_subject = ::graphql_orm::graphql::auth::enforce_resolver_auth(
                 ctx,
                 #resolver_auth_mode,
             )?;
-            let Some(__gom_node_parts) = ::graphql_orm::graphql::federation::decode_node_id(
+            ::graphql_orm::graphql::orm::__ensure_entity_rls_request_context::<#struct_name, #backend_marker>(
+                ctx,
+                <#struct_name as ::graphql_orm::graphql::orm::Entity>::entity_name(),
+            )?;
+            let ::std::option::Option::Some(__gom_node_parts) = ::graphql_orm::graphql::federation::decode_node_id(
                 &__gom_node_id,
                 #typename,
                 #part_count,
             ) else {
-                return Ok(None);
+                return ::std::result::Result::Ok(::std::option::Option::None);
             };
             let mut __gom_node_parts = __gom_node_parts.into_iter();
             #(#decode_parts)*
             // Typed values must re-encode to the same id, so one row has one NodeId.
-            if ::graphql_orm::graphql::federation::encode_node_id(#typename, vec![#(#canonical_parts),*]).0
+            if ::graphql_orm::graphql::federation::encode_node_id(#typename, ::std::vec![#(#canonical_parts),*]).0
                 != __gom_node_id.0
             {
-                return Ok(None);
+                return ::std::result::Result::Ok(::std::option::Option::None);
             }
             #scope_enforcement
-            ::graphql_orm::graphql::assurance::enforce_resolver_assurance(
-                ctx,
-                ::graphql_orm::graphql::orm::GraphqlOperationKind::Query,
-            )?;
-            let db = ctx.data_unchecked::<::graphql_orm::db::Database<#backend_marker>>();
-            let pool = db.pool();
-            let auth_context = ctx
-                .data_opt::<::graphql_orm::graphql::orm::DbAuthContext>()
-                .cloned();
-            db.ensure_entity_access(
-                Some(ctx),
-                #entity_name_lit,
-                <#struct_name as ::graphql_orm::graphql::orm::Entity>::metadata().read_policy,
-                ::graphql_orm::graphql::orm::EntityAccessKind::Read,
-                ::graphql_orm::graphql::orm::EntityAccessSurface::GraphqlQuery,
-            ).await?;
+            #read_body
+        }
+    }
+}
 
-            let mut __gom_federation_values = Vec::new();
-            let mut __gom_federation_parts = Vec::new();
-            #(#value_bindings)*
+struct FederationRead<'a> {
+    struct_name: &'a syn::Ident,
+    entity_name_lit: &'a str,
+    backend_marker: &'a proc_macro2::TokenStream,
+    single_read_field: &'a str,
+    loader_identity: &'a str,
+    key_columns: &'a [proc_macro2::TokenStream],
+    key_part_kinds: &'a [proc_macro2::TokenStream],
+}
 
-            let __gom_federation_loader = ctx.data_unchecked::<
-                ::graphql_orm::async_graphql::dataloader::DataLoader<
-                    ::graphql_orm::graphql::loaders::FederationKeyLoader<
-                        #struct_name,
-                        #backend_marker,
-                    >,
+fn entity_read_body(
+    read: FederationRead<'_>,
+    value_bindings: impl Iterator<Item = proc_macro2::TokenStream>,
+) -> proc_macro2::TokenStream {
+    let FederationRead {
+        struct_name,
+        entity_name_lit,
+        backend_marker,
+        single_read_field,
+        loader_identity,
+        key_columns,
+        key_part_kinds,
+    } = read;
+    quote! {
+        ::graphql_orm::graphql::assurance::enforce_operation_assurance(
+            ctx,
+            ::graphql_orm::graphql::orm::GraphqlOperationKind::Query,
+            #single_read_field,
+        )?;
+        for &__gom_query_root in #struct_name::__GOM_QUERY_ROOT_FIELDS {
+            // The single-read coordinate is checked above, even when disabled.
+            if __gom_query_root != #single_read_field {
+                ::graphql_orm::graphql::assurance::enforce_operation_assurance(
+                    ctx,
+                    ::graphql_orm::graphql::orm::GraphqlOperationKind::Query,
+                    __gom_query_root,
+                )?;
+            }
+        }
+        ::graphql_orm::graphql::assurance::enforce_resolver_assurance(
+            ctx,
+            ::graphql_orm::graphql::orm::GraphqlOperationKind::Query,
+        )?;
+        let db = ::graphql_orm::db::request_entity_database::<#struct_name, #backend_marker>(ctx)?;
+        let auth_context = ctx
+            .data_opt::<::graphql_orm::graphql::orm::DbAuthContext>()
+            .cloned();
+        db.ensure_entity_access(
+            ::std::option::Option::Some(ctx),
+            #entity_name_lit,
+            <#struct_name as ::graphql_orm::graphql::orm::Entity>::metadata().read_policy,
+            ::graphql_orm::graphql::orm::EntityAccessKind::Read,
+            ::graphql_orm::graphql::orm::EntityAccessSurface::GraphqlQuery,
+        ).await.map_err(::graphql_orm::graphql::errors::graphql_error_from_callback)?;
+
+        let mut __gom_federation_values = ::std::vec::Vec::new();
+        let mut __gom_federation_parts = ::std::vec::Vec::new();
+        #(#value_bindings)*
+
+        let __gom_federation_loader = ctx.data::<
+            ::graphql_orm::async_graphql::dataloader::DataLoader<
+                ::graphql_orm::graphql::loaders::FederationKeyLoader<
+                    #struct_name,
+                    #backend_marker,
                 >,
-            >();
-            let __gom_federation_loaded = __gom_federation_loader
-                .load_one(::graphql_orm::graphql::loaders::FederationEntityKey {
-                    key: #loader_identity,
-                    columns: vec![#(#key_columns),*],
-                    key_part_kinds: vec![#(#key_part_kinds),*],
-                    values: __gom_federation_values,
-                    representation: ::graphql_orm::graphql::loaders::RelationKey::from_projected_parts(
-                        __gom_federation_parts, &[#(#key_part_kinds),*],
-                    ),
-                    auth_context: auth_context.clone(),
-                })
-                .await
+            >,
+        >().map_err(|_| ::graphql_orm::async_graphql::Error::new(
+            "graphql-orm Federation loader not registered; build the schema with schema_builder(database)",
+        ))?;
+        // Loaded with its own outcome: another caller's failing key
+        // group in the same batch does not fail this one.
+        let __gom_federation_loaded = __gom_federation_loader
+            .load_one(::graphql_orm::graphql::loaders::IsolatedLoad(::graphql_orm::graphql::loaders::FederationEntityKey {
+                key: #loader_identity,
+                columns: ::std::vec![#(#key_columns),*],
+                key_part_kinds: ::std::vec![#(#key_part_kinds),*],
+                values: __gom_federation_values.clone(),
+                representation: ::graphql_orm::graphql::loaders::RelationKey::from_projected_parts(
+                    __gom_federation_parts, &[#(#key_part_kinds),*],
+                ),
+                auth_context: auth_context.clone(),
+            }))
+            .await;
+        let __gom_federation_loaded =
+            ::graphql_orm::graphql::loaders::isolated_load_result(__gom_federation_loaded)
                 .map_err(::graphql_orm::graphql::errors::graphql_error_from_loader)?;
 
-            let mut entity = __gom_federation_loaded.flatten();
+        // The same row authority as generated list reads.
+        let entity = ::graphql_orm::graphql::orm::authorize_loaded_point_row(
+            db,
+            ctx,
+            &[#(#key_columns),*],
+            __gom_federation_values,
+            __gom_federation_loaded.flatten(),
+        ).await?;
 
-            if let Some(ref loaded) = entity {
-                if !db.can_read_row(
-                    Some(ctx),
-                    #entity_name_lit,
-                    <#struct_name as ::graphql_orm::graphql::orm::Entity>::metadata().read_policy,
-                    ::graphql_orm::graphql::orm::EntityAccessSurface::GraphqlQuery,
-                    loaded as &(dyn ::std::any::Any + Send + Sync),
-                ).await? {
-                    return Ok(None);
-                }
-            }
 
-            let _ = pool;
-            #relation_preload_single
-
-            Ok(entity)
-        }
+        ::std::result::Result::Ok(entity)
     }
 }
 
@@ -654,6 +672,8 @@ pub(crate) struct NodeIdPart {
     pub(crate) rust_type: syn::Type,
     pub(crate) kind: RelationValueKind,
     pub(crate) quoted_column: String,
+    /// Public GraphQL name of the key field this part encodes.
+    pub(crate) graphql_name: String,
 }
 
 /// Validate a `node_id` declaration and return its key parts.
@@ -676,7 +696,7 @@ pub(crate) fn resolve_node_id_parts(
     for field in primary_key_fields {
         let name = &field.graphql_name;
         let meta = &field.meta;
-        if meta.is_private || !meta.read || meta.input_only || meta.read_policy.is_some() {
+        if !meta.graphql_readable() || meta.read_policy.is_some() {
             return Err(syn::Error::new(
                 span,
                 format!(
@@ -711,6 +731,7 @@ pub(crate) fn resolve_node_id_parts(
             rust_type: field.field_type.clone(),
             kind,
             quoted_column: backend_render_identifier_path(backend, &column),
+            graphql_name: name.clone(),
         });
     }
     Ok(Some(parts))
@@ -736,24 +757,77 @@ pub(crate) fn node_id_json_part(
 }
 
 /// The `NodeId` field method for the entity's GraphQL object.
+///
+/// A `NodeId` discloses every primary-key value. Its key fields declare no
+/// read policy key, so the field read decision is asked without one: for the
+/// `NodeId` field itself and for each key field it encodes.
+pub(crate) fn node_id_scalar_field(
+    struct_name_str: &str,
+    entity_name: &proc_macro2::TokenStream,
+    parts: &[NodeIdPart],
+) -> crate::scalar_object::Field {
+    let values = parts.iter().map(|part| {
+        let ident = &part.ident;
+        node_id_json_part(part.kind, quote! { this.#ident })
+    });
+    let disclosed: Vec<String> = parts.iter().map(|part| part.graphql_name.clone()).collect();
+    let description = format!(
+        "Opaque global identity of this {struct_name_str}: base64url (no padding) of the compact JSON array of its type name and complete primary key."
+    );
+    crate::scalar_object::Field {
+        name: "NodeId".to_owned(),
+        description,
+        output_type: quote! { ::graphql_orm::async_graphql::ID },
+        read_this: quote! {
+            ::std::result::Result::Ok(
+                ::graphql_orm::graphql::wrapper_object::ScalarValue::Owned(
+                    ::std::boxed::Box::new(::graphql_orm::graphql::federation::encode_node_id(
+                        #struct_name_str,
+                        ::std::vec![#(#values),*],
+                    )),
+                ),
+            )
+        },
+        auth: crate::scalar_object::FieldAuth::NodeId {
+            entity: entity_name.clone(),
+            disclosed,
+        },
+    }
+}
+
 pub(crate) fn node_id_field_tokens(
     struct_name_str: &str,
+    entity_name: &proc_macro2::TokenStream,
+    backend_marker: &proc_macro2::TokenStream,
+    record: &proc_macro2::TokenStream,
     parts: &[NodeIdPart],
 ) -> proc_macro2::TokenStream {
     let values = parts.iter().map(|part| {
         let ident = &part.ident;
         node_id_json_part(part.kind, quote! { self.#ident })
     });
+    let disclosed = parts.iter().map(|part| &part.graphql_name);
     let description = format!(
         "Opaque global identity of this {struct_name_str}: base64url (no padding) of the compact JSON array of its type name and complete primary key."
     );
     quote! {
         #[doc = #description]
         #[graphql(name = "NodeId")]
-        async fn __gom_node_id(&self) -> ::graphql_orm::async_graphql::Result<::graphql_orm::async_graphql::ID> {
-            Ok(::graphql_orm::graphql::federation::encode_node_id(
+        async fn __gom_node_id(
+            &self,
+            ctx: &::graphql_orm::async_graphql::Context<'_>,
+        ) -> ::graphql_orm::async_graphql::Result<::graphql_orm::async_graphql::ID> {
+            let db = ::graphql_orm::db::request_record_database::<_, #backend_marker>(ctx, #record)?;
+            ::graphql_orm::graphql::federation::authorize_node_id_fields(
+                db,
+                ctx,
+                #entity_name,
+                &[#(#disclosed),*],
+                #record as &(dyn ::std::any::Any + ::std::marker::Send + ::std::marker::Sync),
+            ).await?;
+            ::std::result::Result::Ok(::graphql_orm::graphql::federation::encode_node_id(
                 #struct_name_str,
-                vec![#(#values),*],
+                ::std::vec![#(#values),*],
             ))
         }
     }

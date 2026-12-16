@@ -37,6 +37,7 @@ use crate::services::metadata::providers::{MetadataServiceConfig, create_metadat
 macro_rules! librarian_schema_roots {
     ($callback:ident) => {
         $callback! {
+    max_page_limit: 1000,
     query_custom_ops: [User, Torrent, Movie, Show, Album, Audiobook, ScheduleCache],
     entities: [
         Library,
@@ -192,6 +193,7 @@ mod root_field_guard {
 
     macro_rules! declared_chunks {
         (
+            max_page_limit: $max_page_limit:literal,
             query_custom_ops: [$($custom:ident),* $(,)?],
             entities: [$($entity:ident),* $(,)?],
             generated_mutations: $mutation_exposure:literal,
@@ -474,7 +476,9 @@ mod tests {
         let pool = DbPool::connect("sqlite::memory:")
             .await
             .expect("in-memory database should connect");
-        let db = Database::new(pool);
+        let db = crate::services::DatabaseService::new(Database::new(pool))
+            .pool()
+            .clone();
         let services = Arc::new(ServicesManager::new());
 
         let schema = build_schema(db, (), services);

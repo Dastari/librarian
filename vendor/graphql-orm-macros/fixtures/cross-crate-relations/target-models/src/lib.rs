@@ -35,12 +35,66 @@ pub struct Endpoint {
     #[primary_key]
     #[graphql_orm(auto_generated = false)]
     pub id: String,
-    #[graphql_orm(read = false, filter = false, order = false, subscribe = false)]
+    // A public composite relation discloses equality on this column, so it is
+    // statically readable. The negative fixture deliberately restores the ban.
+    #[cfg_attr(feature = "unreadable-target-key", graphql_orm(read = false))]
+    #[graphql_orm(filter = false, order = false, subscribe = false)]
     pub tenant_id: String,
     #[filterable(type = "string")]
     #[sortable]
     #[graphql_orm(read_policy = "endpoint.name.read")]
     pub name: String,
+}
+
+/// A relation target whose partition column is server-only (#898). Each
+/// negative feature adds a public alias of the same physical column, spelled
+/// differently, which withdraws the column's server-only certification.
+#[derive(GraphQLEntity, serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[cfg_attr(
+    feature = "sqlite",
+    graphql_entity(
+        backend = "sqlite",
+        table = "cross_partitioned_endpoints",
+        plural = "PartitionedEndpoints"
+    )
+)]
+#[cfg_attr(
+    feature = "postgres",
+    graphql_entity(
+        backend = "postgres",
+        table = "cross_partitioned_endpoints",
+        plural = "PartitionedEndpoints"
+    )
+)]
+#[cfg_attr(
+    feature = "mssql",
+    graphql_entity(
+        backend = "mssql",
+        table = "cross_partitioned_endpoints",
+        plural = "PartitionedEndpoints"
+    )
+)]
+pub struct PartitionedEndpoint {
+    #[primary_key]
+    #[graphql_orm(auto_generated = false)]
+    #[sortable]
+    pub id: String,
+    #[graphql_orm(private)]
+    pub partition_id: String,
+    #[cfg(feature = "server-only-public-alias")]
+    #[graphql_orm(db_column = "partition_id")]
+    pub partition_alias: String,
+    // The same column spelled with an explicit identifier delimiter.
+    #[cfg(feature = "server-only-qualified-alias")]
+    #[cfg_attr(not(feature = "mssql"), graphql_orm(db_column = "\"partition_id\""))]
+    #[cfg_attr(feature = "mssql", graphql_orm(db_column = "[partition_id]"))]
+    pub qualified_alias: String,
+    // The same column through a bare name that PostgreSQL case-folds and the
+    // other backends compare without case.
+    #[cfg(feature = "server-only-folded-alias")]
+    #[graphql_orm(db_column = "PARTITION_ID")]
+    pub folded_alias: String,
+    pub label: String,
 }
 
 impl<B: OrmBackend> graphql_orm::graphql::loaders::BatchLoadEntity<B> for Endpoint
@@ -254,5 +308,57 @@ pub mod propagation {
         fn batch_key_from_row(row: &B::Row) -> graphql_orm::Result<String> {
             B::try_get_string(row, "id")
         }
+    }
+}
+
+#[cfg(feature = "dependent-child")]
+mod dependent_parent_contract {
+    use super::*;
+    use cross_crate_ancestor_models::OptInParent;
+    #[derive(
+        GraphQLEntity, GraphQLOperations, serde::Serialize, serde::Deserialize, Clone, Debug,
+    )]
+    #[graphql_entity(
+        dependent_deletes,
+        table = "opt_in_children",
+        plural = "OptInChildren",
+        default_sort = "id ASC"
+    )]
+    pub struct OptInChild {
+        #[primary_key]
+        pub id: String,
+        #[sortable]
+        #[filterable(type = "string")]
+        pub parent_id: String,
+        #[relation(
+            target = "OptInParent",
+            from = "parent_id",
+            to = "id",
+            on_delete = "cascade"
+        )]
+        pub parent: Option<OptInParent>,
+    }
+    #[derive(
+        GraphQLEntity, GraphQLOperations, serde::Serialize, serde::Deserialize, Clone, Debug,
+    )]
+    #[graphql_entity(
+        dependent_deletes,
+        table = "opt_in_nulls",
+        plural = "OptInNulls",
+        default_sort = "id ASC"
+    )]
+    pub struct OptInNull {
+        #[primary_key]
+        pub id: String,
+        #[sortable]
+        #[filterable(type = "string")]
+        pub parent_id: Option<String>,
+        #[relation(
+            target = "OptInParent",
+            from = "parent_id",
+            to = "id",
+            on_delete = "set_null"
+        )]
+        pub parent: Option<OptInParent>,
     }
 }

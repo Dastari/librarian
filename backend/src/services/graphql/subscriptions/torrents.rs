@@ -228,6 +228,7 @@ async fn runtime_events(ctx: &Context<'_>) -> RuntimeStream {
 #[derive(Default)]
 pub struct TorrentSubscriptions;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Subscription(name = "TorrentRuntimeSubscriptions")]
 impl TorrentSubscriptions {
     #[graphql(name = "torrentProgress")]

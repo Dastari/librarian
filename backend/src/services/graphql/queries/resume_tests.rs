@@ -46,6 +46,7 @@ fn schema(db: Database, services: Arc<ServicesManager>) -> TestSchema {
         MutationRoot::default(),
         EmptySubscription,
     )
+    .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
     .data(db)
     .data(services)
     .finish()

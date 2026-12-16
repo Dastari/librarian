@@ -38,6 +38,7 @@ impl From<AcquisitionReadinessInput> for ReadinessScope {
 #[derive(Default)]
 pub struct AcquisitionReadinessQueries;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl AcquisitionReadinessQueries {
     /// The scheduler, sources, download client, folders, free space and quality profile a request

@@ -65,6 +65,16 @@ impl Fixture {
             Mutations::default(),
             Subscriptions::default(),
         )
+        .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
+        .extension(
+            graphql_orm::graphql::subscriptions::GeneratedSubscriptionAdmission(vec![
+                "personalListChanged",
+                "listEntryChanged",
+                "savedViewChanged",
+                "homeShelfChanged",
+                "libraryPreferenceChanged",
+            ]),
+        )
         .data(db.clone())
         .finish();
         Self {
@@ -454,7 +464,9 @@ async fn generated_subscriptions_hide_foreign_rows_even_from_admin_and_deliver_o
         json!({}),
         &f.admin,
     )));
-    assert!(stream.next().now_or_never().is_none());
+    if let Some(event) = stream.next().now_or_never() {
+        panic!("unexpected initial subscription result: {event:?}");
+    }
     PersonalList::update_by_id(
         &f.db,
         &foreign,

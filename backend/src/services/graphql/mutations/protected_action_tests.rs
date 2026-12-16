@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use async_graphql::{EmptySubscription, MergedObject, Request, Response, Schema};
-use hmac_sha1_compat::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
@@ -35,7 +35,7 @@ const TRASH: &str = "mutation($id:String!,$v:String){trashDuplicateScanIssue(iss
 const SETTLE: &str = "mutation($id:String!,$v:String){settleDuplicateScanIssues(libraryId:$id,verification:$v){success message}}";
 const ENABLE: &str = "mutation($id:String!,$v:String){enableLibraryAutoResolveDuplicates(libraryId:$id,verification:$v){id autoResolveDuplicates}}";
 const UPDATE_LIBRARY: &str = "mutation($id:String!,$input:UpdateLibraryInput!){updateLibrary(id:$id,input:$input){success error library{id name autoResolveDuplicates}}}";
-const UPDATE_LIBRARIES: &str = "mutation($id:String!,$input:UpdateLibraryInput!){updateLibraries(where:{id:{eq:$id}},input:$input){success error}}";
+const UPDATE_LIBRARIES: &str = "mutation($id:String!,$input:UpdateLibraryInput!){updateLibraries(where:{id:{eq:$id}},input:$input){success error affectedCount}}";
 const CREATE_LIBRARY: &str = "mutation($input:CreateLibraryInput!){createLibrary(input:$input){success error library{id autoResolveDuplicates}}}";
 
 #[derive(Default, MergedObject)]
@@ -200,6 +200,7 @@ async fn fixture() -> Fixture {
     let file = media_file(&db, &library, "/fixture/films/Film (2020).mkv").await;
 
     let schema = Schema::build(Queries::default(), Mutations::default(), EmptySubscription)
+        .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
         .data(db.clone())
         .data(auth.clone())
         .data(services.clone())
@@ -926,7 +927,36 @@ async fn generic_library_writes_cannot_newly_turn_on_duplicate_settling() {
     let f = fixture().await;
     enrol(&f).await;
     let id = f.library.id.clone();
-    for session in [&f.admin_session, &f.member_session] {
+    let member_library = Library::insert(
+        &f.db,
+        CreateLibraryInput {
+            user_id: f.member_session.0.user_id.clone(),
+            name: "Member films".into(),
+            path: "/fixture/member-films".into(),
+            library_type: "movies".into(),
+            icon: None,
+            color: None,
+            auto_scan: false,
+            auto_organize: false,
+            auto_resolve_duplicates: None,
+            naming_pattern: String::new(),
+            scan_interval_minutes: 60,
+            watch_for_changes: false,
+            watch_status: None,
+            watch_detail: None,
+            watch_status_since: None,
+            scanning: false,
+            last_scanned_at: None,
+            quality_profile_id: None,
+            storage_volume_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    for (session, owned_id) in [
+        (&f.admin_session, &f.library.id),
+        (&f.member_session, &member_library.id),
+    ] {
         for input in [
             json!({ "autoResolveDuplicates": true }),
             json!({ "autoResolveDuplicates": true, "name": "Renamed" }),
@@ -935,7 +965,7 @@ async fn generic_library_writes_cannot_newly_turn_on_duplicate_settling() {
                 &f,
                 session,
                 UPDATE_LIBRARY,
-                json!({ "id": id, "input": input }),
+                json!({ "id": owned_id, "input": input }),
             )
             .await;
             assert!(refused(&one, "updateLibrary"), "{one:?}");
@@ -943,12 +973,34 @@ async fn generic_library_writes_cannot_newly_turn_on_duplicate_settling() {
                 &f,
                 session,
                 UPDATE_LIBRARIES,
-                json!({ "id": id, "input": input }),
+                json!({ "id": owned_id, "input": input }),
             )
             .await;
             assert!(refused(&many, "updateLibraries"), "{many:?}");
         }
     }
+    // A member targeting another user's library cannot update it via single or bulk writes
+    // (row-visibility filtering yields 0 visible rows on bulk updates without leaking existence).
+    let cross_one = run(
+        &f,
+        &f.member_session,
+        UPDATE_LIBRARY,
+        json!({ "id": id, "input": { "autoResolveDuplicates": true } }),
+    )
+    .await;
+    assert!(refused(&cross_one, "updateLibrary"), "{cross_one:?}");
+    let cross_many = run(
+        &f,
+        &f.member_session,
+        UPDATE_LIBRARIES,
+        json!({ "id": id, "input": { "autoResolveDuplicates": true } }),
+    )
+    .await;
+    assert!(
+        refused(&cross_many, "updateLibraries")
+            || data(&cross_many)["updateLibraries"]["affectedCount"] == json!(0),
+        "{cross_many:?}"
+    );
     // Refused, not dropped: a create that asks for it fails and leaves nothing behind.
     let created = run(
         &f,
@@ -1435,7 +1487,9 @@ async fn enable_auto_resolve_checks_target_library_zero_count_growth_expiry_and_
 async fn full_schema_exposes_auto_resolve_guard_and_keeps_explorer_read_only() {
     let pool = crate::db::DbPool::connect("sqlite::memory:").await.unwrap();
     let schema = crate::graphql::build_schema(
-        crate::db::Database::new(pool),
+        crate::services::DatabaseService::new(crate::db::Database::new(pool))
+            .pool()
+            .clone(),
         (),
         Arc::new(ServicesManager::new()),
     );

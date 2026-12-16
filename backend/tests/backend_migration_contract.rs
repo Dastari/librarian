@@ -59,12 +59,12 @@ fn starts_uppercase_ascii(name: &str) -> bool {
 fn backend_uses_shared_graphql_orm_and_agql_auth_dependencies() {
     let cargo_toml = read(backend_root().join("Cargo.toml"));
     let monorepo_url = "https://github.com/Dastari/graphql-orm.git";
-    let monorepo_tag = "workspace-2026.11.01.1";
+    let monorepo_tag = "workspace-2026.12.16.3";
 
     for (package, version) in [
-        ("graphql-orm", "0.89.0"),
-        ("graphql-orm-storage", "0.8.0"),
-        ("graphql-orm-backup", "0.12.0"),
+        ("graphql-orm", "0.336.0"),
+        ("graphql-orm-storage", "0.36.0"),
+        ("graphql-orm-backup", "0.45.4"),
     ] {
         let dependency = cargo_toml
             .lines()
@@ -519,7 +519,24 @@ fn rbac_policy_hooks_and_sensitive_entity_annotations_are_registered() {
     assert!(user.contains("#[graphql_orm(private)]"));
     assert!(refresh_token.matches("#[graphql_orm(private)]").count() >= 3);
     assert!(invite_token.contains("#[graphql_orm(private)]"));
-    assert!(usenet_server.matches("#[graphql_orm(private)]").count() >= 2);
+    // Admins supply a write-only password. The nonce remains entirely private.
+    let compact = usenet_server.split_whitespace().collect::<String>();
+    assert!(
+        compact.contains(
+            "#[graphql(skip)]#[input_only]#[graphql_orm(sensitive)]pubencrypted_password:"
+        )
+    );
+    assert!(compact.contains("#[graphql_orm(private)]pubpassword_nonce:"));
+    let schema = read(backend_root().join("../web/schema.graphql"));
+    let server = schema
+        .split_once("type UsenetServer {")
+        .unwrap()
+        .1
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    assert!(!server.contains("encryptedPassword:"));
+    assert!(!server.contains("passwordNonce:"));
 }
 
 #[test]

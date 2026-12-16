@@ -225,6 +225,7 @@ async fn status_gql() -> Result<ServerUpdateStatusGql> {
     ))
 }
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object(name = "ServerUpdateQuery")]
 impl ServerUpdateQueries {
     #[graphql(name = "serverUpdateStatus", guard = "RoleGuard::new(\"Admin\")")]
@@ -244,6 +245,7 @@ impl ServerUpdateQueries {
     }
 }
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object(name = "ServerUpdateMutation")]
 impl ServerUpdateMutations {
     /// Ask GitHub now. Pressed again within 20 seconds, it returns the last answer.

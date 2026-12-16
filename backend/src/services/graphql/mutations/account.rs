@@ -233,6 +233,7 @@ pub struct SetTemporaryPasswordInput {
 #[derive(Default)]
 pub struct AccountMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl AccountMutations {
     /// The second sign-in step: a code from the authenticator app or a recovery code, for the

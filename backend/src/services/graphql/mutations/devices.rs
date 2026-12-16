@@ -57,6 +57,7 @@ pub struct ImportPlayHistoryPayload {
 #[derive(Default)]
 pub struct DeviceActionMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl DeviceActionMutations {
     /// Add or refresh this client as one of your devices. Call it when the app starts, on a

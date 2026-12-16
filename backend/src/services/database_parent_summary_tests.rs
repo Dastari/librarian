@@ -244,12 +244,16 @@ async fn unchanged_artist_totals_still_deliver_metadata_invalidation_only_to_own
         async_graphql::EmptyMutation,
         ArtistSubscriptions,
     )
+    .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
+    .extension(
+        graphql_orm::graphql::subscriptions::GeneratedSubscriptionAdmission(vec!["artistChanged"]),
+    )
     .data(db.clone())
     .finish();
     let request = |user: &User| {
         async_graphql::Request::new(
-        "subscription { artistChanged { sourceEntity artist { id albumCount trackCount totalDurationSecs } } }"
-    ).data(user.id.clone()).data(AuthUser {
+        "subscription { artistChanged { path sourceEntity artist { id albumCount trackCount totalDurationSecs } } }"
+    ).data(graphql_orm::graphql::auth::AuthSubject::from_parts(user.id.clone(),vec!["member".into()],vec![],None)).data(user.id.clone()).data(AuthUser {
         user_id: user.id.clone(), email: None, role: Some("member".into())
     })
     };
@@ -275,15 +279,32 @@ async fn unchanged_artist_totals_still_deliver_metadata_invalidation_only_to_own
     let payload = response.data.into_json().unwrap();
     assert_eq!(payload["artistChanged"]["artist"]["id"], performer.id);
     assert_eq!(payload["artistChanged"]["artist"]["trackCount"], 1);
-    // No total changed, so no Artist row was written: the signal is the propagated one
-    // from the track, and the two routes (Track.artist, Track -> Album -> Artist) deliver
-    // it once.
-    assert_eq!(payload["artistChanged"]["sourceEntity"], "Track");
+    // Both authorization paths must carry the same metadata, once each.
+    let second = tokio::time::timeout(Duration::from_secs(2), owned.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(second.errors.is_empty(), "{:?}", second.errors);
+    let second = second.data.into_json().unwrap();
+    assert_eq!(
+        second["artistChanged"]["artist"],
+        payload["artistChanged"]["artist"]
+    );
+    let mut paths = Vec::new();
+    for event in [&payload, &second] {
+        assert_eq!(event["artistChanged"]["sourceEntity"], "Track");
+        paths.push(event["artistChanged"]["path"].clone());
+    }
+    assert!(paths.contains(&serde_json::json!(["artist"])), "{paths:?}");
+    assert!(
+        paths.contains(&serde_json::json!(["album", "artist"])),
+        "{paths:?}"
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(100), owned.next())
             .await
             .is_err(),
-        "one change to a track must reach its artist once"
+        "each path must deliver only once"
     );
     assert!(
         tokio::time::timeout(Duration::from_millis(40), foreign.next())
@@ -460,6 +481,12 @@ pub(super) async fn source_torrent(db: &Database, owner: &User) -> Torrent {
 
 pub(super) fn member_request(document: String, owner: &User, role: &str) -> async_graphql::Request {
     async_graphql::Request::new(document)
+        .data(graphql_orm::graphql::auth::AuthSubject::from_parts(
+            owner.id.clone(),
+            vec![role.into()],
+            vec![],
+            None,
+        ))
         .data(owner.id.clone())
         .data(AuthUser {
             user_id: owner.id.clone(),

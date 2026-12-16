@@ -3,12 +3,10 @@
 use async_graphql::{EmptyMutation, Request, Schema, Variables};
 use futures::{FutureExt, StreamExt};
 use graphql_orm::graphql::auth::AuthSubject;
-use graphql_orm::graphql::subscriptions::SubscriptionEvent;
 use serde_json::json;
 
 use crate::graphql::entities::{
-    CreateLibraryInput, Library, LibraryChangedEvent, LibraryQueries, LibrarySubscriptions,
-    UpdateLibraryInput,
+    CreateLibraryInput, Library, LibraryQueries, LibrarySubscriptions, UpdateLibraryInput,
 };
 use crate::services::database::DatabaseService;
 use crate::services::graphql::entities::torrent::authorization_tests::{account, fixture};
@@ -16,6 +14,9 @@ use crate::services::graphql::entities::torrent::authorization_tests::{account, 
 #[tokio::test]
 async fn generated_subscription_reports_lag_then_reconciles_and_delivers_again() {
     let db = DatabaseService::new(fixture().await).pool().clone();
+    // A lagged stream emits its terminal error at the next authority recheck.
+    let db = db.with_subscription_authority_recheck_interval(std::time::Duration::from_secs(1));
+    db.set_event_channel_capacity(2);
     let owner = account(&db, "member").await;
     let library = Library::insert(
         &db,
@@ -43,11 +44,13 @@ async fn generated_subscription_reports_lag_then_reconciles_and_delivers_again()
     )
     .await
     .unwrap();
-    // Use the public channel registration hook, then publish only through real
-    // generated writes. A tiny buffer makes overflow deterministic and cheap.
-    let (sender, _) = tokio::sync::broadcast::channel::<SubscriptionEvent<LibraryChangedEvent>>(2);
-    db.register_event_sender(sender);
     let schema = Schema::build(LibraryQueries, EmptyMutation, LibrarySubscriptions)
+        .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
+        .extension(
+            graphql_orm::graphql::subscriptions::GeneratedSubscriptionAdmission(vec![
+                "libraryChanged",
+            ]),
+        )
         .data(db.clone())
         .finish();
     let request = |document: &str| {
@@ -63,10 +66,9 @@ async fn generated_subscription_reports_lag_then_reconciles_and_delivers_again()
     };
     let subscription = "subscription { libraryChanged { id action } }";
     let mut stream = Box::pin(schema.execute_stream(request(subscription)));
-    assert!(
-        stream.next().now_or_never().is_none(),
-        "listener should be pending before writes"
-    );
+    if let Some(event) = stream.next().now_or_never() {
+        panic!("unexpected initial subscription result: {event:?}");
+    }
     for index in 0..5 {
         Library::update_by_id(
             &db,

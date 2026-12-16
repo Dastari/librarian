@@ -9,7 +9,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use graphql_orm::graphql::orm::{DefaultBackend, IntrospectionBackend};
-use graphql_orm_backup::{LocalBackupRepository, load_manifest};
+use graphql_orm_backup::load_manifest;
 use graphql_orm_storage::{StorageNamespace, StoragePutRequest};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -356,7 +356,7 @@ async fn create_snapshot(root: &Path) -> Result<()> {
     );
     service.verify_snapshot(&snapshot.snapshot_id).await?;
     let manifest = load_manifest(
-        &LocalBackupRepository::new(root.join("backups")),
+        &crate::services::backup::open_local_backup_repository(root.join("backups")),
         uuid::Uuid::parse_str(&snapshot.snapshot_id)?,
     )
     .await?;

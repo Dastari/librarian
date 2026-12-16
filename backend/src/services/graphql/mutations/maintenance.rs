@@ -19,6 +19,7 @@ pub struct StoredSummaryReconciliationResult {
     pub audiobooks_changed: u64,
 }
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl MaintenanceMutations {
     /// Explicit repair of existing stored summaries. Defaults to inspection;

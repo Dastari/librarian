@@ -5,7 +5,7 @@
 mod common;
 
 use common::{DEFAULT_PASSWORD, GqlClient, TestApp, playback};
-use hmac_sha1_compat::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
 
 const DELETE: &str = r#"mutation D($id: String!, $v: String) {

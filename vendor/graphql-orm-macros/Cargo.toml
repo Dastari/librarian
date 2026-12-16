@@ -1,6 +1,7 @@
 [package]
+rust-version = "1.97.1"
 name = "graphql-orm-macros"
-version = "0.89.0"
+version = "0.336.0"
 edition = "2024"
 authors = ["Toby Martin"]
 description = "Procedural macros for async-graphql and ORM-backed entities, relations, and CRUD operations."
@@ -13,6 +14,14 @@ publish = false
 keywords = ["graphql", "proc-macro", "async-graphql", "sqlx", "orm"]
 categories = ["development-tools::procedural-macro-helpers", "database", "web-programming"]
 
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+
 [package.metadata.distribution]
 method = "git-full-revision"
 
@@ -20,32 +29,19 @@ method = "git-full-revision"
 proc-macro = true
 
 [features]
+chrono = []
 default = ["sqlite"]
-# Host-only SDL export; never enable in a runtime or qualification build.
+# Dedicated export builds only: Cargo unifies this feature across consumers.
 schema-export-only = []
 sqlite = []
 postgres = []
-mysql = []
 mssql = []
-resolver-case-pascal = []
-resolver-case-snake = []
-resolver-case-screaming-snake = []
-resolver-case-lower = []
-resolver-case-upper = []
-argument-case-pascal = []
-argument-case-snake = []
-argument-case-screaming-snake = []
-argument-case-lower = []
-argument-case-upper = []
-field-case-pascal = []
-field-case-snake = []
-field-case-screaming-snake = []
-field-case-lower = []
-field-case-upper = []
+spatial = []
+time = []
 
 [dependencies]
 convert_case = "0.7"
 proc-macro2 = "1"
 quote = "1"
-rust_decimal = "1.43"
+rust_decimal = { version = "1.43.0", features = ["serde"] }
 syn = { version = "2", features = ["full", "parsing", "extra-traits", "visit-mut"] }

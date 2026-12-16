@@ -9,7 +9,7 @@ use crate::services::auth::account::{EXPIRED_MESSAGE, WRONG_CODE_MESSAGE};
 use crate::services::sources::encryption::CredentialEncryption;
 use crate::services::sources::service::SourcesServiceConfig;
 use crate::services::{DatabaseServiceConfig, ServicesManager};
-use hmac_sha1_compat::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 
 const PASSWORD: &str = "test-only-password";
 

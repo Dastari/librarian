@@ -112,6 +112,7 @@ pub struct ShowcaseArtwork {
     pub poster_url: String,
 }
 
+#[graphql_orm::graphql_orm_root_fields]
 #[async_graphql::Object]
 impl ScheduleCacheCustomOperations {
     /// Small public poster selection from the TV guide for the sign-in scene.
@@ -123,6 +124,7 @@ impl ScheduleCacheCustomOperations {
     ) -> async_graphql::Result<Vec<ShowcaseArtwork>> {
         let db = ctx.data::<crate::db::Database>()?;
         let rows = ScheduleCache::query(db.pool())
+            .with_max_limit(200)
             .limit(200)
             .fetch_all()
             .await?;

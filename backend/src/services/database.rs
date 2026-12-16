@@ -118,6 +118,8 @@ impl DatabaseService {
         // this process; restarting invalidates them rather than reusing a key.
         *pool = pool
             .clone()
+            // Reject the entire bulk mutation when the selection includes foreign rows.
+            .with_narrow_bulk_writes_to_read_visibility(false)
             .with_authorized_scan_config(AuthorizedScanConfig::new(rand::random(), 256, 100_000));
         // Preserve the pre-0.3 ORM page behavior while existing Librarian operations are
         // migrated to bounded pagination. The consolidated ORM defaults to 50/100, while
@@ -366,6 +368,9 @@ fn sanitized_step_description(step: &MigrationStep) -> String {
         }
         MigrationStep::SetCheckConstraints { table_name, .. } => {
             format!("change check constraints on {table_name}")
+        }
+        MigrationStep::SetCompositeUniques { table_name, .. } => {
+            format!("change composite unique constraints on {table_name}")
         }
     }
 }
@@ -1297,9 +1302,12 @@ impl WriteInputTransform for AppWriteInputTransform {
         input: &'a mut (dyn std::any::Any + Send + Sync),
     ) -> BoxFuture<'a, async_graphql::Result<()>> {
         Box::pin(async move {
+            let db = write_ctx
+                .database()
+                .map_err(|error| async_graphql::Error::new(error.to_string()))?;
             self.before_update(
                 write_ctx.graphql_ctx(),
-                write_ctx.database(),
+                db,
                 write_ctx.entity_name(),
                 existing_row,
                 input,
@@ -1568,7 +1576,7 @@ where
     F: DatabaseFilter + Clone + Send + Sync,
 {
     let limit = tx
-        .database()
+        .database()?
         .pagination_config()
         .max_limit
         .unwrap_or(100)
@@ -1892,10 +1900,10 @@ impl AppMutationHook {
     ) -> async_graphql::Result<()> {
         let server = Self::before::<NetworkServer>(event, "NetworkServer")?;
         let port = server.port.and_then(|port| u16::try_from(port).ok());
-        let uses =
-            crate::services::network_servers::server_usage(hook_ctx.database(), &server.host, port)
-                .await
-                .map_err(Self::db_error)?;
+        let db = hook_ctx.database().map_err(Self::db_error)?;
+        let uses = crate::services::network_servers::server_usage(db, &server.host, port)
+            .await
+            .map_err(Self::db_error)?;
         if uses.is_empty() {
             return Ok(());
         }
@@ -5133,6 +5141,7 @@ mod lifecycle_tests {
                 ip_address: None,
                 user_agent: None,
                 expires_at: now(),
+                session_expires_at: None,
                 last_used_at: None,
                 revoked_at: None,
                 replaced_by_token_id: None,
@@ -5157,6 +5166,7 @@ mod lifecycle_tests {
                 ip_address: None,
                 user_agent: None,
                 expires_at: now(),
+                session_expires_at: None,
                 last_used_at: None,
                 revoked_at: None,
                 replaced_by_token_id: None,

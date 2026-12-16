@@ -64,6 +64,37 @@ fn meta_of(metadata: &std::fs::Metadata) -> EntryMeta {
     }
 }
 
+fn walkdir_kind_of(file_type: walkdir::FileType) -> EntryKind {
+    if file_type.is_symlink() {
+        EntryKind::Symlink
+    } else if file_type.is_dir() {
+        EntryKind::Directory
+    } else if file_type.is_file() {
+        EntryKind::File
+    } else {
+        EntryKind::Other
+    }
+}
+
+fn walkdir_meta_of(metadata: &walkdir::Metadata) -> EntryMeta {
+    #[cfg(unix)]
+    let identity = {
+        use walkdir::os::unix::MetadataExt;
+        Some(FileIdentity {
+            volume: metadata.dev(),
+            index: metadata.ino(),
+        })
+    };
+    #[cfg(not(unix))]
+    let identity = None;
+    EntryMeta {
+        kind: walkdir_kind_of(metadata.file_type()),
+        size: metadata.len(),
+        modified: metadata.modified().ok(),
+        identity,
+    }
+}
+
 #[async_trait]
 impl Storage for LocalStorage {
     fn kind(&self) -> StorageKind {
@@ -145,7 +176,7 @@ impl Storage for LocalStorage {
         let task = tokio::task::spawn_blocking(move || {
             let candidate_of = |entry: &walkdir::DirEntry| {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                (entry.depth(), name, kind_of(entry.file_type()))
+                (entry.depth(), name, walkdir_kind_of(entry.file_type()))
             };
             let prune = options.prune.clone();
             let walk = WalkDir::new(&root).into_iter().filter_entry(|entry| {
@@ -189,7 +220,10 @@ impl Storage for LocalStorage {
                     continue;
                 }
                 let meta = if options.with_metadata {
-                    entry.metadata().ok().map(|metadata| meta_of(&metadata))
+                    entry
+                        .metadata()
+                        .ok()
+                        .map(|metadata| walkdir_meta_of(&metadata))
                 } else {
                     None
                 };

@@ -47,6 +47,7 @@ pub struct BackupSnapshotSummaryGql {
     pub manifest_key: String,
 }
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object(name = "BackupQuery")]
 impl BackupQueries {
     #[graphql(name = "backupCapabilities", guard = "RoleGuard::new(\"Admin\")")]

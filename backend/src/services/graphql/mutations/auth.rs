@@ -327,6 +327,7 @@ impl LogoutPayload {
     }
 }
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl AuthMutations {
     #[graphql(name = "register")]

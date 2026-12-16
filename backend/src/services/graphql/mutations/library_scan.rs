@@ -263,6 +263,7 @@ struct OllamaModelTag {
 #[derive(Default)]
 pub struct LibraryScanMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl LibraryScanMutations {
     #[graphql(name = "testTmdbConnection")]

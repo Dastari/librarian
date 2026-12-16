@@ -3,7 +3,8 @@ use syn::{Data, DeriveInput, Field, Fields, GenericArgument, PathArguments, Type
 
 use crate::entity::{
     humanize_identifier, semantic_classification_rank, semantic_classification_tokens,
-    semantic_doc_description, validate_semantic_classification, validate_semantic_description,
+    semantic_doc_description, skip_foreign_option, validate_semantic_classification,
+    validate_semantic_description,
 };
 use crate::naming::apply_rename_rule;
 
@@ -44,8 +45,8 @@ fn parse_object_options(input: &DeriveInput) -> syn::Result<ObjectOptions> {
                     return Err(nested.error(
                         "GraphQLSemanticObject does not admit undeclared ComplexObject fields",
                     ));
-                } else if nested.input.peek(syn::Token![=]) {
-                    let _: syn::Expr = nested.value()?.parse()?;
+                } else {
+                    skip_foreign_option(&nested)?;
                 }
                 Ok(())
             })?;
@@ -81,13 +82,17 @@ fn parse_field_options(field: &Field) -> syn::Result<FieldOptions> {
                     validate_semantic_description(&lit.value(), lit.span())?;
                     options.description = Some(lit.value());
                 } else if nested.path.is_ident("skip") {
-                    options.skip = true;
+                    options.skip = if nested.input.peek(syn::Token![=]) {
+                        nested.value()?.parse::<syn::LitBool>()?.value
+                    } else {
+                        true
+                    };
                 } else if nested.path.is_ident("flatten") {
                     return Err(nested.error(
                         "GraphQLSemanticObject requires flattened fields to be declared explicitly",
                     ));
-                } else if nested.input.peek(syn::Token![=]) {
-                    let _: syn::Expr = nested.value()?.parse()?;
+                } else {
+                    skip_foreign_option(&nested)?;
                 }
                 Ok(())
             })?;
@@ -200,6 +205,7 @@ fn named_type_tokens(ty: &Type, nullable: bool, kind: &str) -> proc_macro2::Toke
         "scalar" => quote! { ::graphql_orm::graphql::orm::GraphqlSemanticTypeKind::Scalar },
         "enum" => quote! { ::graphql_orm::graphql::orm::GraphqlSemanticTypeKind::Enum },
         "object" => quote! { ::graphql_orm::graphql::orm::GraphqlSemanticTypeKind::Object },
+        // Only validated or generator-selected scalar, enum, and object kinds reach here.
         _ => unreachable!(),
     };
     quote! {
@@ -238,7 +244,7 @@ fn type_tokens(
             quote! {
                 ::graphql_orm::graphql::orm::GraphqlSemanticTypeRef::list(
                     #nullable,
-                    Some(#limit),
+                    ::core::option::Option::Some(#limit),
                     #item,
                 )
             },
@@ -298,6 +304,7 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
         .unwrap_or_else(|| "camelCase".to_owned());
     let mut field_tokens = Vec::new();
     for field in &fields.named {
+        // The derive has already matched syn::Fields::Named.
         let field_ident = field.ident.as_ref().expect("named field");
         let field_options = parse_field_options(field)?;
         if field_options.skip {
@@ -350,21 +357,21 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
                     )
                 })?;
                 quote! {
-                    Some(::graphql_orm::graphql::orm::GraphqlSemanticCollectionBound::server_fixed(#limit))
+                    ::core::option::Option::Some(::graphql_orm::graphql::orm::GraphqlSemanticCollectionBound::server_fixed(#limit))
                 }
             } else {
-                quote! { None }
+                quote! { ::core::option::Option::None }
             };
             quote! {
-                Some(::graphql_orm::graphql::orm::GraphqlSemanticRelationshipDescriptor {
+                ::core::option::Option::Some(::graphql_orm::graphql::orm::GraphqlSemanticRelationshipDescriptor {
                     target: #target,
                     cardinality: #cardinality,
-                    arguments: Vec::new(),
+                    arguments: ::std::vec::Vec::new(),
                     collection_bound: #collection_bound,
                 })
             }
         } else {
-            quote! { None }
+            quote! { ::core::option::Option::None }
         };
         field_tokens.push(quote! {
             ::graphql_orm::graphql::orm::GraphqlSemanticFieldMetadata {
@@ -372,12 +379,12 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
                 description: #field_description.to_owned(),
                 type_ref: #type_ref,
                 selectable: true,
-                filter_operators: Vec::new(),
-                filter_input: None,
+                filter_operators: ::std::vec::Vec::new(),
+                filter_input: ::core::option::Option::None,
                 sortable: false,
                 groupable: false,
-                aggregate_operators: Vec::new(),
-                aggregate_value_kind: None,
+                aggregate_operators: ::std::vec::Vec::new(),
+                aggregate_value_kind: ::core::option::Option::None,
                 relationship: #relationship,
                 classification: #field_classification_tokens,
                 export: #export,
@@ -394,12 +401,13 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStrea
                     ::graphql_orm::graphql::orm::GraphqlEntitySemanticMetadata
                 > = ::std::sync::OnceLock::new();
                 METADATA.get_or_init(|| ::graphql_orm::graphql::orm::GraphqlEntitySemanticMetadata {
+                    generated_input_members: ::std::vec::Vec::new(),
                     entity_name: #object_name.to_owned(),
                     description: #description.to_owned(),
                     default_classification: #classification_tokens,
-                    fields: vec![#(#field_tokens),*].into_boxed_slice(),
+                    fields: ::std::vec![#(#field_tokens),*].into_boxed_slice(),
                     label_fields: ::std::vec::Vec::new(),
-                    record_version: None,
+                    record_version: ::core::option::Option::None,
                 })
             }
         }

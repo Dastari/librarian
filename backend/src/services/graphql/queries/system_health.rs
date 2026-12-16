@@ -13,6 +13,7 @@ use crate::services::system_health::{self, SystemHealthReport};
 #[derive(Default)]
 pub struct SystemHealthQueries;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl SystemHealthQueries {
     /// NAS, free space, downloads, sources, scheduler, imports, scans, probes, transcodes, backup

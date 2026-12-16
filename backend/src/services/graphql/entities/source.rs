@@ -546,6 +546,7 @@ pub struct UpdateSourcePrioritiesInput {
 #[derive(Default)]
 pub struct SourceCustomQueries;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl SourceCustomQueries {
     /// Get available source definitions (e.g., IPTorrents, Newznab, etc.)
@@ -1093,6 +1094,7 @@ async fn resolve_search_profile(
 #[derive(Default)]
 pub struct SourceCustomMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl SourceCustomMutations {
     /// Test a source connection

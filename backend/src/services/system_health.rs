@@ -1320,6 +1320,7 @@ async fn read_setting(db: &Database, key: &str) -> anyhow::Result<Option<String>
 
 async fn read_volumes(db: &Database) -> anyhow::Result<Vec<VolumeFacts>> {
     Ok(StorageVolume::query(db.pool())
+        .with_max_limit(QUERY_LIMIT)
         .limit(QUERY_LIMIT)
         .fetch_all()
         .await?
@@ -1341,6 +1342,7 @@ async fn read_volumes(db: &Database) -> anyhow::Result<Vec<VolumeFacts>> {
 
 async fn read_servers(db: &Database) -> anyhow::Result<Vec<NasFacts>> {
     Ok(NetworkServer::query(db.pool())
+        .with_max_limit(QUERY_LIMIT)
         .limit(QUERY_LIMIT)
         .fetch_all()
         .await?
@@ -1369,6 +1371,7 @@ async fn read_imports(db: &Database, now: DateTime<Utc>) -> anyhow::Result<Impor
                 }),
                 ..Default::default()
             })
+            .with_max_limit(QUERY_LIMIT)
             .limit(QUERY_LIMIT)
             .fetch_all()
             .await?;
@@ -1400,6 +1403,7 @@ async fn read_scans(
     db: &Database,
 ) -> anyhow::Result<(Vec<ScanRunFacts>, Vec<(String, String, i32)>)> {
     let names: HashMap<String, String> = Library::query(db.pool())
+        .with_max_limit(QUERY_LIMIT)
         .limit(QUERY_LIMIT)
         .fetch_all()
         .await?
@@ -1426,6 +1430,7 @@ async fn read_scans(
             status: Some(string_in(&["RUNNING", "QUEUED"])),
             ..Default::default()
         })
+        .with_max_limit(QUERY_LIMIT)
         .limit(QUERY_LIMIT)
         .fetch_all()
         .await?;
@@ -1434,6 +1439,7 @@ async fn read_scans(
             created_at: Some(OrderDirection::Desc),
             ..Default::default()
         })
+        .with_max_limit(QUERY_LIMIT)
         .limit(QUERY_LIMIT)
         .fetch_all()
         .await?;
@@ -1497,6 +1503,7 @@ async fn read_downloads_and_sources(
         None => None,
     };
     let rows = Source::query(db.pool())
+        .with_max_limit(QUERY_LIMIT)
         .limit(QUERY_LIMIT)
         .fetch_all()
         .await?;
@@ -1513,6 +1520,7 @@ async fn read_downloads_and_sources(
             }),
             ..Default::default()
         })
+        .with_max_limit(QUERY_LIMIT)
         .limit(QUERY_LIMIT)
         .fetch_all()
         .await
@@ -1524,6 +1532,7 @@ async fn read_downloads_and_sources(
         .any(|source| source.enabled && source.usenet && source.handles_kind)
     {
         let rows = crate::graphql::entities::UsenetServer::query(db.pool())
+            .with_max_limit(QUERY_LIMIT)
             .limit(QUERY_LIMIT)
             .fetch_all()
             .await?;

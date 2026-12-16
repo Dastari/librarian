@@ -302,6 +302,7 @@ pub struct CancelProtectedActionResult {
 #[derive(Default)]
 pub struct ProtectedActionMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl ProtectedActionMutations {
     /// Start verifying a high-impact media action: deleting files from disk, moving duplicates to

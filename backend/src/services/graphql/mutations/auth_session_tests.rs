@@ -113,11 +113,15 @@ async fn refresh_session_rotates_persisted_tokens_for_thirty_days() {
                 .unwrap(),
             Vec::<String>::new()
         );
-        // This generated timestamp previously made every refresh fail to deserialize.
+        // ORM 0.92+ writes RFC 3339 UTC strings for String created_at columns
+        // (older databases may still carry Unix epoch seconds).
         let created = row
             .created_at
             .parse::<i64>()
-            .expect("ORM writes Unix seconds");
+            .or_else(|_| {
+                OffsetDateTime::parse(&row.created_at, &Rfc3339).map(OffsetDateTime::unix_timestamp)
+            })
+            .expect("ORM writes RFC 3339 or Unix seconds");
         let expires = OffsetDateTime::parse(&row.expires_at, &Rfc3339)
             .unwrap()
             .unix_timestamp();

@@ -93,6 +93,7 @@ async fn setup() -> Fixture {
     db.set_field_policy(AppFieldPolicy);
     db.set_row_policy(OwnershipRowPolicy);
     let schema = Schema::build(Queries::default(), Mutations::default(), EmptySubscription)
+        .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
         .data(db)
         .finish();
     let mut fixture = Fixture {

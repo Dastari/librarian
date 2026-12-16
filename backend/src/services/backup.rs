@@ -22,11 +22,12 @@ use graphql_orm::graphql::orm::{
 };
 use graphql_orm_backup::{
     BackupChangeExport, BackupError, BackupKind, BackupObjectIndex, BackupObjectRef,
-    BackupRepository, BackupSnapshotManifest, BackupTableExport, FullBackupRequest,
-    GraphqlOrmBackupAdapter, GraphqlOrmBackupSchema, LocalBackupRepository, RestoreContext,
-    RestoreMode, RestoreObjectSink, create_full_backup as run_create_full_backup, load_manifest,
-    restore_objects as run_restore_objects, restore_snapshot as run_restore_snapshot,
-    snapshot_manifest_key, verify_manifest_and_objects,
+    BackupRepository, BackupSnapshotManifest, BackupTableExport, BackupTableExportSink,
+    BackupTableExportSource, FullBackupRequest, FullExportObjectCollector, GraphqlOrmBackupAdapter,
+    GraphqlOrmBackupSchema, LocalBackupRepository, ManifestAuthenticator, ManifestKey,
+    RestoreContext, RestoreMode, RestoreObjectSink, create_full_backup as run_create_full_backup,
+    load_manifest, restore_objects as run_restore_objects,
+    restore_snapshot as run_restore_snapshot, snapshot_manifest_key, verify_manifest_and_objects,
 };
 use graphql_orm_storage::{
     BlobPutOptions, BlobStore, LocalStorageBackend, StorageByteStream, StorageNamespace,
@@ -39,7 +40,9 @@ use crate::db::Database;
 use crate::graphql::entities::{StorageObject, StorageObjectWhereInput};
 use crate::services::database::{VerifiedSchemaBackup, entity_metadata};
 use crate::services::manager::{Service, ServiceHealth};
-use crate::services::storage::{ObjectStorageService, ObjectStorageServiceConfig};
+use crate::services::storage::{
+    ObjectStorageService, ObjectStorageServiceConfig, local_storage_backend,
+};
 
 #[path = "backup_schema.rs"]
 mod schema_identity;
@@ -99,6 +102,63 @@ pub struct BackupService {
     changes: tokio::sync::watch::Sender<u64>,
 }
 
+const BACKUP_REPO_IDENTITY_DOMAIN: &[u8] = b"librarian-backup-repository-identity-v1\0";
+
+fn resolve_manifest_key_material() -> Option<Vec<u8>> {
+    for var in [
+        "LIBRARIAN_BACKUP_MANIFEST_KEY",
+        "LIBRARIAN_JWT_SECRET",
+        "JWT_SECRET",
+    ] {
+        if let Ok(value) = std::env::var(var) {
+            let trimmed = value.trim();
+            if trimmed.len() >= graphql_orm_backup::MIN_MANIFEST_KEY_BYTES {
+                return Some(trimmed.as_bytes().to_vec());
+            }
+        }
+    }
+    #[cfg(test)]
+    {
+        Some(b"librarian-test-only-backup-manifest-key-do-not-use-in-prod".to_vec())
+    }
+    #[cfg(not(test))]
+    {
+        None
+    }
+}
+
+pub(crate) fn manifest_authenticator_from_material(
+    material: &[u8],
+) -> Result<ManifestAuthenticator, BackupError> {
+    let key = ManifestKey::from_bytes(material)?;
+    let mut hasher = Sha256::new();
+    hasher.update(BACKUP_REPO_IDENTITY_DOMAIN);
+    hasher.update(material);
+    let digest = hasher.finalize();
+    let mut id_bytes = [0u8; 16];
+    id_bytes.copy_from_slice(&digest[..16]);
+    // Set RFC 4122 version 5 / variant bits for a canonical deterministic host pin.
+    id_bytes[6] = (id_bytes[6] & 0x0f) | 0x50;
+    id_bytes[8] = (id_bytes[8] & 0x3f) | 0x80;
+    let repository_id = Uuid::from_bytes(id_bytes);
+    Ok(ManifestAuthenticator::new(key).with_repository_identity(repository_id))
+}
+
+pub(crate) fn open_local_backup_repository(root: impl Into<PathBuf>) -> LocalBackupRepository {
+    #[cfg(not(windows))]
+    let repository = LocalBackupRepository::new(root);
+    #[cfg(windows)]
+    let repository = LocalBackupRepository::new_trusted_windows_root(root);
+
+    if let Some(material) = resolve_manifest_key_material()
+        && let Ok(authenticator) = manifest_authenticator_from_material(&material)
+    {
+        repository.with_manifest_authenticator(authenticator)
+    } else {
+        repository
+    }
+}
+
 impl BackupService {
     pub fn new(
         db: Database,
@@ -108,7 +168,7 @@ impl BackupService {
         Self {
             db,
             storage,
-            repository: LocalBackupRepository::new(config.repository_path),
+            repository: open_local_backup_repository(config.repository_path),
             app_id: "librarian".to_string(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             offline_restore: None,
@@ -132,7 +192,7 @@ impl BackupService {
         let storage = Arc::new(ObjectStorageService::new(storage_config.clone())?);
         let mut service = Self::new(db, storage, config);
         service.offline_restore = Some(Arc::new(OfflineRestoreTarget {
-            store: Arc::new(LocalStorageBackend::new(&storage_config.local_path)),
+            store: Arc::new(local_storage_backend(&storage_config.local_path)),
             root: storage_config.local_path,
             attempted: AtomicBool::new(false),
         }));
@@ -386,7 +446,7 @@ async fn verify_full_backup_manifest(
     snapshot_id: &str,
 ) -> Result<(BackupSnapshotManifest, VerifiedFullBackup)> {
     let snapshot_uuid = Uuid::parse_str(snapshot_id).context("Invalid backup snapshot id")?;
-    let repository = LocalBackupRepository::new(repository_path);
+    let repository = open_local_backup_repository(repository_path);
     let manifest_key = snapshot_manifest_key(snapshot_uuid);
     let bytes = repository
         .get_blob(&manifest_key)
@@ -760,6 +820,17 @@ impl LibrarianBackupDatabaseAdapter {
 
 #[async_trait]
 impl GraphqlOrmBackupAdapter for LibrarianBackupDatabaseAdapter {
+    fn backup_metadata(&self) -> Result<BTreeMap<String, String>, BackupError> {
+        Ok(BTreeMap::new())
+    }
+
+    fn validate_restore_metadata(
+        &self,
+        _metadata: &BTreeMap<String, String>,
+    ) -> Result<(), BackupError> {
+        Ok(())
+    }
+
     async fn schema_snapshot(&self) -> Result<GraphqlOrmBackupSchema, BackupError> {
         let entities = self.entities();
         let snapshot = self
@@ -805,11 +876,12 @@ impl GraphqlOrmBackupAdapter for LibrarianBackupDatabaseAdapter {
     }
 
     async fn restore_target_is_empty(&self) -> Result<bool, BackupError> {
-        let tables = self.export_full().await?;
+        let mut tables = Vec::new();
+        self.export_full(&mut tables).await?;
         Ok(tables.iter().all(|table| table.rows.is_empty()))
     }
 
-    async fn export_full(&self) -> Result<Vec<BackupTableExport>, BackupError> {
+    async fn export_full(&self, sink: &mut dyn BackupTableExportSink) -> Result<(), BackupError> {
         let descriptors = self.backup_descriptors();
         let mut snapshot = self
             .db
@@ -817,7 +889,6 @@ impl GraphqlOrmBackupAdapter for LibrarianBackupDatabaseAdapter {
             .await
             .map_err(|source| map_sqlx_err("failed to begin backup snapshot", source))?;
 
-        let mut exports = Vec::with_capacity(descriptors.len());
         for descriptor in &descriptors {
             let rows = self
                 .db
@@ -829,12 +900,13 @@ impl GraphqlOrmBackupAdapter for LibrarianBackupDatabaseAdapter {
                         source,
                     )
                 })?;
-            exports.push(BackupTableExport {
+            sink.write_table(BackupTableExport {
                 table_name: descriptor.table_name.clone(),
                 rows: rows.into_iter().map(orm_row_to_backup_row).collect(),
-            });
+            })
+            .await?;
         }
-        Ok(exports)
+        Ok(())
     }
 
     async fn export_incremental(
@@ -850,7 +922,7 @@ impl GraphqlOrmBackupAdapter for LibrarianBackupDatabaseAdapter {
     async fn restore_full(
         &self,
         backup_schema: GraphqlOrmBackupSchema,
-        export: Vec<BackupTableExport>,
+        source: &mut dyn BackupTableExportSource,
         context: RestoreContext,
     ) -> Result<(), BackupError> {
         let target_schema = self.schema_snapshot().await?;
@@ -868,16 +940,29 @@ impl GraphqlOrmBackupAdapter for LibrarianBackupDatabaseAdapter {
         let descriptors = self.backup_descriptors();
         let mut ordered = descriptors;
         ordered.sort_by_key(|descriptor| descriptor.restore_order);
+        let known_tables: BTreeSet<&str> = ordered
+            .iter()
+            .map(|descriptor| descriptor.table_name.as_str())
+            .collect();
+        let mut seen_tables = BTreeSet::new();
+        for table_name in source.table_names() {
+            if !seen_tables.insert(table_name.clone()) {
+                return Err(BackupError::Database {
+                    message: format!("restore export lists table '{table_name}' more than once"),
+                });
+            }
+            if !known_tables.contains(table_name.as_str()) {
+                return Err(BackupError::Database {
+                    message: format!("restore export contains unknown table '{table_name}'"),
+                });
+            }
+        }
         let orm_context = orm_restore_context_from(&context);
 
-        let mut rows_by_table = export
-            .into_iter()
-            .map(|table| (table.table_name, table.rows))
-            .collect::<BTreeMap<_, _>>();
-
         for descriptor in &ordered {
-            let rows = match rows_by_table.remove(&descriptor.table_name) {
-                Some(table_rows) => table_rows
+            let rows = match source.take_table(&descriptor.table_name).await? {
+                Some(table) => table
+                    .rows
                     .into_iter()
                     .map(|row| backup_row_to_orm_row(row, descriptor))
                     .collect::<Result<Vec<_>, BackupError>>()?,
@@ -1046,8 +1131,89 @@ pub struct LibrarianBackupObjectIndex {
     storage: Arc<ObjectStorageService>,
 }
 
+struct LibrarianFullExportObjectCollector {
+    saw_storage_objects: bool,
+    objects: Vec<BackupObjectRef>,
+}
+
+#[async_trait]
+impl FullExportObjectCollector for LibrarianFullExportObjectCollector {
+    async fn visit_table(&mut self, table: &BackupTableExport) -> Result<(), BackupError> {
+        if table.table_name != "storage_objects" {
+            return Ok(());
+        }
+        self.saw_storage_objects = true;
+        for row in &table.rows {
+            self.objects.push(storage_object_ref_from_backup_row(row)?);
+        }
+        Ok(())
+    }
+
+    async fn finish(self: Box<Self>) -> Result<Vec<BackupObjectRef>, BackupError> {
+        if !self.saw_storage_objects {
+            return Err(BackupError::Database {
+                message: "full backup export omitted storage_objects metadata table".to_string(),
+            });
+        }
+        Ok(self.objects)
+    }
+}
+
+fn storage_object_ref_from_backup_row(
+    row: &graphql_orm_backup::BackupRow,
+) -> Result<BackupObjectRef, BackupError> {
+    let required_str = |column: &str| -> Result<String, BackupError> {
+        row.values
+            .get(column)
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| BackupError::Database {
+                message: format!("storage_objects export row is missing string column '{column}'"),
+            })
+    };
+    let object_id_str = required_str("object_id")?;
+    let object_id = Uuid::parse_str(&object_id_str).map_err(|error| BackupError::Database {
+        message: format!("Invalid storage object_id '{object_id_str}': {error}"),
+    })?;
+    let storage_key = required_str("storage_key")?;
+    let sha256_hex = required_str("sha256_hex")?;
+    let size_bytes = row
+        .values
+        .get("size_bytes")
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|value| u64::try_from(value).ok())
+        .ok_or_else(|| BackupError::Database {
+            message: "storage_objects export row has invalid size_bytes".to_string(),
+        })?;
+    let mime_type = match row.values.get("mime_type") {
+        Some(serde_json::Value::Null) | None => None,
+        Some(serde_json::Value::String(value)) => Some(value.clone()),
+        Some(_) => {
+            return Err(BackupError::Database {
+                message: "storage_objects export row has non-string mime_type".to_string(),
+            });
+        }
+    };
+    Ok(BackupObjectRef {
+        object_id,
+        storage_key,
+        sha256_hex,
+        size_bytes,
+        mime_type,
+    })
+}
+
 #[async_trait]
 impl BackupObjectIndex for LibrarianBackupObjectIndex {
+    async fn start_full_export_object_collection(
+        &self,
+    ) -> Result<Box<dyn FullExportObjectCollector>, BackupError> {
+        Ok(Box::new(LibrarianFullExportObjectCollector {
+            saw_storage_objects: false,
+            objects: Vec::new(),
+        }))
+    }
+
     async fn list_objects_for_full_backup(&self) -> Result<Vec<BackupObjectRef>, BackupError> {
         let rows = StorageObject::query(self.db.pool())
             .fetch_all()
@@ -1160,7 +1326,9 @@ mod tests {
     };
     use crate::services::database::bootstrap_schema;
     use crate::services::manager::HealthStatus;
-    use crate::services::storage::{ObjectStorageService, ObjectStorageServiceConfig};
+    use crate::services::storage::{
+        ObjectStorageService, ObjectStorageServiceConfig, local_storage_backend,
+    };
     use graphql_orm_storage::{StoragePutRequest, sha256_hex};
 
     #[test]
@@ -1331,8 +1499,13 @@ mod tests {
             ..target_schema.clone()
         };
 
+        let mut empty_source: Vec<BackupTableExport> = Vec::new();
         let err = adapter
-            .restore_full(backup_schema, Vec::new(), RestoreContext::empty_database())
+            .restore_full(
+                backup_schema,
+                &mut empty_source,
+                RestoreContext::empty_database(),
+            )
             .await
             .expect_err("mismatched backup schema should fail before import");
 
@@ -1664,7 +1837,7 @@ mod tests {
     #[tokio::test]
     async fn object_sink_never_overwrites_a_key_created_after_target_preflight() {
         let temp_dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(LocalStorageBackend::new(temp_dir.path()));
+        let store = Arc::new(local_storage_backend(temp_dir.path()));
         let object_id = Uuid::new_v4();
         let key = build_storage_key(StorageNamespace::Thumbnails, &object_id, Some("png"));
         store
@@ -1820,7 +1993,7 @@ mod tests {
         let root = temp_dir.path().join("restored-storage");
         target.offline_restore = Some(Arc::new(OfflineRestoreTarget {
             store: Arc::new(FailSecondObject {
-                local: LocalStorageBackend::new(&root),
+                local: local_storage_backend(&root),
                 writes: std::sync::atomic::AtomicUsize::new(0),
             }),
             root: root.clone(),
@@ -1877,7 +2050,7 @@ mod tests {
         for failure in ["hash", "size", "stream"] {
             let temp_dir = tempfile::tempdir().unwrap();
             let sink = LibrarianRestoreObjectSink {
-                store: Arc::new(LocalStorageBackend::new(temp_dir.path())),
+                store: Arc::new(local_storage_backend(temp_dir.path())),
             };
             let object_id = Uuid::new_v4();
             let key = build_storage_key(StorageNamespace::Originals, &object_id, None);

@@ -249,6 +249,7 @@ pub struct ProviderAudiobook {
     pub published_date: Option<String>,
 }
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl AudiobookCustomOperations {
     /// An audiobook from a provider that may not be in a library, for its page. Cached.
@@ -343,6 +344,7 @@ pub struct AudiobookOperationResult {
 #[derive(Default)]
 pub struct AudiobookMetadataMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl AudiobookMetadataMutations {
     /// Add an audiobook to a library by fetching metadata from its provider.

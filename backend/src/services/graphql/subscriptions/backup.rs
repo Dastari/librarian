@@ -12,6 +12,7 @@ use crate::services::manager::ServicesManager;
 #[derive(Default)]
 pub struct BackupSubscriptions;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Subscription]
 impl BackupSubscriptions {
     async fn backup_changed(

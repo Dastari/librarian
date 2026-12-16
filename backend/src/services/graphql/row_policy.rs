@@ -11,7 +11,9 @@
 use futures::future::BoxFuture;
 use graphql_orm::DefaultBackend;
 use graphql_orm::graphql::filters::StringFilter;
-use graphql_orm::graphql::orm::{EntityAccessSurface, ReadPredicate, ReadVisibility, RowPolicy};
+use graphql_orm::graphql::orm::{
+    EntityAccessSurface, ReadPredicate, ReadVisibility, ReadVisibilityCapability, RowPolicy,
+};
 
 use crate::db::Database;
 use crate::graphql::entities::*;
@@ -438,6 +440,18 @@ impl OwnershipRowPolicy {
 }
 
 impl RowPolicy for OwnershipRowPolicy {
+    fn read_visibility_capability(
+        &self,
+        entity_name: &'static str,
+        _policy_key: Option<&'static str>,
+    ) -> ReadVisibilityCapability {
+        if Self::scope_class(entity_name).is_some() {
+            ReadVisibilityCapability::Complete
+        } else {
+            ReadVisibilityCapability::ResidualOnly
+        }
+    }
+
     fn read_visibility<'a>(
         &'a self,
         ctx: Option<&'a async_graphql::Context<'_>>,
@@ -476,6 +490,9 @@ impl RowPolicy for OwnershipRowPolicy {
             }
             if Self::scope_class(entity_name) == Some(ScopeClass::Shared) {
                 return Ok(ReadVisibility::Unrestricted);
+            }
+            if Self::scope_class(entity_name) == Some(ScopeClass::Admin) {
+                return Err(async_graphql::Error::new("Access denied"));
             }
             match Self::member_read_predicate(entity_name, &user.user_id)? {
                 Some(predicate) => Ok(ReadVisibility::Complete(predicate)),
@@ -526,7 +543,20 @@ impl RowPolicy for OwnershipRowPolicy {
         surface: EntityAccessSurface,
         row: &'a (dyn std::any::Any + Send + Sync),
     ) -> BoxFuture<'a, async_graphql::Result<bool>> {
-        Box::pin(Self::decide(ctx, db, surface, entity_name, row))
+        Box::pin(async move {
+            let allowed = Self::decide(ctx, db, surface, entity_name, row).await?;
+            // Returning false alone makes the ORM skip unreadable targets. A mixed
+            // torrent selection must abort before any of its rows are changed.
+            if !allowed
+                && entity_name == "Torrent"
+                && surface == EntityAccessSurface::GraphqlMutation
+            {
+                return Err(
+                    graphql_orm::graphql::errors::OrmPublicError::forbidden().into_graphql_error()
+                );
+            }
+            Ok(allowed)
+        })
     }
 }
 

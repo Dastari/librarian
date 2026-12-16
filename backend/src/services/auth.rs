@@ -109,12 +109,11 @@ impl AuthConfig {
     }
 
     fn to_agql(&self) -> AgqlAuthConfig {
-        let mut config = AgqlAuthConfig::new(self.jwt_secret.clone());
-        config.issuer = "librarian".to_string();
-        config.audience = "librarian-clients".to_string();
-        config.access_token_ttl = Duration::seconds(self.access_token_ttl_seconds);
-        config.refresh_token_ttl = Duration::seconds(self.refresh_token_ttl_seconds);
-        config
+        AgqlAuthConfig::new(self.jwt_secret.clone())
+            .with_issuer("librarian")
+            .with_audience("librarian-clients")
+            .with_access_token_ttl(Duration::seconds(self.access_token_ttl_seconds))
+            .with_refresh_token_ttl(Duration::seconds(self.refresh_token_ttl_seconds))
     }
 }
 
@@ -272,63 +271,72 @@ fn to_stored_user(user: User) -> Option<StoredUser> {
         return None;
     }
     let principal = user.email.clone().unwrap_or_else(|| user.username.clone());
-    Some(StoredUser {
-        id: user.id,
-        principal,
-        password_hash: user.password_hash,
-        roles: vec![user.role],
-        scopes: Vec::new(),
-        disabled: !user.is_active,
-    })
+    Some(
+        StoredUser::new(user.id, principal, user.password_hash)
+            .with_roles([user.role])
+            .with_disabled(!user.is_active),
+    )
 }
 
 fn to_stored_refresh_token(token: RefreshToken) -> agql_auth::AuthResult<StoredRefreshToken> {
-    Ok(StoredRefreshToken {
-        id: Uuid::parse_str(&token.id)
+    let grant_source = token
+        .grant_source
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|err| agql_auth::AuthError::Store(err.to_string()))?
+        .unwrap_or_default();
+    let roles: Vec<String> = token
+        .roles
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|err| agql_auth::AuthError::Store(err.to_string()))?
+        .unwrap_or_default();
+    let authorization_roles: Vec<String> = token
+        .authorization_roles
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|err| agql_auth::AuthError::Store(err.to_string()))?
+        .unwrap_or_default();
+    let session: SessionContext = serde_json::from_str(&token.session).unwrap_or_default();
+    let session_expires_at = token
+        .session_expires_at
+        .as_deref()
+        .map(parse_time)
+        .transpose()?;
+    let last_used_at = token.last_used_at.as_deref().map(parse_time).transpose()?;
+    let revoked_at = token.revoked_at.as_deref().map(parse_time).transpose()?;
+    let replaced_by_token_id = token
+        .replaced_by_token_id
+        .as_deref()
+        .map(Uuid::parse_str)
+        .transpose()
+        .map_err(|err| agql_auth::AuthError::Store(err.to_string()))?;
+
+    Ok(StoredRefreshToken::new(
+        Uuid::parse_str(&token.id).map_err(|err| agql_auth::AuthError::Store(err.to_string()))?,
+        token.user_id,
+        Uuid::parse_str(&token.session_id)
             .map_err(|err| agql_auth::AuthError::Store(err.to_string()))?,
-        user_id: token.user_id,
-        session_id: Uuid::parse_str(&token.session_id)
+        Uuid::parse_str(&token.session_family_id)
             .map_err(|err| agql_auth::AuthError::Store(err.to_string()))?,
-        session_family_id: Uuid::parse_str(&token.session_family_id)
-            .map_err(|err| agql_auth::AuthError::Store(err.to_string()))?,
-        grant_source: token
-            .grant_source
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|err| agql_auth::AuthError::Store(err.to_string()))?
-            .unwrap_or_default(),
-        roles: token
-            .roles
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|err| agql_auth::AuthError::Store(err.to_string()))?
-            .unwrap_or_default(),
-        authorization_roles: token
-            .authorization_roles
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(|err| agql_auth::AuthError::Store(err.to_string()))?
-            .unwrap_or_default(),
-        scopes: token.scopes,
-        session: serde_json::from_str(&token.session).unwrap_or_default(),
-        refreshable_metadata: None,
-        token_hash: token.token_hash,
-        created_at: parse_time(&token.created_at)?,
-        expires_at: parse_time(&token.expires_at)?,
-        last_used_at: token.last_used_at.as_deref().map(parse_time).transpose()?,
-        revoked_at: token.revoked_at.as_deref().map(parse_time).transpose()?,
-        replaced_by_token_id: token
-            .replaced_by_token_id
-            .as_deref()
-            .map(Uuid::parse_str)
-            .transpose()
-            .map_err(|err| agql_auth::AuthError::Store(err.to_string()))?,
-        user_agent: token.user_agent,
-        ip_address: token.ip_address,
-    })
+        token.token_hash,
+        parse_time(&token.created_at)?,
+        parse_time(&token.expires_at)?,
+    )
+    .with_grant_source(grant_source)
+    .with_roles(roles)
+    .with_authorization_roles(authorization_roles)
+    .with_scopes(token.scopes)
+    .with_session(session)
+    .with_session_expires_at(session_expires_at)
+    .with_last_used_at(last_used_at)
+    .with_revoked_at(revoked_at)
+    .with_replaced_by_token_id(replaced_by_token_id)
+    .with_user_agent(token.user_agent)
+    .with_ip_address(token.ip_address))
 }
 
 #[async_trait]
@@ -376,11 +384,11 @@ fn refresh_token_input(
 ) -> agql_auth::AuthResult<CreateRefreshTokenInput> {
     Ok(CreateRefreshTokenInput {
         id: token.id.to_string(),
-        user_id: token.user_id,
-        token_hash: token.token_hash,
+        user_id: token.user_id.clone(),
+        token_hash: token.token_hash.clone(),
         session_id: token.session_id.to_string(),
         session_family_id: token.session_family_id.to_string(),
-        scopes: token.scopes,
+        scopes: token.scopes.clone(),
         session: serde_json::to_string(&token.session).unwrap_or_default(),
         grant_source: Some(
             serde_json::to_string(&token.grant_source)
@@ -394,9 +402,10 @@ fn refresh_token_input(
             serde_json::to_string(&token.authorization_roles)
                 .map_err(|err| agql_auth::AuthError::Store(err.to_string()))?,
         ),
-        ip_address: token.ip_address,
-        user_agent: token.user_agent,
+        ip_address: token.ip_address.clone(),
+        user_agent: token.user_agent.clone(),
         expires_at: format_time(token.expires_at),
+        session_expires_at: token.session_expires_at.map(format_time),
         last_used_at: token.last_used_at.map(format_time),
         revoked_at: token.revoked_at.map(format_time),
         replaced_by_token_id: token.replaced_by_token_id.map(|id| id.to_string()),
@@ -445,19 +454,73 @@ impl RefreshTokenStore for LibrarianAuthStore {
         replaced_by_token_id: Option<Uuid>,
         reason: RefreshTokenRevocationReason,
     ) -> agql_auth::AuthResult<()> {
-        RefreshToken::update_by_id(
-            &self.db,
-            &token_id.to_string(),
-            UpdateRefreshTokenInput {
-                revoked_at: Some(Some(format_time(revoked_at))),
-                replaced_by_token_id: Some(replaced_by_token_id.map(|id| id.to_string())),
-                revocation_reason: Some(Some(format!("{reason:?}"))),
-                ..Default::default()
-            },
-        )
-        .await
-        .map(|_| ())
-        .map_err(|err| agql_auth::AuthError::Store(err.to_string()))
+        let mut transaction = MutationContext::begin(&self.db, TransactionMode::StateMachine)
+            .await
+            .map_err(|err| agql_auth::AuthError::Store(err.to_string()))?;
+        transaction
+            .update_where::<RefreshToken>(
+                RefreshTokenWhereInput {
+                    id: Some(StringFilter {
+                        eq: Some(token_id.to_string()),
+                        ..Default::default()
+                    }),
+                    revoked_at: Some(DateFilter {
+                        is_null: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                UpdateRefreshTokenInput {
+                    revoked_at: Some(Some(format_time(revoked_at))),
+                    replaced_by_token_id: Some(replaced_by_token_id.map(|id| id.to_string())),
+                    revocation_reason: Some(Some(format!("{reason:?}"))),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|err| agql_auth::AuthError::Store(err.to_string()))?;
+        transaction
+            .commit_and_emit()
+            .await
+            .map_err(|err| agql_auth::AuthError::Store(err.to_string()))
+    }
+
+    async fn revoke_refresh_tokens_for_user(
+        &self,
+        user_id: &str,
+        revoked_at: OffsetDateTime,
+        reason: RefreshTokenRevocationReason,
+    ) -> agql_auth::AuthResult<u64> {
+        // StateMachine (SQLite BEGIN IMMEDIATE) serializes against concurrent rotations.
+        let mut transaction = MutationContext::begin(&self.db, TransactionMode::StateMachine)
+            .await
+            .map_err(|err| agql_auth::AuthError::Store(err.to_string()))?;
+        let revoked = transaction
+            .update_where::<RefreshToken>(
+                RefreshTokenWhereInput {
+                    user_id: Some(StringFilter {
+                        eq: Some(user_id.to_string()),
+                        ..Default::default()
+                    }),
+                    revoked_at: Some(DateFilter {
+                        is_null: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                UpdateRefreshTokenInput {
+                    revoked_at: Some(Some(format_time(revoked_at))),
+                    revocation_reason: Some(Some(format!("{reason:?}"))),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|err| agql_auth::AuthError::Store(err.to_string()))?;
+        transaction
+            .commit_and_emit()
+            .await
+            .map_err(|err| agql_auth::AuthError::Store(err.to_string()))?;
+        Ok(u64::try_from(revoked).unwrap_or(0))
     }
 
     async fn revoke_refresh_token_family(
@@ -514,28 +577,6 @@ impl RefreshTokenStore for LibrarianAuthStore {
             .commit_and_emit()
             .await
             .map_err(|err| agql_auth::AuthError::Store(err.to_string()))
-    }
-
-    async fn touch_refresh_token(
-        &self,
-        token_id: Uuid,
-        used_at: OffsetDateTime,
-        ip_address: Option<String>,
-        user_agent: Option<String>,
-    ) -> agql_auth::AuthResult<()> {
-        RefreshToken::update_by_id(
-            &self.db,
-            &token_id.to_string(),
-            UpdateRefreshTokenInput {
-                last_used_at: Some(Some(format_time(used_at))),
-                ip_address: Some(ip_address),
-                user_agent: Some(user_agent),
-                ..Default::default()
-            },
-        )
-        .await
-        .map(|_| ())
-        .map_err(|err| agql_auth::AuthError::Store(err.to_string()))
     }
 
     async fn rotate_refresh_token(
@@ -657,11 +698,14 @@ impl AuthService {
     }
 
     pub async fn authenticate_access_token(&self, token: &str) -> Result<AuthUser> {
-        let user = self
-            .inner()
-            .await?
-            .authenticate_bearer(token)
-            .map_err(|err| anyhow!(err.to_string()))?;
+        let trimmed = token.trim();
+        let inner = self.inner().await?;
+        let user = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            inner.authenticate_bearer(trimmed)
+        } else {
+            inner.authenticate_access_token(trimmed)
+        }
+        .map_err(|err| anyhow!(err.to_string()))?;
         self.validate_session_authority(&user).await?;
         Ok(user)
     }
@@ -1052,7 +1096,7 @@ impl AuthService {
     pub async fn logout(&self, refresh_token: &str) -> Result<()> {
         self.inner()
             .await?
-            .logout(refresh_token, true)
+            .logout(refresh_token)
             .await
             .map_err(|err| anyhow!(err.to_string()))
     }
@@ -1071,8 +1115,8 @@ fn to_authenticated_user(user: User) -> AuthenticatedUser {
 fn to_tokens(payload: AgqlAuthPayload) -> AuthTokens {
     let expires_in = (payload.access_token_expires_at - OffsetDateTime::now_utc()).whole_seconds();
     AuthTokens {
-        access_token: payload.access_token,
-        refresh_token: payload.refresh_token,
+        access_token: payload.access_token.clone(),
+        refresh_token: payload.refresh_token.clone(),
         expires_in,
         token_type: "Bearer".to_string(),
     }

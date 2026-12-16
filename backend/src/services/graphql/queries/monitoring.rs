@@ -194,6 +194,7 @@ impl From<ScopePreview> for AutomaticDownloadScope {
 #[derive(Default)]
 pub struct MonitoringQueries;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl MonitoringQueries {
     /// What automatic downloads would search for right now, with `excludeTitles` left out. Uses the

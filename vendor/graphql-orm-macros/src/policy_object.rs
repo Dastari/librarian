@@ -1,5 +1,7 @@
 use crate::backend::{backend_marker_tokens, resolve_backend};
-use crate::entity::{has_graphql_complex, parse_entity_metadata, parse_field_metadata};
+use crate::entity::{
+    has_graphql_complex, has_graphql_object_skip, parse_entity_metadata, parse_field_metadata,
+};
 use quote::quote;
 use syn::{Attribute, Expr, ItemStruct, Lit, Meta, Token, punctuated::Punctuated};
 
@@ -11,28 +13,28 @@ fn guard(attributes: &[Attribute]) -> syn::Result<Option<Expr>> {
     {
         let options = attribute.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)?;
         for option in options {
-            if let Meta::NameValue(value) = option {
-                if value.path.is_ident("guard") {
-                    let Expr::Lit(literal) = &value.value else {
-                        return Err(syn::Error::new_spanned(
-                            &value.value,
-                            "guard requires a string expression",
-                        ));
-                    };
-                    let Lit::Str(value) = &literal.lit else {
-                        return Err(syn::Error::new_spanned(
-                            &literal.lit,
-                            "guard requires a string expression",
-                        ));
-                    };
-                    if result.is_some() {
-                        return Err(syn::Error::new_spanned(
-                            value,
-                            "guard may only be declared once",
-                        ));
-                    }
-                    result = Some(value.parse()?);
+            if let Meta::NameValue(value) = option
+                && value.path.is_ident("guard")
+            {
+                let Expr::Lit(literal) = &value.value else {
+                    return Err(syn::Error::new_spanned(
+                        &value.value,
+                        "guard requires a string expression",
+                    ));
+                };
+                let Lit::Str(value) = &literal.lit else {
+                    return Err(syn::Error::new_spanned(
+                        &literal.lit,
+                        "guard requires a string expression",
+                    ));
+                };
+                if result.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        value,
+                        "guard may only be declared once",
+                    ));
                 }
+                result = Some(value.parse()?);
             }
         }
     }
@@ -77,7 +79,7 @@ fn combine(
 }
 
 pub(crate) fn expand(mut input: ItemStruct) -> syn::Result<proc_macro2::TokenStream> {
-    if !has_graphql_complex(&input.attrs) {
+    if !has_graphql_complex(&input.attrs)? {
         return Err(syn::Error::new_spanned(
             &input.ident,
             "graphql_policy_object requires #[graphql(complex)] and SimpleObject",
@@ -105,7 +107,7 @@ pub(crate) fn expand(mut input: ItemStruct) -> syn::Result<proc_macro2::TokenStr
     }
     let metadata = parse_entity_metadata(&input.attrs)?;
     let backend = resolve_backend(
-        metadata.backend.as_deref(),
+        metadata.backend.as_ref(),
         input.ident.span(),
         "graphql_policy_object",
     )?;
@@ -114,20 +116,35 @@ pub(crate) fn expand(mut input: ItemStruct) -> syn::Result<proc_macro2::TokenStr
         quote!(::graphql_orm::graphql::orm::EntityFieldPolicyGuard::<_, #backend>::new(self));
     let object_guard = guard(&input.attrs)?;
     install_guard(&mut input.attrs, combine(object_guard, &generated))?;
+    // Inert derive helper: tells the ORM derives the field policy guard is
+    // installed, without matching on the guard expression.
+    input
+        .attrs
+        .push(syn::parse_quote!(#[graphql_orm_policy_object]));
     for field in input.fields.iter_mut() {
         let metadata = parse_field_metadata(field)?;
-        if metadata.is_relation || metadata.graphql_skip {
+        if metadata.graphql_skip || has_graphql_object_skip(field) {
             continue;
         }
-        if !metadata.read || metadata.is_private || metadata.input_only {
+        if !metadata.graphql_readable() {
             field.attrs.push(syn::parse_quote!(#[graphql(skip)]));
+            continue;
+        }
+        if metadata.is_relation {
             continue;
         }
         if let Some(existing) = guard(&field.attrs)? {
             install_guard(&mut field.attrs, combine(Some(existing), &generated))?;
         }
     }
-    Ok(quote!(#input))
+    let ident = &input.ident;
+    let (impl_generics, type_generics, where_clause) = input.generics.split_for_impl();
+    Ok(quote! {
+        #input
+        #[doc(hidden)]
+        impl #impl_generics ::graphql_orm::graphql::__policy_object::Installed
+            for #ident #type_generics #where_clause {}
+    })
 }
 
 #[cfg(all(test, feature = "sqlite"))]
@@ -156,6 +173,44 @@ mod tests {
         assert!(expanded.contains("GuardExt :: and (FieldGuard"));
         assert!(expanded.contains("PascalCase"));
         assert!(expanded.contains("graphql (skip)"));
+        // The marker comes with the witness the ORM derives assert on.
+        assert!(expanded.contains("graphql_orm_policy_object"));
+        assert!(expanded.contains("__policy_object :: Installed for Record"));
+    }
+
+    #[test]
+    fn hidden_relations_receive_object_skips() {
+        for attribute in [
+            "#[graphql_orm(private)]",
+            "#[graphql_orm(read = false)]",
+            "#[input_only]",
+        ] {
+            let input: ItemStruct = syn::parse_str(&format!(
+                r#"
+                #[derive(GraphQLEntity, SimpleObject, GraphQLRelations)]
+                #[graphql(complex)]
+                #[graphql_entity(backend = "sqlite", table = "records", plural = "Records")]
+                struct Record {{
+                    #[primary_key]
+                    id: String,
+                    {attribute}
+                    #[relation(target = "Target", from = "id", to = "id", emit_fk = false)]
+                    hidden: Option<Target>,
+                }}
+            "#
+            ))
+            .unwrap();
+            let file: syn::File = syn::parse2(expand(input).unwrap()).unwrap();
+            let Some(syn::Item::Struct(expanded)) = file.items.into_iter().next() else {
+                panic!("expansion starts with the struct");
+            };
+            let hidden = expanded
+                .fields
+                .iter()
+                .find(|field| field.ident.as_ref().is_some_and(|name| name == "hidden"))
+                .unwrap();
+            assert!(parse_field_metadata(hidden).unwrap().graphql_skip);
+        }
     }
 
     #[test]

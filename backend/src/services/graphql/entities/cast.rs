@@ -100,6 +100,7 @@ pub struct CastMediaInput {
 #[derive(Default)]
 pub struct CastMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl CastMutations {
     #[graphql(name = "discoverCastDevices")]
@@ -2870,6 +2871,12 @@ async fn execute_graphql(
     let request = Request::new(query)
         .variables(Variables::from_json(variables))
         .data(auth_user.clone())
+        .data(graphql_orm::graphql::auth::AuthSubject::from_parts(
+            auth_user.user_id.clone(),
+            auth_user.role.iter().cloned().collect(),
+            vec![],
+            None,
+        ))
         .data(auth_user.user_id.clone());
     let response = schema.execute(request).await;
     if !response.errors.is_empty() {

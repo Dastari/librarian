@@ -367,6 +367,7 @@ impl VideoPreviewService {
                 }),
                 ..Default::default()
             })
+            .with_max_limit(BACKFILL_PAGE)
             .limit(BACKFILL_PAGE)
             .offset(offset)
             .fetch_all()

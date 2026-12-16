@@ -75,6 +75,7 @@ impl Fixture {
         );
         let db = services.get_database().await.unwrap().pool().clone();
         let schema = Schema::build(TestQuery, TestMutations::default(), EmptySubscription)
+            .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
             .data(db.clone())
             .data(services.clone())
             .finish();

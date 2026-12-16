@@ -277,6 +277,7 @@ fn get_quick_paths() -> Vec<BrowseQuickPath> {
 #[derive(Default)]
 pub struct FilesystemQueries;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl FilesystemQueries {
     #[graphql(name = "filesystemRuntimeInfo")]

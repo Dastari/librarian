@@ -38,6 +38,7 @@ pub struct CancelUsenetDownloadResult {
 #[derive(Default)]
 pub struct UsenetMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl UsenetMutations {
     /// Cancel an active or queued Usenet download, stopping its worker without importing, cleaning

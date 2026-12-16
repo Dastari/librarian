@@ -31,6 +31,7 @@ pub struct ContentStatusResult {
 #[derive(Default)]
 pub struct ContentStatusQueries;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl ContentStatusQueries {
     /// Resolve authoritative statuses in one bounded request. Missing or

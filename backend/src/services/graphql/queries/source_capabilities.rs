@@ -24,6 +24,7 @@ pub(crate) async fn has_enabled_sources(db: &Database) -> Result<bool> {
 #[derive(Default)]
 pub struct SourceCapabilityQueries;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl SourceCapabilityQueries {
     /// Whether any source is enabled; does not imply provider connectivity.
