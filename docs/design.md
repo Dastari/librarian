@@ -3670,3 +3670,56 @@ enforces it; the client only collects it.
   scan then does for a library that opted in is a server job, not a person's action, and is unchanged; turning it off
   needs no proof. Trusted service writes go through the repository, which the field policy does not gate. Explorer
   stays read-only: it gets no move, rename or delete operations until those are separately approved.
+
+### Q157: What does an organisation dry run predict?
+
+The local administrator can review named movie and TV libraries without changing their settings.
+List the library through storage (local or SMB) and read its catalogue through the entity layer
+over a read-only database connection. Use the same pattern selection, target formatting, trash
+pruning and movie year guard as the unchanged-file pass (Q78). Only a current linked item can
+propose a move. A filename estimate is illustrative and never a match or a reserved destination.
+Distinguish unindexed files, missing files, records outside the library (stale), files changed
+since they were recorded, unchanged paths, blocked targets and possible collisions, including
+subtitle companions (Q118) and names that differ only by case. An unavailable directory makes the
+inventory incomplete, so fail the report. Do not probe, match, create folders, clean up, write
+records or issue moves. Results describe the inventory at review time. Scanning, metadata edits
+and external changes can invalidate them. There is no apply step, and automatic organisation stays
+an explicit per-library opt-in.
+
+### Q160: How is an episode identified from its path?
+
+The filename names the show, season and episode where it can (`S01E02`, `1x02`; a multi-episode
+file links to its first episode). A file numbered only inside a season folder ("Season 02/05 -
+Title", "Series 2/Episode 5", "Specials/01" for season 0) takes the season from the folder and the
+show, and its year, from the show folder above ("Fallout (2024)"), so a scan matches it by its path
+when its name alone has no numbers. Show titles are compared as titles: a dot is not an extension
+("Mr. Robot"), `&` reads as `and`, apostrophes drop, title punctuation (`:`) becomes space, and a
+trailing year may be dropped for a slightly lower score.
+An exact title outranks a title merely contained in the parsed name, so "Fallout Special" files
+never go to "Fallout". After a provider import, a file only matches episodes of the imported show,
+files of one show reuse that import instead of searching once per file, and the local candidate
+caches are refreshed. A retried import of an existing provider show reuses it rather than adding a
+second title.
+
+**Held for review (#72).** Automatic matching never guesses between shows. A file is held, unlinked,
+with its candidates, and an open scan issue names them, when:
+- *Ambiguous* (`MATCH_AMBIGUOUS`): two shows fit its name equally well (within 0.01 on the name
+  score, which includes the year), or a show it fits less well ranks first only through the
+  wanted/already-owned preference. "Doctor Who" with the 1963 and 2005 shows both in the library is
+  held; "Doctor Who 2005" is not. Episodes of one show (a multi-episode file) are never ambiguous.
+  It is not sent to the provider either.
+- *Ambiguous, provider side*: the provider's show is already in the library by title (and year
+  when both are known) but not under that provider entry, such as a show added by hand. Importing
+  it would add the same show twice.
+- *Low confidence* (`MATCH_LOW_CONFIDENCE`): its name only resembles a show of the library ("The
+  Boys" and "The Bear"). Resemblance alone never links, however high the similarity. The file goes
+  to the provider, which may import the real show. If the provider places it nowhere and a
+  resembling show scores at least 0.6, the file is held with that show as its candidate.
+
+A held file is not linked, imported or organised. It counts as unmatched in the run, which then
+completes with issues. A provider that fails is a failed request (`PROVIDER_REQUEST_FAILED`), not
+"no such show": nothing is imported, and the show's remaining files wait for the next scan instead
+of each asking again. Choosing the episode (Match on the file) or any later link closes the issue.
+Each scan, or a retry, asks again: the same hold counts once more on the same issue, and an issue a
+person resolved stays resolved. Candidates with equal scores are always listed in the same order.
+

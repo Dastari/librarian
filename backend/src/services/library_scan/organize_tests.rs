@@ -7,6 +7,10 @@ use crate::graphql::entities::{
     CreateMediaFileInput, CreateMovieInput, CreateShowInput, CreateTrackInput, CreateUserInput,
     Episode, Library, LibraryScanRun, MediaFile, MediaFileWhereInput, Movie, Show, Track, User,
 };
+use crate::services::library_storage::{
+    EntryMeta, PlaceOutcome, Storage, StorageCapabilities, StorageError, StorageKind,
+    StorageLocation, StorageResult, ToolInput, WalkStream,
+};
 use graphql_orm::graphql::filters::StringFilter;
 
 const MUSIC_PATTERN: &str = "{artist}/{album} ({year})/{track:02} - {title}.{ext}";
@@ -747,6 +751,26 @@ impl Harness {
         episode_id: Option<&str>,
         track_id: Option<&str>,
     ) -> anyhow::Result<MediaFile> {
+        self.known_linked_file_as(
+            path,
+            path.to_string_lossy().to_string(),
+            movie_id,
+            episode_id,
+            track_id,
+        )
+        .await
+    }
+
+    /// Like [`known_linked_file`](Self::known_linked_file), recorded under `stored` (an
+    /// `smb://` path for a simulated share) while its size and time come from `path`.
+    async fn known_linked_file_as(
+        &self,
+        path: &Path,
+        stored: String,
+        movie_id: Option<&str>,
+        episode_id: Option<&str>,
+        track_id: Option<&str>,
+    ) -> anyhow::Result<MediaFile> {
         let metadata = std::fs::metadata(path)?;
         let modified_at =
             DateTime::<Utc>::from(metadata.modified()?).to_rfc3339_opts(SecondsFormat::Nanos, true);
@@ -758,7 +782,7 @@ impl Harness {
                 movie_id: movie_id.map(str::to_string),
                 track_id: track_id.map(str::to_string),
                 chapter_id: None,
-                path: path.to_string_lossy().to_string(),
+                path: stored,
                 relative_path: path
                     .strip_prefix(&self.root)
                     .ok()
@@ -1181,5 +1205,593 @@ async fn show_year_case() -> anyhow::Result<()> {
     assert!(!h.root.join("Babylon 5 (1993)").exists());
     assert!(!h.root.join("Babylon 5").exists());
     assert!(season.join("Fallout - S01E01 - The End.mkv").exists());
+    h.stop().await
+}
+
+// ---- Episode identification (#72) --------------------------------------------------------
+
+#[test]
+fn a_tv_scan_links_specials_season_folders_and_similar_series_and_counts_what_it_linked()
+-> anyhow::Result<()> {
+    on_big_stack("scan-episode-identification", episode_identification_case)
+}
+
+async fn episode_identification_case() -> anyhow::Result<()> {
+    let h = Harness::new("tv", TV_DEFAULT_NAMING_PATTERN, false).await?;
+    let fallout = h.show("Fallout", Some(2024)).await?;
+    let the_end = h.episode(&fallout, 1, 1, "The End").await?;
+    let the_target = h.episode(&fallout, 1, 2, "The Target").await?;
+    let the_head = h.episode(&fallout, 1, 3, "The Head").await?;
+    let the_ghouls = h.episode(&fallout, 1, 4, "The Ghouls").await?;
+    let vault_tec = h.episode(&fallout, 0, 1, "Vault-Tec Presents").await?;
+    let making_of = h.episode(&fallout, 0, 2, "Making Of").await?;
+    // Every episode number of the special series also exists in "Fallout", whose name is inside
+    // the special series' own name.
+    let special = h.show("Fallout Special", None).await?;
+    let other = h.episode(&special, 1, 3, "Other").await?;
+    let mr_robot = h.show("Mr. Robot", None).await?;
+    let hello = h.episode(&mr_robot, 1, 1, "eps1.0_hellofriend.mov").await?;
+
+    let expected = [
+        (
+            "Fallout (2024)/Season 01/Fallout - S01E01 - The End.mkv",
+            &the_end,
+        ),
+        // Numbered only inside its season folder.
+        ("Fallout (2024)/Season 01/02 - The Target.mkv", &the_target),
+        // Two episodes in one file link to the first.
+        (
+            "Fallout (2024)/Season 01/Fallout.S01E04E05.mkv",
+            &the_ghouls,
+        ),
+        (
+            "Fallout (2024)/Specials/01 - Vault-Tec Presents.mkv",
+            &vault_tec,
+        ),
+        ("Fallout (2024)/Season 00/Fallout - S00E02.mkv", &making_of),
+        ("Fallout Special/Fallout Special - S01E03.mkv", &other),
+        ("Fallout.S01E03.mkv", &the_head),
+        // The stored title has a dot that is not an extension.
+        ("Mr Robot/Season 1/Mr.Robot.S01E01.mkv", &hello),
+    ];
+    for (path, _) in expected {
+        h.write(path, path.as_bytes());
+    }
+
+    let run = h.scan().await?;
+    assert!(
+        matches!(run.status.as_str(), "COMPLETED" | "COMPLETED_WITH_ISSUES"),
+        "{run:?}"
+    );
+    let files = h.media_files().await?;
+    assert_eq!(files.len(), expected.len());
+    for (path, episode) in expected {
+        let file = h.media_file_at(&h.root.join(path)).await?;
+        assert_eq!(
+            file.episode_id.as_deref(),
+            Some(episode.id.as_str()),
+            "{path} links to {}",
+            episode.title.as_deref().unwrap_or_default()
+        );
+    }
+    // The run's counters describe the persisted links, not attempts.
+    let linked = files.iter().filter(|f| f.episode_id.is_some()).count();
+    assert_eq!(run.discovered_count as usize, expected.len());
+    assert_eq!(run.matched_count as usize, linked);
+    assert_eq!(run.unmatched_count, 0);
+
+    // A second scan finds everything unchanged: no new records and no changed links.
+    h.scan().await?;
+    let mut after = h.media_files().await?;
+    let mut before = files;
+    after.sort_by(|a, b| a.id.cmp(&b.id));
+    before.sort_by(|a, b| a.id.cmp(&b.id));
+    assert_eq!(
+        after
+            .iter()
+            .map(|f| (&f.id, &f.episode_id))
+            .collect::<Vec<_>>(),
+        before
+            .iter()
+            .map(|f| (&f.id, &f.episode_id))
+            .collect::<Vec<_>>()
+    );
+    h.stop().await
+}
+
+#[test]
+fn a_provider_import_only_matches_its_own_episodes() -> anyhow::Result<()> {
+    on_big_stack("scan-provider-episodes", provider_import_case)
+}
+
+async fn provider_import_case() -> anyhow::Result<()> {
+    let h = Harness::new("tv", TV_DEFAULT_NAMING_PATTERN, false).await?;
+    let show = h.show("Fallout", Some(2024)).await?;
+    let episode = h.episode(&show, 1, 2, "The Target").await?;
+    let other = h.show("Fallout Special", None).await?;
+    h.episode(&other, 1, 3, "Other").await?;
+    let path = h.write("Fallout.S01E02.mkv", b"two");
+    let file = h.known_file(&path, None, None).await?;
+    let library = h.scanner.get_library(&h.library.id).await?;
+    let user = h.scanner.system_auth_user(Some(&library.user_id)).await?;
+    // The show this group's first file imported: no provider is contacted again.
+    let mut synced = Some(show.clone());
+    let result = h
+        .scanner
+        .try_provider_create_and_match_episode(
+            &library,
+            &user,
+            &file.id,
+            &file.path,
+            &file.path,
+            &mut synced,
+        )
+        .await?
+        .context("expected a local episode match")?;
+    assert_eq!(result.matched_id, Some(episode.id));
+    assert_eq!(
+        MediaFile::get(h.database.pool().pool(), &file.id)
+            .await?
+            .context("media file vanished")?
+            .episode_id,
+        result.matched_id
+    );
+    // S01E03 exists only in the similarly named show, which the import did not create.
+    assert!(
+        h.scanner
+            .find_episode_match(&library.id, &show.id, "Fallout.S01E03.mkv")
+            .await?
+            .is_none()
+    );
+    h.stop().await
+}
+
+// Held, corrected and retried episode matches (#72, Q160) use this harness.
+#[path = "match_review_tests.rs"]
+mod match_review;
+
+// ---- Organisation preview (#73, Q157) ------------------------------------------------------
+
+/// Everything under `root`: relative path, size and modification time.
+fn tree(root: &Path) -> Vec<(String, u64, std::time::SystemTime)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let meta = entry.metadata().unwrap();
+            let relative = entry
+                .path()
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            out.push((relative, meta.len(), meta.modified().unwrap()));
+            if meta.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// What a preview must leave alone: the library and its settings, its files and items, scan
+/// history, and every application setting.
+async fn catalogue(h: &Harness) -> anyhow::Result<serde_json::Value> {
+    use crate::graphql::entities::AppSetting;
+    let pool = h.database.pool().pool();
+    let mut files = h.media_files().await?;
+    files.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut movies = Movie::query(pool).fetch_all().await?;
+    movies.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut settings = AppSetting::query(pool).fetch_all().await?;
+    settings.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(serde_json::json!({
+        "library": Library::get(pool, &h.library.id).await?,
+        "files": files,
+        "movies": movies,
+        "settings": settings,
+        "runs": LibraryScanRun::query(pool).fetch_all().await?.len(),
+    }))
+}
+
+fn rows_by_source(report: &serde_json::Value) -> HashMap<String, serde_json::Value> {
+    report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["source"].as_str().unwrap().to_string(), row.clone()))
+        .collect()
+}
+
+#[test]
+fn organization_preview_matches_placement_without_changing_files_or_catalogue() -> anyhow::Result<()>
+{
+    on_big_stack("organization-preview", preview_case)
+}
+
+async fn preview_case() -> anyhow::Result<()> {
+    let h = Harness::new("movies", MOVIE_PATTERN, false).await?;
+    let patriot = h.movie("Patriot Games", 1992).await?;
+    let arrival = h.movie("Arrival", 2016).await?;
+    // The same title twice, as a duplicate import leaves it.
+    let arrival_again = h.movie("Arrival", 2016).await?;
+    let heat = h.movie("Heat", 1995).await?;
+    let sicario = h.movie("Sicario", 2015).await?;
+    let gone = h.movie("Gone", 2001).await?;
+    let collateral = h.movie("Collateral", 2004).await?;
+    let ronin = h.movie("Ronin", 1998).await?;
+
+    // A move with its subtitle.
+    let loose = h.write("Patriot Games (1992).mp4", b"video");
+    let sub = h.write("Patriot Games (1992).en.srt", b"subtitle");
+    let patriot_file = h.known_file(&loose, Some(&patriot.id), None).await?;
+    // Two titles that would land on the same name.
+    let first = h.write("Arrival.2016.1080p.mkv", b"one");
+    let second = h.write("Arrival 2016 720p.mkv", b"two");
+    h.known_file(&first, Some(&arrival.id), None).await?;
+    h.known_file(&second, Some(&arrival_again.id), None).await?;
+    // Already in place.
+    let in_place = h.write("Heat (1995)/Heat (1995).mkv", b"heat");
+    h.known_file(&in_place, Some(&heat.id), None).await?;
+    // The destination is taken by a file the catalogue does not know.
+    let taken = h.write("sicario.mkv", b"sicario");
+    h.known_file(&taken, Some(&sicario.id), None).await?;
+    h.write("Sicario (2015)/Sicario (2015).mkv", b"unindexed copy");
+    // Unindexed, with only a filename estimate.
+    let unknown = h.write("Unknown (2000).mkv", b"unindexed");
+    // Recorded, then removed from storage outside Librarian.
+    let missing = h.write("Gone (2001).mkv", b"gone");
+    h.known_file(&missing, Some(&gone.id), None).await?;
+    std::fs::remove_file(&missing)?;
+    // Recorded under a path outside the library.
+    let elsewhere = h._temp.path().join("elsewhere/Collateral (2004).mkv");
+    std::fs::create_dir_all(elsewhere.parent().unwrap())?;
+    std::fs::write(&elsewhere, b"stale")?;
+    h.known_file(&elsewhere, Some(&collateral.id), None).await?;
+    // Changed since it was recorded.
+    let changed = h.write("Ronin.1998.mkv", b"short");
+    h.known_file(&changed, Some(&ronin.id), None).await?;
+    std::fs::write(&changed, b"a longer replacement")?;
+    // The library's own trash is never library media.
+    h.write(&format!("{LIBRARY_TRASH_DIR}/Old (1999).mkv"), b"trash");
+
+    let files_before = tree(&h.root);
+    let catalogue_before = catalogue(&h).await?;
+    let db = h._temp.path().join("librarian.db");
+    let report =
+        serde_json::to_value(preview::report(&db, std::slice::from_ref(&h.library.name)).await?)?;
+    assert_eq!(tree(&h.root), files_before, "storage is unchanged");
+    assert_eq!(
+        catalogue(&h).await?,
+        catalogue_before,
+        "catalogue is unchanged"
+    );
+
+    let report = &report[0];
+    assert_eq!(report["pattern"], MOVIE_PATTERN);
+    let rows = rows_by_source(report);
+    let status = |source: &str| rows[source]["status"].as_str().unwrap().to_string();
+    assert_eq!(status("Patriot Games (1992).mp4"), "Move");
+    assert_eq!(
+        rows["Patriot Games (1992).mp4"]["subtitles"][0],
+        serde_json::json!([
+            "Patriot Games (1992).en.srt",
+            "Patriot Games (1992)/Patriot Games (1992).en.srt"
+        ])
+    );
+    assert_eq!(status("Arrival.2016.1080p.mkv"), "Conflict");
+    assert_eq!(status("Arrival 2016 720p.mkv"), "Conflict");
+    assert_eq!(status("Heat (1995)/Heat (1995).mkv"), "Unchanged");
+    assert_eq!(status("sicario.mkv"), "Conflict");
+    assert_eq!(status("Sicario (2015)/Sicario (2015).mkv"), "Unindexed");
+    assert_eq!(status("Unknown (2000).mkv"), "Unindexed");
+    assert!(rows["Unknown (2000).mkv"]["target"].is_null());
+    assert_eq!(
+        rows["Unknown (2000).mkv"]["estimate"],
+        "Unknown (2000)/Unknown (2000).mkv"
+    );
+    assert_eq!(status("Gone (2001).mkv"), "Missing");
+    assert_eq!(status(&elsewhere.to_string_lossy()), "Stale");
+    assert_eq!(status("Ronin.1998.mkv"), "Changed");
+    assert!(!rows.keys().any(|source| source.contains(LIBRARY_TRASH_DIR)));
+    assert_eq!(rows.len(), 10);
+
+    // No destination folder was made, and placement puts the file and its subtitle exactly where
+    // the preview said.
+    let dest = h
+        .root
+        .join(rows["Patriot Games (1992).mp4"]["target"].as_str().unwrap());
+    assert!(!dest.parent().unwrap().exists());
+    assert!(loose.exists() && sub.exists() && unknown.exists());
+    let placed = h.scanner.organize_media_file(&patriot_file.id).await?;
+    assert!(placed.success, "{:?}", placed.reason);
+    assert!(dest.exists());
+    assert!(
+        h.root
+            .join("Patriot Games (1992)/Patriot Games (1992).en.srt")
+            .exists()
+    );
+    h.stop().await
+}
+
+#[test]
+fn the_preview_database_handle_refuses_writes() -> anyhow::Result<()> {
+    on_big_stack("organization-preview-read-only", read_only_case)
+}
+
+async fn read_only_case() -> anyhow::Result<()> {
+    use crate::graphql::entities::{AppSetting, CreateAppSettingInput};
+    let h = Harness::new("movies", MOVIE_PATTERN, false).await?;
+    let db = preview::open_read_only(&h._temp.path().join("librarian.db")).await?;
+    let attempt = AppSetting::insert(
+        &db,
+        CreateAppSettingInput {
+            key: "preview.must.not.write".into(),
+            value: "true".into(),
+            description: None,
+            category: "test".into(),
+        },
+    )
+    .await;
+    assert!(attempt.is_err(), "a read-only handle wrote a setting");
+    h.stop().await
+}
+
+/// An SMB share simulated over a local folder: every path is an `smb://` URI, and any attempt to
+/// change something is counted and refused.
+struct SimulatedShare {
+    local: PathBuf,
+    root: StoragePath,
+    offline: bool,
+    writes: std::sync::atomic::AtomicUsize,
+}
+
+impl SimulatedShare {
+    fn local_path(&self, path: &StoragePath) -> StorageResult<StoragePath> {
+        let relative = path.relative_to(&self.root).ok_or_else(|| {
+            StorageError::new(
+                StorageErrorKind::NotFound,
+                format!("{path} is not on the share"),
+            )
+        })?;
+        if relative.is_empty() {
+            return Ok(self.local.clone().into_storage_path());
+        }
+        Ok(self.local.join(relative).into_storage_path())
+    }
+
+    fn refuse(&self, what: &str) -> StorageError {
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        StorageError::unsupported(what)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::services::library_storage::Storage for SimulatedShare {
+    fn kind(&self) -> StorageKind {
+        StorageKind::Smb
+    }
+
+    fn capabilities(&self) -> StorageCapabilities {
+        StorageCapabilities {
+            atomic_rename: true,
+            atomic_no_clobber: true,
+            real_directories: true,
+            hard_links: false,
+            symlinks: false,
+            change_notifications: false,
+            file_identity: false,
+            tools_need_url: true,
+        }
+    }
+
+    async fn stat(&self, path: &StoragePath) -> StorageResult<EntryMeta> {
+        crate::services::library_storage::LocalStorage
+            .stat(&self.local_path(path)?)
+            .await
+    }
+
+    async fn lstat(&self, path: &StoragePath) -> StorageResult<EntryMeta> {
+        crate::services::library_storage::LocalStorage
+            .lstat(&self.local_path(path)?)
+            .await
+    }
+
+    async fn list_dir(
+        &self,
+        dir: &StoragePath,
+    ) -> StorageResult<Vec<crate::services::library_storage::DirEntry>> {
+        crate::services::library_storage::LocalStorage
+            .list_dir(&self.local_path(dir)?)
+            .await
+    }
+
+    fn walk(
+        &self,
+        root: &StoragePath,
+        options: WalkOptions,
+        cancel: CancellationToken,
+    ) -> WalkStream {
+        let (tx, entries) = mpsc::channel(16);
+        if self.offline {
+            let task = tokio::spawn(async move {
+                let _ = tx
+                    .send(Err(StorageError::new(
+                        StorageErrorKind::Unavailable,
+                        "the share is offline",
+                    )))
+                    .await;
+            });
+            return WalkStream { entries, task };
+        }
+        let local_root = self.local_path(root).expect("walk root on the share");
+        let share_root = root.clone();
+        let mut inner =
+            crate::services::library_storage::LocalStorage.walk(&local_root, options, cancel);
+        let task = tokio::spawn(async move {
+            while let Some(entry) = inner.entries.recv().await {
+                let entry = entry.map(|mut entry| {
+                    let relative = entry.path.relative_to(&local_root).unwrap_or_default();
+                    entry.path = share_root.join_relative(&relative);
+                    entry
+                });
+                if tx.send(entry).await.is_err() {
+                    break;
+                }
+            }
+            let _ = inner.task.await;
+        });
+        WalkStream { entries, task }
+    }
+
+    async fn open_read(
+        &self,
+        path: &StoragePath,
+    ) -> StorageResult<crate::services::library_storage::OpenedRead> {
+        crate::services::library_storage::LocalStorage
+            .open_read(&self.local_path(path)?)
+            .await
+    }
+
+    async fn put_from_local(
+        &self,
+        _src: &Path,
+        _dst: &StoragePath,
+        _mode: PlaceMode,
+    ) -> StorageResult<PlaceOutcome> {
+        Err(self.refuse("put_from_local"))
+    }
+
+    async fn put_from_reader(
+        &self,
+        _reader: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+        _dst: &StoragePath,
+        _mode: PlaceMode,
+    ) -> StorageResult<PlaceOutcome> {
+        Err(self.refuse("put_from_reader"))
+    }
+
+    async fn rename(
+        &self,
+        _from: &StoragePath,
+        _to: &StoragePath,
+        _mode: PlaceMode,
+    ) -> StorageResult<PlaceOutcome> {
+        Err(self.refuse("rename"))
+    }
+
+    async fn remove_file(&self, _path: &StoragePath) -> StorageResult<()> {
+        Err(self.refuse("remove_file"))
+    }
+
+    async fn create_dir_all(&self, _dir: &StoragePath) -> StorageResult<()> {
+        Err(self.refuse("create_dir_all"))
+    }
+
+    async fn remove_dir(&self, _dir: &StoragePath) -> StorageResult<()> {
+        Err(self.refuse("remove_dir"))
+    }
+
+    async fn tool_input(&self, _path: &StoragePath) -> StorageResult<ToolInput> {
+        Err(StorageError::unsupported("tool input"))
+    }
+}
+
+#[test]
+fn organization_preview_plans_an_smb_library_without_writing_to_the_share() -> anyhow::Result<()> {
+    on_big_stack("organization-preview-smb", preview_smb_case)
+}
+
+async fn preview_smb_case() -> anyhow::Result<()> {
+    let h = Harness::new("tv", TV_DEFAULT_NAMING_PATTERN, false).await?;
+    let fallout = h.show("Fallout", Some(2024)).await?;
+    let the_end = h.episode(&fallout, 1, 1, "The End").await?;
+    let the_target = h.episode(&fallout, 1, 2, "The Target").await?;
+    let vault_tec = h.episode(&fallout, 0, 1, "Vault-Tec Presents").await?;
+    let mut library = Library::get(h.database.pool().pool(), &h.library.id)
+        .await?
+        .context("library vanished")?;
+    // The preview reads the library row it is given; the share is simulated, not configured.
+    library.path = "smb://nas.invalid/media/TV Shows".into();
+    let root = StorageLocation::parse(&library.path)?.root_path();
+    let on_share = |relative: &str| root.join_relative(relative).into_string();
+
+    let end = h.write("Fallout/Season 1/Fallout.S01E01.mkv", b"one");
+    h.write("Fallout/Season 1/Fallout.S01E01.en.srt", b"subtitle");
+    let target = h.write(
+        "Fallout (2024)/Season 01/Fallout - S01E02 - The Target.mkv",
+        b"two",
+    );
+    let special = h.write("Fallout/Specials/01.mkv", b"special");
+    // Differs from the special's destination only by case.
+    h.write(
+        "fallout (2024)/season 00/FALLOUT - S00E01 - VAULT-TEC PRESENTS.mkv",
+        b"x",
+    );
+    h.write("Fallout/Season 1/Fallout.S01E03.mkv", b"unindexed");
+    for (path, episode) in [
+        (&end, &the_end),
+        (&target, &the_target),
+        (&special, &vault_tec),
+    ] {
+        let relative = path.strip_prefix(&h.root)?.to_string_lossy().into_owned();
+        h.known_linked_file_as(path, on_share(&relative), None, Some(&episode.id), None)
+            .await?;
+    }
+
+    let share = SimulatedShare {
+        local: h.root.clone(),
+        root: root.clone(),
+        offline: false,
+        writes: Default::default(),
+    };
+    let files_before = tree(&h.root);
+    let db = preview::open_read_only(&h._temp.path().join("librarian.db")).await?;
+    let report = serde_json::to_value(preview::preview(&db, &library, &share).await?)?;
+    assert_eq!(share.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(tree(&h.root), files_before);
+
+    let rows = rows_by_source(&report);
+    let end_row = &rows["Fallout/Season 1/Fallout.S01E01.mkv"];
+    assert_eq!(end_row["status"], "Move");
+    assert_eq!(
+        end_row["target"],
+        "Fallout (2024)/Season 01/Fallout - S01E01 - The End.mkv"
+    );
+    assert_eq!(
+        end_row["subtitles"][0][1],
+        "Fallout (2024)/Season 01/Fallout - S01E01 - The End.en.srt"
+    );
+    assert_eq!(
+        rows["Fallout (2024)/Season 01/Fallout - S01E02 - The Target.mkv"]["status"],
+        "Unchanged"
+    );
+    let special_row = &rows["Fallout/Specials/01.mkv"];
+    assert_eq!(special_row["status"], "Conflict");
+    assert!(
+        special_row["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().contains("differs only by case")),
+        "{special_row}"
+    );
+    let unindexed = &rows["Fallout/Season 1/Fallout.S01E03.mkv"];
+    assert_eq!(unindexed["status"], "Unindexed");
+    assert_eq!(
+        unindexed["estimate"],
+        "Fallout/Season 01/Fallout - S01E03 - [episode title].mkv"
+    );
+
+    // A share that drops mid-listing fails the report instead of under-reporting.
+    let offline = SimulatedShare {
+        offline: true,
+        ..share
+    };
+    assert!(preview::preview(&db, &library, &offline).await.is_err());
+    assert_eq!(offline.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
     h.stop().await
 }

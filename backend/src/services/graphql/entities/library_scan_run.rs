@@ -107,6 +107,26 @@ pub struct LibraryScanRun {
     #[filterable(type = "string")]
     pub error_code: Option<String>,
 
+    /// Items the current stage has finished, against `stage_total` when the stage knows its size
+    /// up front. Reset at each stage change, so a long stage shows movement (design.md, scan
+    /// reliability).
+    #[graphql(name = "stageProcessed")]
+    pub stage_processed: Option<i32>,
+
+    #[graphql(name = "stageTotal")]
+    pub stage_total: Option<i32>,
+
+    /// When the scan last made progress of any kind: a stalled share shows as an old timestamp
+    /// while the stage stays the same.
+    #[graphql(name = "lastActivityAt")]
+    #[filterable(type = "date")]
+    pub last_activity_at: Option<String>,
+
+    /// JSON object of what each stage cost: wall time in milliseconds per stage and storage read
+    /// counters, e.g. `{"DISCOVERY":{"ms":1200},"RECONCILIATION":{"ms":90,"reads":3}}`.
+    #[graphql(name = "stageTimings")]
+    pub stage_timings: Option<String>,
+
     #[graphql(name = "createdAt")]
     #[filterable(type = "date")]
     #[sortable]

@@ -5388,6 +5388,23 @@ type LibraryScanRun {
 	reconciledCount: Int!
 	summary: String
 	errorCode: String
+	"""
+	Items the current stage has finished, against `stage_total` when the stage knows its size
+	up front. Reset at each stage change, so a long stage shows movement (design.md, scan
+	reliability).
+	"""
+	stageProcessed: Int
+	stageTotal: Int
+	"""
+	When the scan last made progress of any kind: a stalled share shows as an old timestamp
+	while the stage stays the same.
+	"""
+	lastActivityAt: String
+	"""
+	JSON object of what each stage cost: wall time in milliseconds per stage and storage read
+	counters, e.g. `{"DISCOVERY":{"ms":1200},"RECONCILIATION":{"ms":90,"reads":3}}`.
+	"""
+	stageTimings: String
 	createdAt: String!
 	updatedAt: String!
 	"""
@@ -5461,6 +5478,7 @@ input LibraryScanRunWhereInput {
 	startedAt: DateFilter
 	finishedAt: DateFilter
 	errorCode: StringFilter
+	lastActivityAt: DateFilter
 	createdAt: DateFilter
 	updatedAt: DateFilter
 	"""

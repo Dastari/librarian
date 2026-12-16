@@ -154,6 +154,7 @@ impl LibraryScanService {
                         title.as_deref().unwrap_or("unknown")
                     )),
                     candidates: Vec::new(),
+                    hold: None,
                 };
                 self.maybe_auto_organize_after_scan_match(
                     library,
@@ -234,6 +235,7 @@ impl LibraryScanService {
             confidence: 0.9,
             reason: Some("Found its album and placed it on a track".to_string()),
             candidates: Vec::new(),
+            hold: None,
         }))
     }
 
