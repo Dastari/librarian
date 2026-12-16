@@ -1133,6 +1133,25 @@ mod tests {
     }
 
     #[test]
+    fn packaged_subtitle_burn_respects_cast_limits() {
+        let limit = OutputLimit {
+            max_height: 720,
+            max_video_kbps: 4000,
+        };
+        let args = build_packaged_burn_args(
+            Path::new("/in.mkv"),
+            Path::new("/out"),
+            None,
+            &BurnIn::Stream(3),
+            Some(&limit),
+        );
+        let graph = after(&args, "-filter_complex").unwrap();
+        assert!(graph.contains("overlay=eof_action=pass,scale=-2:'min(ih,720)'[burned]"));
+        assert_eq!(after(&args, "-maxrate").as_deref(), Some("4000k"));
+        assert_eq!(after(&args, "-hls_playlist_type").as_deref(), Some("event"));
+    }
+
+    #[test]
     fn unknown_length_burn_in_is_packaged_start_to_finish() {
         let args = build_packaged_burn_args(
             Path::new("/in.mkv"),

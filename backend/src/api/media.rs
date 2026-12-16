@@ -903,57 +903,57 @@ async fn hls_segment(
             )
             .await;
         }
-    let Some((output_dir, _)) = transcode
-        .packaged_progress(&file_id, kind, params.audio_stream, burn.as_ref(), limit.as_ref())
-        .await
-    else {
-        warn!(
-            media_file_id = %file_id,
-            "HLS segment requested with no active transcode session: media_file_id={}",
-            file_id
-        );
-        return Err(StatusCode::NOT_FOUND);
-    };
-
-    let segment_path = output_dir.join(segment_name);
-    match wait_for_packaged_segment(
-        &transcode,
-        &file_id,
-        kind,
-        params.audio_stream,
-        burn.as_ref(),
-        limit.as_ref(),
-        segment_name,
-        PACKAGED_SEGMENT_WAIT,
-    )
-    .await
-    {
-        PackagedSegment::Ready => {}
-        PackagedSegment::Never => {
-            // The run ended without it (past the end of the file, or ffmpeg failed): asking
-            // again would never succeed, so the player is told at once rather than retrying.
+        let Some((output_dir, _)) = transcode
+            .packaged_progress(&file_id, kind, params.audio_stream, burn.as_ref(), limit.as_ref())
+            .await
+        else {
             warn!(
                 media_file_id = %file_id,
-                segment = %segment_name,
-                "HLS segment will not be written; the packaging run ended without it: media_file_id={}, segment={}",
-                file_id,
-                segment_name
+                "HLS segment requested with no active transcode session: media_file_id={}",
+                file_id
             );
             return Err(StatusCode::NOT_FOUND);
+        };
+
+        let segment_path = output_dir.join(segment_name);
+        match wait_for_packaged_segment(
+            &transcode,
+            &file_id,
+            kind,
+            params.audio_stream,
+            burn.as_ref(),
+            limit.as_ref(),
+            segment_name,
+            PACKAGED_SEGMENT_WAIT,
+        )
+        .await
+        {
+            PackagedSegment::Ready => {}
+            PackagedSegment::Never => {
+                // The run ended without it (past the end of the file, or ffmpeg failed): asking
+                // again would never succeed, so the player is told at once rather than retrying.
+                warn!(
+                    media_file_id = %file_id,
+                    segment = %segment_name,
+                    "HLS segment will not be written; the packaging run ended without it: media_file_id={}, segment={}",
+                    file_id,
+                    segment_name
+                );
+                return Err(StatusCode::NOT_FOUND);
+            }
+            PackagedSegment::NotYet => {
+                // Still being packaged (slow input, or far ahead of the encoder): the player asks
+                // again shortly and joins the same run, which no retry restarts or duplicates.
+                warn!(
+                    media_file_id = %file_id,
+                    segment = %segment_name,
+                    "Timed out waiting for HLS segment to be generated: media_file_id={}, segment={}",
+                    file_id,
+                    segment_name
+                );
+                return retry_soon_response(PACKAGED_SEGMENT_RETRY_AFTER_SECS);
+            }
         }
-        PackagedSegment::NotYet => {
-            // Still being packaged (slow input, or far ahead of the encoder): the player asks
-            // again shortly and joins the same run, which no retry restarts or duplicates.
-            warn!(
-                media_file_id = %file_id,
-                segment = %segment_name,
-                "Timed out waiting for HLS segment to be generated: media_file_id={}, segment={}",
-                file_id,
-                segment_name
-            );
-            return retry_soon_response(PACKAGED_SEGMENT_RETRY_AFTER_SECS);
-        }
-    }
 
         let bytes = tokio::fs::read(&segment_path).await.map_err(|e| {
             error!(
