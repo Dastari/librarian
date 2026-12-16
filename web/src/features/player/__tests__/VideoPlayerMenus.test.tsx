@@ -231,4 +231,25 @@ describe("VideoPlayer", () => {
       else delete (HTMLTrackElement.prototype as { track?: unknown }).track;
     }
   });
+
+  it("keeps player controls shown on touch pointerout so taps reach buttons", async () => {
+    const { container } = await renderWithProviders(<VideoPlayer item={item} onBack={vi.fn()} />);
+    const stage = container.querySelector(".fa-media-stage") as HTMLElement;
+    const video = container.querySelector("video")!;
+    Object.defineProperty(video, "paused", { value: false, configurable: true });
+    fireEvent.play(video);
+    expect(stage.getAttribute("data-controls")).toBeNull();
+
+    // Touch lift fires pointerout before click; controls must stay shown so the tap hits the button.
+    const touchOut = new Event("pointerout", { bubbles: true });
+    Object.defineProperty(touchOut, "pointerType", { value: "touch" });
+    await act(async () => { stage.dispatchEvent(touchOut); });
+    expect(stage.getAttribute("data-controls")).toBeNull();
+
+    // Mouse leaving the stage still hides controls normally while playing.
+    const mouseOut = new Event("pointerout", { bubbles: true });
+    Object.defineProperty(mouseOut, "pointerType", { value: "mouse" });
+    await act(async () => { stage.dispatchEvent(mouseOut); });
+    expect(stage.getAttribute("data-controls")).toBe("hidden");
+  });
 });

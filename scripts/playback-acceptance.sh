@@ -453,6 +453,8 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, async () => {
         # somewhere other than HOME/.cache. No other runner options are inherited.
         if "PLAYWRIGHT_BROWSERS_PATH" in os.environ:
             browser_env["PLAYWRIGHT_BROWSERS_PATH"] = os.environ["PLAYWRIGHT_BROWSERS_PATH"]
+        if "PLAYBACK_CHROMIUM_PATH" in os.environ:
+            browser_env["PLAYBACK_CHROMIUM_PATH"] = os.environ["PLAYBACK_CHROMIUM_PATH"]
         browser = OwnedProcess([tools["node"], str(web / "e2e/playback-browser.mjs"), str(run / "ready.json")],
             web, browser_env, run / "logs/browser.log")
         children.append(browser)

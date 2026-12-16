@@ -3416,5 +3416,8 @@ latency measured during the scans).
   same run: none starts or duplicates `ffmpeg` work, and a client that goes away simply drops its wait.
 - **Players:** hls.js and native HLS ask only for segments the growing playlist lists. A resume beyond what has been
   packaged waits on playlist reloads at the saved position (not the live edge) and keeps the pause state; it does
-  not depend on segment retries. Verified over HTTP by `tests/burn_in_playback.rs` and in Chromium by the
-  playback acceptance run (`docs/playback-acceptance.md`, playback matrix).
+  not depend on segment retries. When an in-flight seek or playlist request still receives `503` (busy slots or a
+  slow encode), `useMediaSource` honours `Retry-After` (clamped 1–15 s) for a bounded number of retries and resets
+  that budget once a fragment loads, while persistent `404`/media failures terminate quickly with Retry. Verified
+  over HTTP by `tests/burn_in_playback.rs` and in Chromium by the playback acceptance run
+  (`docs/playback-acceptance.md`, playback matrix).

@@ -29,9 +29,9 @@ async function gql(query, variables = {}) {
   assert(!body.errors, JSON.stringify(body.errors));
   return body.data;
 }
-async function login(viewport, options = {}, on = browser) {
+async function login(viewport, options = {}, on = browser, { trace = true } = {}) {
   const context = await on.newContext({ viewport, ...options });
-  await context.tracing.start({ screenshots: true, snapshots: true });
+  if (trace) await context.tracing.start({ screenshots: true, snapshots: true });
   page = await context.newPage();
   pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(String(error.stack ?? error)));
@@ -72,7 +72,7 @@ async function decoded(selector = 'video') {
 }
 async function movie(kind) {
   await open(`/movies/${fixture.movies[kind].id}`);
-  await page.getByRole('button', { name: /^(Play|Resume)$/, exact: true }).first().click();
+  await page.getByRole('button', { name: /^(Play|Resume\b)/ }).first().click();
   await expect(page).toHaveURL(/\/watch\//);
 }
 async function progressRows(fileId) {
@@ -110,6 +110,26 @@ async function pauseAt(seconds) {
   await expect.poll(() => page.locator('video').evaluate((m) => m.currentTime)).toBeGreaterThan(seconds - 0.5);
   await expect.poll(() => page.locator('video').evaluate((m) => m.paused)).toBe(true);
 }
+async function openCaptionsSubmenu() {
+  await wake();
+  // Wait for subtitle tracks to finish loading so Glass's Settings menu does not re-render mid-open.
+  await expect(page.getByRole('button', { name: 'Captions', exact: true })).toBeVisible({ timeout: 15000 });
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const captionsTrigger = page.getByRole('menuitem', { name: 'Captions', exact: true });
+  await expect(captionsTrigger).toBeVisible();
+  await captionsTrigger.focus();
+  await page.keyboard.press('ArrowRight');
+}
+async function selectCaption(matcher) {
+  await openCaptionsSubmenu();
+  const item = typeof matcher === 'string'
+    ? page.getByRole('menuitemradio', { name: matcher, exact: true })
+    : page.getByRole('menuitemradio').filter({ hasText: matcher }).first();
+  await expect(item).toBeVisible();
+  await item.focus();
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Escape');
+}
 async function chooseBurn(label) {
   await wake();
   const trigger = page.getByRole('button', { name: 'Subtitle options', exact: true });
@@ -139,17 +159,16 @@ try {
   await check('subtitles and paused audio language replacement', async () => {
     await movie('direct'); await decoded(); await wake();
     await page.getByRole('button', { name: 'Pause', exact: true }).click();
-    await page.getByRole('button', { name: 'Captions', exact: true }).click();
-    const captions = page.getByRole('menuitemradio').filter({ hasText: /eng|English/i });
-    await captions.first().click();
+    await expect.poll(() => page.locator('video').evaluate((m) => m.paused)).toBe(true);
+    await selectCaption(/eng|English/i);
     await page.getByRole('slider', { name: 'Seek', exact: true }).press('Home');
     await page.getByRole('slider', { name: 'Seek', exact: true }).press('ArrowRight');
     await expect.poll(() => page.locator('video').evaluate((m) => Array.from(m.textTracks).some((t) => t.mode !== 'disabled' && Array.from(t.activeCues ?? []).some((c) => c.text.includes('Acceptance caption'))))).toBe(true);
     await expect(page.locator('.fa-media-cues')).toContainText('Acceptance caption');
     await page.screenshot({ path: resolve(out, 'subtitles-desktop.png') });
-    await page.getByRole('button', { name: 'Captions', exact: true }).click();
-    await page.getByRole('menuitemradio', { name: 'Off', exact: true }).click();
+    await selectCaption('Off');
     await expect.poll(() => page.locator('video').evaluate((m) => Array.from(m.textTracks).every((t) => t.mode === 'disabled'))).toBe(true);
+    await wake();
     await page.getByRole('button', { name: 'Audio track', exact: true }).click();
     const languageResponse = page.waitForResponse((r) => r.url().includes(`/api/media/${fixture.movies.direct.mediaFileId}/info?audioStream=2`));
     await page.getByRole('menuitemradio').filter({ hasText: /fra|French/i }).first().click();
@@ -164,9 +183,7 @@ try {
     const target = fixture.movies[kind];
     await movie(kind); await decoded();
     await pauseAt(5);
-    await wake();
-    await page.getByRole('button', { name: 'Captions', exact: true }).click();
-    await page.getByRole('menuitemradio').filter({ hasText: /eng|English/i }).first().click();
+    await selectCaption(/eng|English/i);
     await expect.poll(() => page.locator('video').evaluate((m) => Array.from(m.textTracks).some((t) => t.mode !== 'disabled' && Array.from(t.activeCues ?? []).some((c) => c.text.includes('Acceptance caption'))))).toBe(true);
     await expect(page.locator('.fa-media-cues')).toContainText('Acceptance caption');
     // Adjust subtitle timing offset while paused -> track URLs change and trigger controller re-attach.
@@ -198,9 +215,9 @@ try {
     });
     assert.equal(created.createSubtitle.success, true, created.createSubtitle.error);
     try {
-      await wake();
-      await page.getByRole('button', { name: 'Captions', exact: true }).click();
+      await openCaptionsSubmenu();
       await expect(page.getByRole('menuitemradio').filter({ hasText: /Spanish|spa/i }).first()).toBeVisible({ timeout: 15000 });
+      await page.keyboard.press('Escape');
       await page.keyboard.press('Escape');
       await page.waitForTimeout(1500);
       const afterScan = await videoState();
@@ -215,40 +232,48 @@ try {
   });
   await check('slow seek recovers automatically after transient 503 Retry-After', async () => {
     const fileId = fixture.movies.transcode.mediaFileId;
-    const pattern = `**/api/media/${fileId}/hls/seg_003.ts*`;
-    let attempts = 0;
+    const pattern = `**/api/media/${fileId}/hls/seg_004.ts*`;
+    let seeked = false;
+    let attemptsAfterSeek = 0;
     const statuses = [];
-    const onResponse = (r) => { if (r.url().includes(`/api/media/${fileId}/hls/seg_003.ts`)) statuses.push(r.status()); };
+    const onResponse = (r) => { if (r.url().includes(`/api/media/${fileId}/hls/seg_004.ts`)) statuses.push(r.status()); };
     page.on('response', onResponse);
     await page.route(pattern, async (route) => {
-      attempts += 1;
+      if (!seeked) {
+        await route.fulfill({ status: 503, headers: { 'Retry-After': '1', 'Cache-Control': 'no-store' }, body: '' });
+        return;
+      }
+      attemptsAfterSeek += 1;
       // 4 consecutive 503s exceed hls.js's internal retries (initial + 2) so useMediaSource's Retry-After recovery runs.
-      if (attempts <= 4) {
+      if (attemptsAfterSeek <= 4) {
         await route.fulfill({ status: 503, headers: { 'Retry-After': '1', 'Cache-Control': 'no-store' }, body: '' });
         return;
       }
       await route.continue();
     });
     try {
+      await open('/');
+      await seedPosition(fileId, 0, 30);
       await movie('transcode'); await decoded();
       await wake();
       await page.getByRole('button', { name: 'Pause', exact: true }).click();
       const seek = page.getByRole('slider', { name: 'Seek', exact: true });
       await seek.focus(); await seek.press('Home');
-      for (let i = 0; i < 4; i += 1) await seek.press('ArrowRight');
+      for (let i = 0; i < 5; i += 1) await seek.press('ArrowRight');
+      seeked = true;
       await expect.poll(() => statuses.includes(200), { timeout: 60000 }).toBe(true);
       await expect.poll(() => page.locator('video').evaluate((m) => m.readyState), { timeout: 30000 }).toBeGreaterThanOrEqual(2);
       await page.waitForTimeout(1000);
       const recovered = await videoState();
       assert(recovered.paused, 'paused seek recovering after 503 must stay paused');
-      assert(recovered.position >= 18, `seek target ${recovered.position}`);
+      assert(recovered.position >= 24, `seek target ${recovered.position}`);
       assert(statuses.filter((code) => code === 503).length >= 4, `expected 503s before recovery: ${JSON.stringify(statuses)}`);
       await expect(page.getByRole('button', { name: /^Retry( playback)?$/ })).toHaveCount(0);
       await wake();
       await page.getByRole('button', { name: 'Play', exact: true }).click();
       const playing = await decoded();
-      assert(playing.position >= 18, `played at ${playing.position}`);
-      return { attempts, statuses, recovered, playing };
+      assert(playing.position >= 24, `played at ${playing.position}`);
+      return { attemptsAfterSeek, statuses, recovered, playing };
     } finally {
       await page.unroute(pattern);
       page.off('response', onResponse);
@@ -402,7 +427,7 @@ try {
     await seedPosition(first.mediaFileId, 9, 30);
     await page.reload({ waitUntil: 'domcontentloaded' });
     await expect(page.getByRole('button', { name: /^Account\b/ })).toBeVisible({ timeout: 30000 });
-    await page.getByRole('button').filter({ hasText: 'Acceptance Show' }).first().click();
+    await page.getByRole('button', { name: /Acceptance Show/ }).first().click();
     await expect(page).toHaveURL(new RegExp(`/watch/${first.mediaFileId}`));
     await decoded();
     assert(await page.locator('video').evaluate((m) => m.currentTime >= 8.5));
@@ -467,7 +492,7 @@ try {
     await decoded('audio');
     await page.getByRole('slider', { name: 'Seek', exact: true }).press('Home');
     await page.getByRole('slider', { name: 'Seek', exact: true }).press('ArrowRight');
-    await page.getByRole('button', { name: 'Pause', exact: true }).click();
+    await page.getByRole('region', { name: 'Now playing' }).getByRole('button', { name: 'Pause', exact: true }).click();
     await expect.poll(async () => (await progressRows(a.mediaFileId))[0]?.currentPosition).toBeGreaterThanOrEqual(5);
     const aRows = await progressRows(a.mediaFileId);
     const bRows = await progressRows(b.mediaFileId);
@@ -479,7 +504,8 @@ try {
   });
   await check('missing file actionable error', async () => {
     await movie('missing');
-    await expect(page.getByRole('alert')).toContainText(/missing|unavailable|not found/i);
+    await expect(page.getByRole('alert')).toBeVisible();
+    await expect(page.getByRole('status')).toContainText(/missing|unavailable|not found/i);
     await expect(page.getByRole('button', { name: /^Retry( playback)?$/ })).toBeVisible();
   });
   await check('source failure Retry recovers actual decode', async () => {
@@ -524,20 +550,30 @@ try {
   await context.close();
   {
     // A browser that refuses sound without a gesture: a fresh load of /watch has none.
-    const strict = await chromium.launch({ headless: true, executablePath, args: ['--no-sandbox', '--autoplay-policy=user-gesture-required'] });
+    const strict = await chromium.launch({
+      headless: true,
+      executablePath,
+      ignoreDefaultArgs: ['--mute-audio'],
+      args: ['--no-sandbox', '--autoplay-policy=document-user-activation-required'],
+    });
     try {
-      context = await login({ width: 1440, height: 900 }, {}, strict);
+      // Do not start Playwright DOM-snapshot tracing on this context: snapshots run with userGesture:true in Chromium.
+      context = await login({ width: 1440, height: 900 }, {}, strict, { trace: false });
       await check('autoplay refused leaves a focused, paused player with Play', async () => {
         await open('/');
+        await seedPosition(fixture.movies.direct.mediaFileId, 0, 30);
+        const infoResponse = page.waitForResponse((r) => r.url().includes(`/api/media/${fixture.movies.direct.mediaFileId}/info`));
         await page.goto(`${base}/watch/${fixture.movies.direct.mediaFileId}`, { waitUntil: 'domcontentloaded' });
-        await expect.poll(() => page.locator('video').evaluate((m) => m.readyState), { timeout: 30000 }).toBeGreaterThanOrEqual(1);
-        await page.waitForTimeout(1500);
+        assert.equal((await infoResponse).status(), 200);
+        // Wait passively before any Playwright evaluate/locator call (CDP Runtime.evaluate grants user activation in Chromium).
+        await page.waitForTimeout(2500);
         const refused = await videoState();
         assert(refused.paused && refused.position < 0.5, JSON.stringify(refused));
         assert(await page.evaluate(() => document.activeElement?.tagName === 'VIDEO'), 'the picture takes focus for shortcuts');
         await expect(page.getByRole('alert')).toHaveCount(0);
         await expect(page.getByRole('button', { name: /^Retry( playback)?$/ })).toHaveCount(0);
         await wake();
+        await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeVisible();
         await page.getByRole('button', { name: 'Play', exact: true }).click();
         return { refused, playing: await decoded() };
       });
@@ -549,10 +585,9 @@ try {
     context = await login(size, mobile ? { isMobile: true, hasTouch: true, deviceScaleFactor: 2 } : {});
     await check(`${viewport.width}px touch streamed transcode decode and seek`, async () => {
       await movie('transcode'); await decoded();
-      await page.locator('video').tap();
-      await wake();
       await page.getByRole('button', { name: 'Pause', exact: true }).tap();
-      const seek = page.getByRole('slider', { name: 'Seek', exact: true });
+      await expect.poll(() => page.locator('video').evaluate((m) => m.paused)).toBe(true);
+      const seek = page.locator('.fa-media-seek');
       const box = await seek.boundingBox();
       await page.touchscreen.tap(box.x + box.width * 0.6, box.y + box.height / 2);
       await expect.poll(() => page.locator('video').evaluate((m) => m.currentTime), { timeout: 30000 }).toBeGreaterThan(12);
@@ -581,7 +616,8 @@ try {
       await dialog.getByText('Acceptance Track 2', { exact: true }).click();
       await expect.poll(() => page.locator('audio').evaluate((m) => m.currentSrc)).toContain(fixture.album.tracks[1].mediaFileId);
       await decoded('audio');
-      await dialog.getByRole('button', { name: 'Pause', exact: true }).click();
+      const pauseScope = viewport.width < 768 ? dialog : page.getByRole('region', { name: 'Now playing' });
+      await pauseScope.getByRole('button', { name: 'Pause', exact: true }).click();
       await expect.poll(() => page.locator('audio').evaluate((m) => m.paused)).toBe(true);
       await page.screenshot({ path: resolve(out, `queue-${viewport.width}.png`) });
       await page.keyboard.press('Escape');
