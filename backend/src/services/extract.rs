@@ -39,6 +39,9 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
+use crate::services::library_storage::StorageErrorKind;
+use crate::services::space_reserve::{Reservation, SpaceLedger, VolumeRoom, WorkKind};
+
 /// Directory (relative to the download directory) that holds all staging trees.
 pub const STAGING_DIR_NAME: &str = ".librarian-extract";
 
@@ -207,6 +210,16 @@ pub enum ExtractError {
         needed_bytes: u64,
         /// Free bytes on the staging filesystem.
         available_bytes: u64,
+    },
+
+    /// The unpacked bytes fit only once other work finishes, or the volume cannot be read now:
+    /// the extraction waits and is tried again by the next import pass (`docs/design.md` Q157).
+    #[error("{reason}")]
+    WaitingForSpace {
+        /// Archive file name.
+        archive: String,
+        /// What it is waiting for, in words a person can act on.
+        reason: String,
     },
 
     /// The archive is damaged or truncated (missing volume, bad CRC, …).
@@ -398,6 +411,26 @@ pub fn extract_archive_blocking(
             outcome.files.len()
         );
         return Ok(outcome);
+    }
+
+    // A staging folder without a completion marker is what an interrupted attempt (a crash or a
+    // power cut mid-extraction) left behind. Its files may be truncated, and they would count
+    // against the free-space check, so start again from nothing. The archive is never touched.
+    if staging_dir.exists() {
+        warn!(
+            archive = %archive.display(),
+            staging_dir = %staging_dir.display(),
+            "Discarding an interrupted extraction of '{}' in '{}' before unpacking again",
+            archive_name,
+            staging_dir.display()
+        );
+        if let Err(error) = std::fs::remove_dir_all(&staging_dir) {
+            return Err(ExtractError::Io {
+                archive: archive_name,
+                path: staging_dir.display().to_string(),
+                reason: format!("could not discard an interrupted extraction: {error}"),
+            });
+        }
     }
 
     std::fs::create_dir_all(&staging_dir).map_err(|error| ExtractError::Io {
@@ -598,8 +631,13 @@ fn reuse_completed_extraction(staging_dir: &Path) -> Option<ExtractionOutcome> {
     let mut files = Vec::with_capacity(marker.files.len());
     for entry in marker.files {
         let path = staging_dir.join(&entry.relative_path);
-        if !path.is_file() {
-            // Something removed the staged output; redo the extraction.
+        // Something removed or truncated the staged output (a power cut before the data reached
+        // the disk): redo the extraction rather than import a partial file.
+        let size = std::fs::metadata(&path)
+            .ok()
+            .filter(|meta| meta.is_file())
+            .map(|meta| meta.len());
+        if size != Some(entry.size) {
             return None;
         }
         files.push(ExtractedFile {
@@ -631,7 +669,8 @@ fn write_marker(staging_dir: &Path, archive_name: &str, files: &[ExtractedFile])
     };
     match serde_json::to_string(&marker) {
         Ok(json) => {
-            if let Err(error) = std::fs::write(staging_dir.join(MARKER_FILE_NAME), json) {
+            if let Err(error) = write_durably(&staging_dir.join(MARKER_FILE_NAME), json.as_bytes())
+            {
                 warn!(
                     staging_dir = %staging_dir.display(),
                     error = %error,
@@ -650,6 +689,24 @@ fn write_marker(staging_dir: &Path, archive_name: &str, files: &[ExtractedFile])
             error
         ),
     }
+}
+
+/// Write `bytes` to `path` so that after a crash either the old state or the complete new file is
+/// there: a temporary file, flushed to disk, then renamed into place and the folder synced.
+fn write_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temp = path.with_extension("json.tmp");
+    {
+        let mut file = File::create(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&temp, path)?;
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 /// Free bytes available on the filesystem holding `path` (its nearest
@@ -685,7 +742,7 @@ fn check_preflight(
     entries: usize,
     declared_bytes: u64,
     limits: ExtractionLimits,
-) -> Result<(), ExtractError> {
+) -> Result<Reservation, ExtractError> {
     if entries > limits.max_entries {
         return Err(ExtractError::TooManyEntries {
             archive: archive_name.to_string(),
@@ -700,16 +757,58 @@ fn check_preflight(
             budget_bytes: limits.max_unpacked_bytes,
         });
     }
-    if let Some(available) = available_space_bytes(staging_dir)
-        && available < declared_bytes.saturating_add(FREE_SPACE_MARGIN_BYTES)
-    {
-        return Err(ExtractError::InsufficientSpace {
-            archive: archive_name.to_string(),
-            needed_bytes: declared_bytes,
-            available_bytes: available,
-        });
-    }
-    Ok(())
+    reserve_staging_space(
+        &SpaceLedger::global(),
+        archive_name,
+        staging_dir,
+        declared_bytes,
+    )
+}
+
+/// Promise `declared_bytes` on the staging volume for the length of the extraction (Q157), so
+/// overlapping extractions, imports and downloads on that disk cannot together overrun it. The
+/// staged output is temporary (removed once imported), so the volume keeps a fixed margin rather
+/// than its full critical reserve.
+fn reserve_staging_space(
+    ledger: &std::sync::Arc<SpaceLedger>,
+    archive_name: &str,
+    staging_dir: &Path,
+    declared_bytes: u64,
+) -> Result<Reservation, ExtractError> {
+    let (volume, room) = match crate::services::library_storage::local_volume_key(staging_dir) {
+        Ok(volume) => {
+            let room = match crate::services::library_storage::local_capacity(staging_dir) {
+                Ok(capacity) => VolumeRoom::Known(capacity),
+                Err(error) if error.kind() == StorageErrorKind::Unsupported => VolumeRoom::Unknown,
+                Err(_) => VolumeRoom::Lost,
+            };
+            (volume, room)
+        }
+        Err(_) => (format!("path:{}", staging_dir.display()), VolumeRoom::Lost),
+    };
+    let label = format!("'{archive_name}'");
+    ledger
+        .try_reserve(
+            &volume,
+            room,
+            FREE_SPACE_MARGIN_BYTES,
+            declared_bytes,
+            WorkKind::Extraction,
+            &label,
+        )
+        .map_err(|shortfall| match room {
+            VolumeRoom::Known(capacity) if !shortfall.transient => {
+                ExtractError::InsufficientSpace {
+                    archive: archive_name.to_string(),
+                    needed_bytes: declared_bytes,
+                    available_bytes: capacity.available_bytes,
+                }
+            }
+            _ => ExtractError::WaitingForSpace {
+                archive: archive_name.to_string(),
+                reason: shortfall.reason,
+            },
+        })
 }
 
 /// Stream `reader` into `destination`, enforcing the remaining byte budget.
@@ -764,11 +863,17 @@ fn write_entry<R: Read + ?Sized>(
                 reason: error.to_string(),
             })?;
     }
-    writer.flush().map_err(|error| ExtractError::Io {
-        archive: archive_name.to_string(),
-        path: destination.display().to_string(),
-        reason: error.to_string(),
-    })?;
+    // Flushed and synced before the completion marker can name it, so a power cut never leaves a
+    // marker pointing at a short file.
+    writer
+        .into_inner()
+        .map_err(|error| error.into_error())
+        .and_then(|file| file.sync_all())
+        .map_err(|error| ExtractError::Io {
+            archive: archive_name.to_string(),
+            path: destination.display().to_string(),
+            reason: error.to_string(),
+        })?;
     Ok(entry_bytes)
 }
 
@@ -819,7 +924,7 @@ fn extract_zip(
         }
         declared_bytes = declared_bytes.saturating_add(entry.size());
     }
-    check_preflight(
+    let _space = check_preflight(
         &archive_name,
         staging_dir,
         zip.len(),
@@ -922,7 +1027,7 @@ fn extract_7z(
         .iter()
         .filter(|entry| !entry.is_directory)
         .fold(0u64, |acc, entry| acc.saturating_add(entry.size));
-    check_preflight(
+    let _space = check_preflight(
         &archive_name,
         staging_dir,
         entries.len(),
@@ -1105,7 +1210,7 @@ fn extract_rar(
             planned.insert(name);
         }
     }
-    check_preflight(
+    let _space = check_preflight(
         &archive_name,
         staging_dir,
         entry_count,
@@ -1347,6 +1452,82 @@ mod tests {
             extract_archive_blocking(&archive, &staging_root, ExtractionLimits::default()).unwrap();
         assert!(again.reused);
         assert_eq!(again.files.len(), 2);
+    }
+
+    #[test]
+    fn an_interrupted_extraction_is_discarded_and_unpacked_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = zip_fixture(temp.path(), &[("Film.mkv", b"complete video" as &[u8])]);
+        let staging_root = temp.path().join(STAGING_DIR_NAME);
+        // What a power cut mid-extraction leaves: a truncated file, a stray one, no marker.
+        let staging_dir = staging_root.join(staging_subdir_name(&archive));
+        std::fs::create_dir_all(&staging_dir).unwrap();
+        std::fs::write(staging_dir.join("Film.mkv"), b"compl").unwrap();
+        std::fs::write(staging_dir.join("stray.part"), b"x").unwrap();
+        let outcome =
+            extract_archive_blocking(&archive, &staging_root, ExtractionLimits::default()).unwrap();
+        assert!(!outcome.reused);
+        assert_eq!(
+            std::fs::read(staging_dir.join("Film.mkv")).unwrap(),
+            b"complete video"
+        );
+        assert!(!staging_dir.join("stray.part").exists());
+        assert!(archive.is_file(), "archive must never be deleted");
+    }
+
+    #[test]
+    fn a_marked_extraction_with_a_short_file_is_not_reused() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = zip_fixture(temp.path(), &[("Film.mkv", b"complete video" as &[u8])]);
+        let staging_root = temp.path().join(STAGING_DIR_NAME);
+        let first =
+            extract_archive_blocking(&archive, &staging_root, ExtractionLimits::default()).unwrap();
+        // The data never reached the disk before the power went, though the marker did.
+        std::fs::write(&first.files[0].path, b"comp").unwrap();
+        let again =
+            extract_archive_blocking(&archive, &staging_root, ExtractionLimits::default()).unwrap();
+        assert!(
+            !again.reused,
+            "a truncated staged file must be unpacked again"
+        );
+        assert_eq!(
+            std::fs::read(&again.files[0].path).unwrap(),
+            b"complete video"
+        );
+        assert!(
+            !again
+                .staging_dir
+                .join(".librarian-extract.json.tmp")
+                .exists(),
+            "the marker is renamed into place"
+        );
+    }
+
+    #[test]
+    fn overlapping_extractions_share_the_staging_volume_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        let ledger = std::sync::Arc::new(SpaceLedger::default());
+        let available = crate::services::library_storage::local_capacity(&staging)
+            .unwrap()
+            .available_bytes;
+        let half = available.saturating_sub(FREE_SPACE_MARGIN_BYTES) / 2 + 1;
+        let first = reserve_staging_space(&ledger, "one.rar", &staging, half).unwrap();
+        // The second fits on its own but not beside the first: it waits, it is not refused.
+        match reserve_staging_space(&ledger, "two.rar", &staging, half) {
+            Err(ExtractError::WaitingForSpace { reason, .. }) => {
+                assert!(reason.contains("waiting for disk space"), "{reason}")
+            }
+            other => panic!("expected to wait, got {other:?}"),
+        }
+        drop(first);
+        let _second = reserve_staging_space(&ledger, "two.rar", &staging, half).unwrap();
+        // More than the volume holds is refused outright, with the sizes.
+        assert!(matches!(
+            reserve_staging_space(&ledger, "huge.rar", &staging, u64::MAX / 2),
+            Err(ExtractError::InsufficientSpace { .. })
+        ));
     }
 
     #[test]

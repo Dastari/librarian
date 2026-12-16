@@ -629,6 +629,8 @@ impl Storage for SmbStorage {
             return Ok(PlaceOutcome::TargetExists);
         }
         let source = tokio::fs::File::open(src).await?;
+        let expected = source.metadata().await?.len();
+        let source = super::LengthChecked::new(source, expected);
         self.put_from_reader(Box::new(source), dst, mode).await
     }
 
@@ -719,8 +721,8 @@ impl Storage for SmbStorage {
                         "Server-side copy refused; copying through Librarian"
                     );
                     let opened = self.open_read(from).await?;
-                    self.put_from_reader(Box::new(opened.reader), to, mode)
-                        .await
+                    let reader = super::LengthChecked::new(opened.reader, opened.meta.size);
+                    self.put_from_reader(Box::new(reader), to, mode).await
                 } else {
                     Err(error)
                 }

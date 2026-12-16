@@ -1,0 +1,96 @@
+{
+  "_comment": "Synthetic restore verification records shared by the writer (#100, `backup check --record-for`) and the health screen (#74). Keys are generated for tests only.",
+  "now": "2026-12-16T12:00:00Z",
+  "key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+  "cases": [
+    {
+      "name": "missing",
+      "value": null,
+      "status": "missing",
+      "health": "UNKNOWN"
+    },
+    {
+      "name": "verified_recently",
+      "value": "{\"format\":\"librarian.restore-verification/1\",\"at\":\"2026-12-10T09:30:00Z\",\"ok\":true,\"detail\":\"Restored copy ready: 2 account(s), 1 administrator(s) can sign in, 3 libraries, 41 settings, 6 encrypted value(s) readable.\",\"seal\":\"7ede6f509a338a08955f351dd2cb91099da47c1870d3ca7dca95d74405c97f1a\"}",
+      "status": "trusted",
+      "ok": true,
+      "at": "2026-12-10T09:30:00Z",
+      "detail": "Restored copy ready: 2 account(s), 1 administrator(s) can sign in, 3 libraries, 41 settings, 6 encrypted value(s) readable.",
+      "health": "HEALTHY"
+    },
+    {
+      "name": "failed_drill",
+      "value": "{\"format\":\"librarian.restore-verification/1\",\"at\":\"2026-12-15T08:00:00Z\",\"ok\":false,\"detail\":\"1 encrypted value(s) could not be decrypted with the configured key (damaged, or from another installation). Those sign-ins must be entered again.\",\"seal\":\"fdb08dc375ac07727cfe3ca69bdf6f180edf3815621c3da9285de53265d4ae29\"}",
+      "status": "trusted",
+      "ok": false,
+      "at": "2026-12-15T08:00:00Z",
+      "detail": "1 encrypted value(s) could not be decrypted with the configured key (damaged, or from another installation). Those sign-ins must be entered again.",
+      "health": "FAILED"
+    },
+    {
+      "name": "verified_long_ago",
+      "value": "{\"format\":\"librarian.restore-verification/1\",\"at\":\"2026-08-01T10:00:00Z\",\"ok\":true,\"detail\":\"Restored copy ready: 2 account(s), 1 administrator(s) can sign in, 3 libraries, 41 settings, 6 encrypted value(s) readable.\",\"seal\":\"417d2c761e0ef97ced465cdcc2daf2cf9614f829ef1d0cf8cc16ea5277d34acb\"}",
+      "status": "trusted",
+      "ok": true,
+      "at": "2026-08-01T10:00:00Z",
+      "detail": "Restored copy ready: 2 account(s), 1 administrator(s) can sign in, 3 libraries, 41 settings, 6 encrypted value(s) readable.",
+      "health": "STALE"
+    },
+    {
+      "name": "generic_setting_claim",
+      "value": "{\"at\": \"2026-12-15T00:00:00Z\", \"ok\": true, \"detail\": \"Restore verified\"}",
+      "status": "untrusted",
+      "reason": "NotARecord",
+      "health": "WARNING"
+    },
+    {
+      "name": "plain_true",
+      "value": "true",
+      "status": "untrusted",
+      "reason": "NotARecord",
+      "health": "WARNING"
+    },
+    {
+      "name": "forged_seal",
+      "value": "{\"format\": \"librarian.restore-verification/1\", \"at\": \"2026-12-15T00:00:00Z\", \"ok\": true, \"detail\": \"Restore verified\", \"seal\": \"0000000000000000000000000000000000000000000000000000000000000000\"}",
+      "status": "untrusted",
+      "reason": "BadSeal",
+      "health": "WARNING"
+    },
+    {
+      "name": "failure_flipped_to_success",
+      "value": "{\"format\": \"librarian.restore-verification/1\", \"at\": \"2026-12-15T08:00:00Z\", \"ok\": true, \"detail\": \"1 encrypted value(s) could not be decrypted with the configured key (damaged, or from another installation). Those sign-ins must be entered again.\", \"seal\": \"fdb08dc375ac07727cfe3ca69bdf6f180edf3815621c3da9285de53265d4ae29\"}",
+      "status": "untrusted",
+      "reason": "BadSeal",
+      "health": "WARNING"
+    },
+    {
+      "name": "sealed_by_another_installation",
+      "value": "{\"format\":\"librarian.restore-verification/1\",\"at\":\"2026-12-10T09:30:00Z\",\"ok\":true,\"detail\":\"Restored copy ready: 2 account(s), 1 administrator(s) can sign in, 3 libraries, 41 settings, 6 encrypted value(s) readable.\",\"seal\":\"1df470962fac1dea3211ee3778023149309ee694e960438c6fd77bb91d5b4c32\"}",
+      "status": "untrusted",
+      "reason": "BadSeal",
+      "health": "WARNING"
+    },
+    {
+      "name": "dated_in_the_future",
+      "value": "{\"format\":\"librarian.restore-verification/1\",\"at\":\"2027-01-01T00:00:00Z\",\"ok\":true,\"detail\":\"Restored copy ready: 2 account(s), 1 administrator(s) can sign in, 3 libraries, 41 settings, 6 encrypted value(s) readable.\",\"seal\":\"ff0ff6162d06867d11d13253d318a2ff36a6b5d0a54edcd3f01e81fe07f10db6\"}",
+      "status": "untrusted",
+      "reason": "FutureTime",
+      "health": "WARNING"
+    },
+    {
+      "name": "missing_seal",
+      "value": "{\"format\": \"librarian.restore-verification/1\", \"at\": \"2026-12-10T09:30:00Z\", \"ok\": true, \"detail\": \"Restored copy ready: 2 account(s), 1 administrator(s) can sign in, 3 libraries, 41 settings, 6 encrypted value(s) readable.\"}",
+      "status": "untrusted",
+      "reason": "Malformed",
+      "health": "WARNING"
+    },
+    {
+      "name": "server_without_key",
+      "value": "{\"format\":\"librarian.restore-verification/1\",\"at\":\"2026-12-10T09:30:00Z\",\"ok\":true,\"detail\":\"Restored copy ready: 2 account(s), 1 administrator(s) can sign in, 3 libraries, 41 settings, 6 encrypted value(s) readable.\",\"seal\":\"7ede6f509a338a08955f351dd2cb91099da47c1870d3ca7dca95d74405c97f1a\"}",
+      "serverKey": false,
+      "status": "cannot_confirm",
+      "health": "UNAVAILABLE"
+    }
+  ]
+}
