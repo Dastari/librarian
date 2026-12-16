@@ -22,7 +22,14 @@ const episodesResult = vi.hoisted(() => ({
   ] } },
 }));
 vi.mock("@/lib/graphql/live/hooks", () => ({ useLiveQuery: () => episodesResult }));
+vi.mock("@tanstack/react-router", async (original) => ({
+  ...(await original<typeof import("@tanstack/react-router")>()),
+  useNavigate: () => vi.fn(),
+}));
 vi.mock("@apollo/client/react", () => ({
+  useQuery: () => ({
+    data: { acquisitionReadiness: { schedulerEnabled: true, ready: true, usableSources: 1, watchedFeeds: 0, checks: [] } },
+  }),
   useMutation: (document: { definitions: Array<{ name?: { value: string } }> }) => {
     const name = document.definitions[0]?.name?.value;
     return [name === "SetShowMonitoring" ? mocks.setShowMonitoring : name === "SearchMissing" ? mocks.searchMissing : mocks.other, { loading: false }];
@@ -38,7 +45,7 @@ const result = (mode: string, aired: number, upcoming: number) => ({ data: { set
 describe("AfterAddDialog for a show", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.searchMissing.mockResolvedValue({ data: { searchMissing: { success: true, searched: 2, queued: 1, error: null } } });
+    mocks.searchMissing.mockResolvedValue({ data: { searchMissing: { success: true, searched: 2, queued: 1, outcome: "QUEUED", retryScheduled: false, upcoming: 0, blockers: [], error: null } } });
   });
 
   const choose = async () => {

@@ -953,6 +953,7 @@ fn receiver_media_types_match_the_analysed_file() {
 fn test_config(root: &std::path::Path) -> Config {
     let path = |name: &str| root.join(name).display().to_string();
     Config {
+        indexer_trusted_networks: Vec::new(),
         host: Some("127.0.0.1".into()),
         port: 0,
         database_url: format!("sqlite://{}", path("cast.db")),

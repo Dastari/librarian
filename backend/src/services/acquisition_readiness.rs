@@ -682,6 +682,18 @@ pub fn news_server_facts(
     rows: &[crate::graphql::entities::UsenetServer],
     reveal: Option<&crate::services::sources::encryption::CredentialEncryption>,
 ) -> Vec<NewsServerFacts> {
+    inspect_news_servers(rows, |stored| match reveal {
+        Some(encryption) => encryption.reveal(stored).is_err(),
+        None => {
+            crate::services::sources::encryption::CredentialEncryption::looks_like_envelope(stored)
+        }
+    })
+}
+
+pub(super) fn inspect_news_servers(
+    rows: &[crate::graphql::entities::UsenetServer],
+    unreadable: impl Fn(&str) -> bool,
+) -> Vec<NewsServerFacts> {
     rows.iter()
         .map(|row| {
             let stored = row
@@ -692,14 +704,7 @@ pub fn news_server_facts(
                 .username
                 .as_deref()
                 .is_some_and(|user| !user.trim().is_empty());
-            let unreadable = stored.is_some_and(|stored| match reveal {
-                Some(encryption) => encryption.reveal(stored).is_err(),
-                None => {
-                    crate::services::sources::encryption::CredentialEncryption::looks_like_envelope(
-                        stored,
-                    )
-                }
-            });
+            let unreadable = stored.is_some_and(&unreadable);
             NewsServerFacts {
                 name: row.name.clone(),
                 enabled: row.enabled,

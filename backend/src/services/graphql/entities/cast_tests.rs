@@ -2066,6 +2066,7 @@ async fn cast_media_sends_movie_episode_track_and_audiobook_metadata_with_scoped
     let show = Show::insert(
         &f.db,
         CreateShowInput {
+            monitor_from: None,
             library_id: f.library_id.clone(),
             user_id: f.claims.user_id.clone(),
             name: "Synthetic Show".into(),

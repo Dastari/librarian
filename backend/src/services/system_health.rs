@@ -668,6 +668,7 @@ pub fn readiness_checks(report: Result<&AcquisitionReadiness, String>) -> Vec<He
         .filter_map(|check| {
             let area = match check.area {
                 ReadinessArea::Client
+                | ReadinessArea::NewsServer
                 | ReadinessArea::DownloadFolder
                 | ReadinessArea::SessionFolder => HealthArea::Downloads,
                 ReadinessArea::Sources => HealthArea::Sources,
@@ -1473,6 +1474,8 @@ pub fn source_facts_without_credentials(
             enabled: row.enabled,
             loaded: loaded(&row.id),
             handles_kind: row.supports_search,
+            usenet: row.definition_id == "newznab",
+            cannot_download: None,
             missing_credentials: Vec::new(),
             unreadable_credentials: false,
             health: row.health_status.clone(),
@@ -1494,7 +1497,7 @@ async fn read_downloads_and_sources(
         .limit(QUERY_LIMIT)
         .fetch_all()
         .await?;
-    let facts = source_facts_without_credentials(&rows, &|id| {
+    let mut facts = source_facts_without_credentials(&rows, &|id| {
         sources_manager
             .as_deref()
             .is_some_and(|manager| manager.get_source(id).is_some())
@@ -1512,9 +1515,28 @@ async fn read_downloads_and_sources(
         .await
         .map(|feeds| feeds.len())
         .unwrap_or(0);
+    let mut news_checks = Vec::new();
+    if facts
+        .iter()
+        .any(|source| source.enabled && source.usenet && source.handles_kind)
+    {
+        let rows = crate::graphql::entities::UsenetServer::query(db.pool())
+            .limit(QUERY_LIMIT)
+            .fetch_all()
+            .await?;
+        // Check configuration only. Credential decryption belongs to acquisition readiness.
+        let servers = acquisition_readiness::inspect_news_servers(&rows, |_| false);
+        news_checks = acquisition_readiness::news_server_checks(&mut facts, &servers);
+        for check in &mut news_checks {
+            if check.level == ReadinessLevel::Ready {
+                check.title = "Usenet server configured (sign-in not checked)".into();
+            }
+        }
+    }
     let (usable_sources, mut checks) =
         acquisition_readiness::source_checks(None, &facts, watched_feeds);
 
+    checks.extend(news_checks);
     let client = match manager.get_torrent().await {
         Some(torrent) => torrent.client_readiness().await,
         None => None,
