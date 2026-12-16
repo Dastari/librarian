@@ -1038,6 +1038,7 @@ fn test_http_config(root: &Path) -> Config {
         cors_origins: vec!["http://localhost:3003".into()],
         secure_cookies: false,
         trusted_proxies: Vec::new(),
+        indexer_trusted_networks: Vec::new(),
     }
 }
 
