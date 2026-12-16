@@ -203,12 +203,18 @@ impl TranscodeService {
         let sessions = self.sessions.clone();
         let preempted = self.preempted.clone();
         let quiet = self.config.limits.preempt_after;
+        let slots = self.slots.clone();
         let slot = self
             .slots
             .acquire(self.config.limits.queue_wait, || {
                 let sessions = sessions.clone();
                 let preempted = preempted.clone();
+                let slots = slots.clone();
                 async move {
+                    sessions.release_ended_runs().await;
+                    if slots_free(&slots) {
+                        return;
+                    }
                     if sessions.preempt_quiet_encoder(quiet).await {
                         preempted.fetch_add(1, Ordering::Relaxed);
                     }
@@ -944,6 +950,11 @@ async fn resources_loop(
             }
         }
     }
+}
+
+/// Whether a slot is free now (one just released by an ended run goes to the queue head).
+fn slots_free(slots: &SlotPool) -> bool {
+    slots.in_use() < slots.total()
 }
 
 /// The busy reason behind a transcode error, if that is what it is.

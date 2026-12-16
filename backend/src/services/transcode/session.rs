@@ -734,6 +734,17 @@ impl SessionRegistry {
         count
     }
 
+    /// Free the slots of runs that have ended. Cheap (no filesystem access); called while a
+    /// request waits for a slot, so an ended run's slot goes to it at once rather than at
+    /// the next sweep.
+    pub async fn release_ended_runs(&self) {
+        for session in self.sessions.write().await.values_mut() {
+            if session.slot.is_some() {
+                session.observe_run(true);
+            }
+        }
+    }
+
     /// Stop the running on-demand encoder of the session that has been quiet longest, if it
     /// has been quiet for at least `quiet`, freeing its slot for someone waiting. Packaged
     /// runs are never stopped this way: they cannot resume where they left off.
