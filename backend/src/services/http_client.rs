@@ -136,7 +136,8 @@ pub async fn send_with_policy(
                 );
             }
             Err(error) => {
-                return Err(error).with_context(|| {
+                // The request's address can hold a key or passkey; the target above is sanitized.
+                return Err(error.without_url()).with_context(|| {
                     format!("Outbound HTTP request failed ({provider}/{operation})")
                 });
             }

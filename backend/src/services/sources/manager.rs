@@ -572,7 +572,7 @@ impl SourcesManager {
         tracing::debug!(
             source_id = %source_id,
             source_name = %source.name(),
-            link = %link,
+            target = %crate::services::http_client::sanitized_request_target(link),
             "Downloading via source '{}'",
             source.name()
         );

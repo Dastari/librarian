@@ -258,6 +258,7 @@ impl TestApp {
             cors_origins,
             secure_cookies: options.secure_cookies,
             trusted_proxies: Vec::new(),
+            indexer_trusted_networks: Vec::new(),
         });
 
         let mut builder = ServicesManager::builder()

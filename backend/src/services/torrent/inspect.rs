@@ -747,16 +747,17 @@ impl Inspection {
 
 /// The link a grab would use for a release: its magnet, its download link, or (a feed release)
 /// its catalogue item's link revealed.
+/// The release's link, and the feed it came from when it is a feed item.
 async fn release_link(
     manager: &Arc<ServicesManager>,
     db: &Database,
     release: &SourceRelease,
-) -> Result<String> {
+) -> Result<(String, Option<String>)> {
     if let Some(magnet) = &release.magnet_uri {
-        return Ok(magnet.clone());
+        return Ok((magnet.clone(), None));
     }
     if let Some(link) = &release.link {
-        return Ok(link.clone());
+        return Ok((link.clone(), None));
     }
     let item_id = release
         .guid
@@ -765,7 +766,8 @@ async fn release_link(
     let item = RssFeedItem::get(db.pool(), &item_id.to_string())
         .await?
         .context("the release is no longer in its feed")?;
-    crate::jobs::rss_poll::reveal_item_link(manager, &item.link).await
+    let link = crate::jobs::rss_poll::reveal_item_link(manager, &item.link).await?;
+    Ok((link, Some(item.feed_id)))
 }
 
 /// Read a release's file list: from the cache if it has been read before, else from its
@@ -829,7 +831,7 @@ async fn read_release(
     release: &SourceRelease,
     fetches_per_hour: u32,
 ) -> Result<Option<(Inspected, &'static str)>> {
-    let link = release_link(manager, db, release).await?;
+    let (link, feed_id) = release_link(manager, db, release).await?;
     if link.to_ascii_lowercase().starts_with("magnet:") {
         let torrent = manager
             .get_torrent()
@@ -839,7 +841,9 @@ async fn read_release(
             .acquire()
             .await
             .context("magnet inspection is shutting down")?;
-        let bytes = torrent.read_metadata_only(&link, MAGNET_TIMEOUT).await?;
+        let bytes = torrent
+            .read_metadata_only(&link, MAGNET_TIMEOUT, None)
+            .await?;
         let mut inspected = parse_torrent_file(&bytes)?;
         if !inspected.is_private {
             let mut trackers = inspected.trackers.clone();
@@ -864,13 +868,22 @@ async fn read_release(
     {
         return Ok(Some((parse_torrent_file(&bytes)?, "torrent_file")));
     }
-    // A plain link (an indexer proxy, a feed's own link): fetched by the client in list-only mode,
-    // which reads the file and asks no peer.
+    // A plain link (an indexer proxy, a feed's own link): fetched under the indexer destination
+    // policy, with its feed's address or source's site as the one LAN host it may reach.
     let torrent = manager
         .get_torrent()
         .await
         .context("the torrent client is not running")?;
-    let bytes = torrent.read_metadata_only(&link, FILE_TIMEOUT).await?;
+    let site = crate::services::graphql::entities::release_link_site(
+        manager,
+        db,
+        release.source_id.as_deref(),
+        feed_id.as_deref(),
+    )
+    .await;
+    let bytes = torrent
+        .read_metadata_only(&link, FILE_TIMEOUT, site.as_deref())
+        .await?;
     Ok(Some((parse_torrent_file(&bytes)?, "torrent_file")))
 }
 

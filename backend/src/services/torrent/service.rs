@@ -29,6 +29,7 @@ use crate::db::Database;
 use crate::graphql::entities::Torrent;
 use crate::services::graphql::AuthUser;
 use crate::services::graphql::LibrarianSchema;
+use crate::services::indexer_destination::{ReleaseFile, fetch_release_file};
 use crate::services::library_scan::IdentifyTrigger;
 use crate::services::library_scan::{LibraryScanService, SourceFileImport, SourceProcessSummary};
 use crate::services::manager::{Service, ServiceHealth};
@@ -170,6 +171,18 @@ pub struct TorrentAddMetadata {
     /// For a pack: the files that fill what is missing. Set when "Download only the missing files
     /// from packs" is on; the torrent then downloads just those (see `torrent::partial`).
     pub wanted_files: Option<crate::services::torrent::partial::WantedFiles>,
+    /// Where a web link came from (its source's configured site, or its RSS feed's address): the
+    /// one host the link may reach on the LAN, besides `LIBRARIAN_INDEXER_TRUSTED_NETWORKS`. Not
+    /// stored. `None` (a pasted link) allows public addresses and the trusted networks only.
+    pub link_site: Option<String>,
+}
+
+/// Whether librqbit takes `uri` as a magnet (it fetches anything else over HTTP itself).
+fn is_magnet_uri(uri: &str) -> bool {
+    let uri = uri.trim();
+    uri.get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("magnet:"))
+        || (uri.len() == 40 && uri.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 /// `created` means a new owned persisted record. Reusing a registered runtime identity
@@ -432,7 +445,30 @@ impl TorrentService {
     /// an `http(s)` link is fetched, in librqbit's list-only mode, which answers before any storage,
     /// handle or session entry exists. Nothing is downloaded or kept, and `timeout` bounds it. A
     /// torrent the session already has answers from its handle.
-    pub async fn read_metadata_only(&self, uri: &str, timeout: Duration) -> Result<bytes::Bytes> {
+    ///
+    /// A web link is fetched under the indexer destination policy, never by librqbit itself;
+    /// `link_site` is where it came from (see [`TorrentAddMetadata::link_site`]).
+    pub async fn read_metadata_only(
+        &self,
+        uri: &str,
+        timeout: Duration,
+        link_site: Option<&str>,
+    ) -> Result<bytes::Bytes> {
+        let redirected: String;
+        let uri = if is_magnet_uri(uri) {
+            uri
+        } else {
+            match tokio::time::timeout(timeout, fetch_release_file(uri, link_site))
+                .await
+                .context("Timed out fetching the torrent file")??
+            {
+                ReleaseFile::Torrent(bytes) => return Ok(bytes),
+                ReleaseFile::Magnet(magnet) => {
+                    redirected = magnet;
+                    redirected.as_str()
+                }
+            }
+        };
         let r = self
             .runtime()
             .await
@@ -461,6 +497,28 @@ impl TorrentService {
         actor: &AuthUser,
         metadata: TorrentAddMetadata,
     ) -> Result<TorrentAddOutcome> {
+        // librqbit would fetch a web link itself, following redirects anywhere with no destination
+        // checks. Fetch it here under the indexer policy and give librqbit the file (or the magnet
+        // the link redirected to). The link itself is not kept on the row: it can hold a passkey.
+        let redirected: String;
+        let add = match add {
+            TorrentAddRequest::Uri(uri) if !is_magnet_uri(uri) => {
+                match tokio::time::timeout(
+                    ADD_TORRENT_TIMEOUT,
+                    fetch_release_file(uri, metadata.link_site.as_deref()),
+                )
+                .await
+                .context("Timed out fetching the torrent file")??
+                {
+                    ReleaseFile::Torrent(bytes) => TorrentAddRequest::File(bytes.to_vec(), None),
+                    ReleaseFile::Magnet(magnet) => {
+                        redirected = magnet;
+                        TorrentAddRequest::Uri(redirected.as_str())
+                    }
+                }
+            }
+            other => other,
+        };
         let kept_magnet = match &add {
             TorrentAddRequest::File(_, magnet) => magnet.clone(),
             TorrentAddRequest::Uri(_) => None,
@@ -2647,6 +2705,18 @@ fn get_torrent_files_list(handle: &Arc<librqbit::ManagedTorrent>) -> Vec<Torrent
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_magnets_reach_librqbit_as_links() {
+        // Anything else librqbit would fetch over HTTP itself, with no destination policy.
+        assert!(is_magnet_uri("magnet:?xt=urn:btih:abc"));
+        assert!(is_magnet_uri("  MAGNET:?xt=urn:btih:abc"));
+        assert!(is_magnet_uri("0123456789abcdef0123456789abcdef01234567"));
+        assert!(!is_magnet_uri("http://127.0.0.1:9117/dl/x.torrent"));
+        assert!(!is_magnet_uri("https://indexer.example/a.torrent"));
+        assert!(!is_magnet_uri("file:///etc/passwd"));
+        assert!(!is_magnet_uri(""));
+    }
 
     // -------------------------------------------------------------------------
     // Concurrency limit (pause-on-max-concurrent + queue drain)

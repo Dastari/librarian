@@ -110,6 +110,11 @@ pub struct Config {
     /// Direct peer networks that are allowed to supply `Forwarded` or
     /// `X-Forwarded-Proto`. Empty by default: forwarded headers are ignored.
     pub trusted_proxies: Vec<IpNet>,
+
+    /// Networks that indexer sources may reach although they are local or private
+    /// (`LIBRARIAN_INDEXER_TRUSTED_NETWORKS`): a self-hosted indexer proxy whose download links
+    /// name an address other than the source's configured site. Empty by default.
+    pub indexer_trusted_networks: Vec<IpNet>,
 }
 
 impl Config {
@@ -225,6 +230,13 @@ impl Config {
             trusted_proxies: parse_trusted_proxies(
                 env::var("LIBRARIAN_TRUSTED_PROXIES").ok().as_deref(),
             )?,
+
+            indexer_trusted_networks: parse_networks(
+                "LIBRARIAN_INDEXER_TRUSTED_NETWORKS",
+                env::var("LIBRARIAN_INDEXER_TRUSTED_NETWORKS")
+                    .ok()
+                    .as_deref(),
+            )?,
         })
     }
 }
@@ -249,6 +261,10 @@ fn validate_advertised_media_url(value: &str) -> Result<String> {
 }
 
 fn parse_trusted_proxies(value: Option<&str>) -> Result<Vec<IpNet>> {
+    parse_networks("LIBRARIAN_TRUSTED_PROXIES", value)
+}
+
+fn parse_networks(variable: &str, value: Option<&str>) -> Result<Vec<IpNet>> {
     value
         .unwrap_or_default()
         .split(',')
@@ -258,7 +274,7 @@ fn parse_trusted_proxies(value: Option<&str>) -> Result<Vec<IpNet>> {
             entry
                 .parse::<IpNet>()
                 .or_else(|_| entry.parse::<std::net::IpAddr>().map(IpNet::from))
-                .with_context(|| format!("Invalid IP/CIDR in LIBRARIAN_TRUSTED_PROXIES: {entry}"))
+                .with_context(|| format!("Invalid IP/CIDR in {variable}: {entry}"))
         })
         .collect()
 }
@@ -304,5 +320,19 @@ mod tests {
         let address: std::net::IpAddr = "10.5.4.3".parse().unwrap();
         assert!(entries[1].contains(&address));
         assert!(parse_trusted_proxies(Some("not-a-network")).is_err());
+    }
+
+    #[test]
+    fn indexer_trusted_networks_are_parsed_and_validated() {
+        let entries =
+            parse_networks("LIBRARIAN_INDEXER_TRUSTED_NETWORKS", Some("192.168.1.0/24")).unwrap();
+        assert!(entries[0].contains(&"192.168.1.20".parse::<std::net::IpAddr>().unwrap()));
+        assert!(
+            parse_networks("LIBRARIAN_INDEXER_TRUSTED_NETWORKS", None)
+                .unwrap()
+                .is_empty()
+        );
+        let error = parse_networks("LIBRARIAN_INDEXER_TRUSTED_NETWORKS", Some("nope")).unwrap_err();
+        assert!(format!("{error:#}").contains("LIBRARIAN_INDEXER_TRUSTED_NETWORKS"));
     }
 }
