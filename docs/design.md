@@ -3332,3 +3332,43 @@ Issues #61–#63 (account hardening).
 - **Login throttling is bounded.** The per-name limiter keeps at most `max_attempts` timestamps per name and 10,000
   names; idle names are swept every window, and when full the longest-idle name that is *not* blocked is evicted
   first, so a flood of made-up names cannot reset the throttle on an account under attack.
+
+### Q158: Which media actions need recent two-factor proof, and how is it checked?
+
+Issue #65. Deleting a file from disk (`deleteMediaFileFromDisk`), moving a duplicate to the library's recoverable
+trash (`trashDuplicateScanIssue`) and settling every duplicate in a library (`settleDuplicateScanIssues`) need an
+administrator **and** a fresh code from that administrator's authenticator app, or one recovery code. The server
+enforces it; the client only collects it.
+
+- **Challenge.** `beginProtectedAction { action, targetIds }` checks each target (the file is reachable through the
+  row policy, the issue is an open duplicate, the library exists and has open duplicates), counts what the action
+  affects (the targets, or the library's open duplicates) and returns an opaque challenge token for five minutes. It
+  is bound to the account and the session (`session_id` of the access token). At most 100 targets; a library-wide
+  action names exactly one library. An administrator without two-factor sign-in is told to turn it on (Profile ›
+  Security); there is no password fallback.
+- **Proof.** `confirmProtectedAction { challengeToken, code, confirmAffectedCount }` needs the affected count typed
+  back (the explicit bulk confirmation) and a code: TOTP through `agql-auth`'s replay store (a code used to sign in
+  can't verify too) or one recovery code. Five wrong codes drop the challenge; each also counts against the account
+  in the login rate limiter. A right code swaps the challenge for a different one-time token, `verification`, valid
+  for five minutes.
+- **Use.** The protected mutation takes `verification`. It is accepted only from the same account and session, for
+  the same action, for each named target once; replaying it, using it for another target or action, or after expiry,
+  cancellation, sign-out, a password change, deactivation or demotion is refused with `VERIFICATION_REQUIRED` before
+  anything happens. Use from another session voids the proof (its token has leaked). The mutation checks its target
+  again first (row policy for files, still-open for duplicate issues); settling refuses when more duplicates are open
+  than were confirmed.
+- **Cancellation and recovery.** `cancelProtectedAction { token }` ends a challenge or an unused proof of this session.
+  A lost authenticator is handled by recovery codes; with neither, another administrator's `resetUserTwoFactor` or the
+  offline `librarian accounts recover-admin` (Q157), then enrolling again.
+- **Audit.** Each request, verification (with method), wrong code, cancellation, application and refusal is logged
+  with the account, session id, action and target ids (at most ten listed), never a token or code. They reach the
+  persisted app log like any other entry.
+- **Trash.** Duplicates still go to the library's `.librarian-trash`, from where they can be restored; deleting from
+  disk is the one irreversible action and says so in the dialog.
+- **Client.** `requestVerification()` opens the one `ProtectedActionDialogHost` in the shell, which replaces the
+  actions' earlier confirmation dialogs: one dialog says what happens, asks for the count when several items are
+  affected, and takes a code or recovery code. A bulk selection verifies once and spends one target per row.
+- **Not covered.** Challenges and proofs are process-local, so a restart asks people to verify again. Settling
+  duplicates automatically after a scan (a library's own setting) is a server job, not a person's action, and is
+  unchanged. Explorer stays read-only: it gets no move, rename or delete operations until those are separately
+  approved.

@@ -112,7 +112,7 @@ impl AuthService {
         Ok(users.into_iter().next())
     }
 
-    async fn current_user(&self, user_id: &str) -> Result<User> {
+    pub(super) async fn current_user(&self, user_id: &str) -> Result<User> {
         let db = self.db().await?;
         User::get(db.pool(), &user_id.to_string())
             .await?
@@ -256,7 +256,7 @@ impl AuthService {
     }
 
     /// Spend one recovery code. Serialised, so the same code can't be spent twice at once.
-    async fn spend_recovery_code(&self, user_id: &str, code: &str) -> Result<bool> {
+    pub(super) async fn spend_recovery_code(&self, user_id: &str, code: &str) -> Result<bool> {
         let _guard = self.recovery_lock.lock().await;
         let user = self.current_user(user_id).await?;
         let Some(left) =
@@ -278,7 +278,7 @@ impl AuthService {
         info!(
             user = %user.username,
             remaining = left.len(),
-            "'{}' signed in with a recovery code ({} left)",
+            "'{}' used a recovery code ({} left)",
             user.username,
             left.len()
         );
@@ -286,7 +286,12 @@ impl AuthService {
     }
 
     /// A TOTP code (replay-safe, with agql-auth's own abuse limits) against an encrypted secret.
-    async fn totp_matches(&self, user_id: &str, encrypted: &str, code: &str) -> Result<bool> {
+    pub(super) async fn totp_matches(
+        &self,
+        user_id: &str,
+        encrypted: &str,
+        code: &str,
+    ) -> Result<bool> {
         let secret = self
             .encryption()
             .await?
