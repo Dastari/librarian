@@ -556,10 +556,8 @@ impl AuthService {
         let admin = self.require_admin_user(admin_id).await?;
         let parsed_role =
             Role::parse(role.trim()).ok_or_else(|| anyhow!("Role must be 'member' or 'admin'"))?;
-        if let Some(uses) = max_uses {
-            if !(1..=100).contains(&uses) {
-                return Err(anyhow!("Maximum uses must be between 1 and 100"));
-            }
+        if max_uses.is_some_and(|uses| !(1..=100).contains(&uses)) {
+            return Err(anyhow!("Maximum uses must be between 1 and 100"));
         }
         let expires_at = match expires_in_days {
             Some(days) => {
