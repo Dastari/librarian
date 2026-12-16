@@ -621,6 +621,7 @@ async fn create_show(
         .to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn create_episode(
     admin: &mut GqlClient,
     show_id: &str,
