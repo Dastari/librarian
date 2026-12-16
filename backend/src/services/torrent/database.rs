@@ -1388,7 +1388,16 @@ pub async fn restore_from_database(
     );
 
     for record in records {
-        if let Some(magnet) = &record.magnet_uri {
+        if let Some(stored) = &record.magnet_uri {
+            // Rows written before web links were fetched under the indexer policy can hold the link
+            // itself. librqbit would fetch it with no destination checks, so restore those from
+            // their info hash instead.
+            let magnet = if crate::services::indexer_destination::is_web_link(stored) {
+                format!("magnet:?xt=urn:btih:{}", record.info_hash)
+            } else {
+                stored.clone()
+            };
+            let magnet = &magnet;
             let start_paused = max_concurrent > 0 && active_downloads >= max_concurrent;
             let add = tokio::time::timeout(
                 restore_timeout,
@@ -1735,6 +1744,7 @@ mod ownership_tests {
                 status: None,
                 auto_download: false,
                 auto_download_mode: AutoDownloadMode::None,
+                monitor_from: None,
                 quality_profile_id: None,
                 path: None,
             },

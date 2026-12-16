@@ -373,6 +373,85 @@ fn only_http_and_https_feeds_can_be_fetched() {
     assert!(feed_url_problem("magnet:?xt=urn:btih:abc").is_some());
     assert!(feed_url_problem("nonsense").is_some());
     assert!(feed_url_problem("").is_some());
+    assert!(feed_url_problem("https://user:pw@example.com/rss").is_some());
+}
+
+// ---------------------------------------------------------------------------
+// Fetching under the indexer destination policy (local test servers only)
+// ---------------------------------------------------------------------------
+
+const TEST_FEED: &str = r#"<?xml version="1.0"?><rss version="2.0"><channel><title>t</title>
+<item><title>Some.Show.S01E01.720p</title><link>http://feed.test/1.torrent</link>
+<guid>1</guid></item></channel></rss>"#;
+
+async fn serve_feed(router: axum::Router) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    (address, handle)
+}
+
+fn found(location: String) -> impl axum::response::IntoResponse {
+    (
+        axum::http::StatusCode::FOUND,
+        [(axum::http::header::LOCATION, location)],
+    )
+}
+
+#[tokio::test]
+async fn a_feed_on_the_lan_is_read_but_cannot_redirect_to_another_local_service() {
+    use axum::routing::get;
+    let other = axum::Router::new().route("/internal", get(|| async { TEST_FEED }));
+    let (other_address, other_server) = serve_feed(other).await;
+    let target = format!("http://{other_address}/internal");
+    let feed = axum::Router::new()
+        .route("/rss", get(|| async { TEST_FEED }))
+        .route("/moved", get(|| async { found("/rss".to_string()) }))
+        .route(
+            "/away",
+            get(move || {
+                let target = target.clone();
+                async move { found(target) }
+            }),
+        );
+    let (feed_address, feed_server) = serve_feed(feed).await;
+
+    // The feed's own host is its site: a self-hosted feed on loopback/LAN is read, also after a
+    // redirect on the same host.
+    let items = fetch_feed(&format!("http://{feed_address}/moved?passkey=topsecret"))
+        .await
+        .expect("the configured feed host is reachable");
+    assert_eq!(items.len(), 1);
+
+    // A redirect to a different local service is refused, and the failure names neither the
+    // passkey nor the address.
+    let site = format!("http://localhost:{}", feed_address.port());
+    let failure = fetch_feed(&format!("{site}/away?passkey=topsecret"))
+        .await
+        .expect_err("another local service must not be reached");
+    assert!(failure.message.contains("refused"), "{}", failure.message);
+    assert!(
+        !failure.message.contains("topsecret"),
+        "{}",
+        failure.message
+    );
+    assert!(
+        !failure.message.contains("127.0.0.1"),
+        "{}",
+        failure.message
+    );
+    feed_server.abort();
+    other_server.abort();
+}
+
+#[tokio::test]
+async fn a_feed_address_with_embedded_credentials_is_not_fetched() {
+    let failure = fetch_feed("http://user:secretpw@127.0.0.1:9/rss")
+        .await
+        .expect_err("credentials in the address are refused");
+    assert!(!failure.message.contains("secretpw"), "{}", failure.message);
 }
 
 // ---------------------------------------------------------------------------

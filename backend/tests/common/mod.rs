@@ -13,6 +13,7 @@
 
 pub mod mock_indexer;
 pub mod playback;
+pub mod sim_share;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -104,6 +105,11 @@ pub struct TestAppOptions {
     pub torrent_seed_ratio_limit: f64,
     pub torrent_seed_time_minutes: i64,
     pub torrent_remove_after_import: bool,
+    /// Optional controllable UTC clock for `AutoDownloadService` (defaults to system clock).
+    pub auto_download_clock: Option<librarian::jobs::auto_recovery::Clock>,
+    /// The sources credential key (base64). A fresh random key when `None`; a test that seals
+    /// something with the server's key (restore verification) passes a known synthetic one.
+    pub credential_key: Option<String>,
 }
 
 impl Default for TestAppOptions {
@@ -122,6 +128,8 @@ impl Default for TestAppOptions {
             torrent_seed_ratio_limit: 0.0,
             torrent_seed_time_minutes: 0,
             torrent_remove_after_import: false,
+            auto_download_clock: None,
+            credential_key: None,
         }
     }
 }
@@ -138,6 +146,7 @@ pub struct TestApp {
     pub db: Database,
     pub config: Arc<Config>,
     pub root: PathBuf,
+    credential_key: String,
     _temp: tempfile::TempDir,
     shutdown: Option<oneshot::Sender<()>>,
     server: Option<tokio::task::JoinHandle<()>>,
@@ -149,6 +158,33 @@ impl TestApp {
     }
 
     pub async fn start_with(options: TestAppOptions) -> Self {
+        let temp = tempfile::tempdir().expect("test temp dir");
+        let credential_key = options
+            .credential_key
+            .clone()
+            .unwrap_or_else(CredentialEncryption::generate_key);
+        Self::start_in_temp(temp, credential_key, options).await
+    }
+
+    /// Stop this server cleanly and start a fresh stack against the same database, library,
+    /// downloads, session folder, and credential encryption key — modelling a real restart.
+    pub async fn restart(mut self, options: TestAppOptions) -> Self {
+        self.stop().await;
+        let credential_key = self.credential_key.clone();
+        // Take ownership of the TempDir out of `self` by replacing it with a dummy one.
+        let temp = std::mem::replace(
+            &mut self._temp,
+            tempfile::tempdir().expect("placeholder temp dir"),
+        );
+        drop(self);
+        Self::start_in_temp(temp, credential_key, options).await
+    }
+
+    async fn start_in_temp(
+        temp: tempfile::TempDir,
+        credential_key: String,
+        options: TestAppOptions,
+    ) -> Self {
         init_tracing();
         // Check assignment, not just bindability: ip_nonlocal_bind can otherwise
         // allow a foreign address. Keep the LAN listener reserved through startup.
@@ -173,7 +209,6 @@ impl TestApp {
         } else {
             None
         };
-        let temp = tempfile::tempdir().expect("test temp dir");
         let root = temp.path().to_path_buf();
         for sub in [
             "data",
@@ -207,6 +242,8 @@ impl TestApp {
             downloads_path: path_string(&root.join("downloads")),
             cache_path: path_string(&root.join("cache")),
             ffmpeg_path: None,
+            transcode_hw_accel: None,
+            transcode_hw_device: None,
             session_path: path_string(&root.join("session")),
             storage_backend: "local".to_string(),
             storage_path: path_string(&root.join("storage")),
@@ -224,6 +261,7 @@ impl TestApp {
             cors_origins,
             secure_cookies: options.secure_cookies,
             trusted_proxies: Vec::new(),
+            indexer_trusted_networks: Vec::new(),
         });
 
         let mut builder = ServicesManager::builder()
@@ -247,9 +285,7 @@ impl TestApp {
             .add_service(BackupServiceConfig {
                 repository_path: root.join("backups"),
             })
-            .add_service(SourcesServiceConfig::with_key(
-                CredentialEncryption::generate_key(),
-            ))
+            .add_service(SourcesServiceConfig::with_key(credential_key.clone()))
             .add_service(LibraryScanServiceConfig::default());
 
         // The auto-download service declares a hard dependency on the torrent
@@ -288,14 +324,19 @@ impl TestApp {
             });
         }
         if options.with_auto_download {
+            let clock = options.auto_download_clock.clone().unwrap_or_default();
             builder = builder.add_service(if options.fast_auto_download {
                 AutoDownloadServiceConfig {
                     tick_seconds: 1,
                     startup_delay_seconds: 0,
+                    clock,
                     ..Default::default()
                 }
             } else {
-                AutoDownloadServiceConfig::default()
+                AutoDownloadServiceConfig {
+                    clock,
+                    ..Default::default()
+                }
             });
         }
         if options.with_transcode {
@@ -310,7 +351,11 @@ impl TestApp {
         }
         if options.with_cast {
             builder = builder.add_service(CastServiceConfig {
-                media_base_url: origin.clone(),
+                media_origin: librarian::services::cast::media_origin::MediaOriginConfig {
+                    advertised_media_url: Some(origin.clone()),
+                    listen_host: config.host.clone(),
+                    port,
+                },
                 auto_discovery: false,
                 discovery_interval_secs: config.cast_discovery_interval_secs,
                 discovery_timeout_ms: config.cast_discovery_timeout_ms,
@@ -379,6 +424,7 @@ impl TestApp {
             db,
             config,
             root,
+            credential_key,
             _temp: temp,
             shutdown: Some(shutdown_tx),
             server: Some(server),
@@ -396,6 +442,21 @@ impl TestApp {
     pub async fn admin_client(&self) -> GqlClient {
         let mut client = self.client();
         client.register_admin("admin", "admin@example.test").await;
+        client
+    }
+
+    /// Sign in as the previously registered fixture admin (e.g. after [`TestApp::restart`]).
+    pub async fn login_admin(&self) -> GqlClient {
+        let mut client = self.client();
+        let response = client.login("admin", DEFAULT_PASSWORD).await;
+        assert!(
+            response.errors().is_empty() && response.data()["login"]["success"] == true,
+            "admin login after restart failed: {:?}",
+            response.body
+        );
+        client.user_id = response.data()["login"]["user"]["id"]
+            .as_str()
+            .map(str::to_string);
         client
     }
 
@@ -967,4 +1028,27 @@ where
         // generic "thread panicked" wrapper.
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+/// Turn automatic downloads on the only way the server allows: review the scope, then confirm it
+/// (design.md Q177). Writing `auto_download.enabled` directly is refused.
+pub async fn enable_auto_download(admin: &mut GqlClient) {
+    let scope = admin
+        .query("query S { automaticDownloadScope { token } }", json!({}))
+        .await;
+    let token = scope["automaticDownloadScope"]["token"]
+        .as_str()
+        .expect("scope token")
+        .to_string();
+    let result = admin
+        .query(
+            "mutation C($input: ConfirmAutomaticDownloadScopeInput!) { \
+             confirmAutomaticDownloadScope(input: $input) { success error } }",
+            json!({ "input": { "token": token, "enable": true } }),
+        )
+        .await;
+    assert_eq!(
+        result["confirmAutomaticDownloadScope"]["success"], true,
+        "{result}"
+    );
 }

@@ -8,6 +8,7 @@ import { EntityLibraryScanIssueUpdateDocument, RetryScanIssueDocument, TrashDupl
 import { ENTITY_KINDS, type EntityKindName } from "@/lib/entities/kinds";
 import { linkedItem, mediaFileRef } from "@/lib/entities/linked";
 
+import { requestVerification } from "@/features/auth/protectedAction";
 import { runSelectionAction } from "@/lib/actions/runSelectionAction";
 
 import type { IssueRow } from "./useScans";
@@ -59,15 +60,20 @@ export function useScanIssueActions(onChanged: () => void, isAdmin: boolean): Ac
         {
           id: "keep-best", label: (rows) => plural(rows, "Keep the better copy", "Keep the better copy of {n}"), icon: IconCheck, group: "manage", priority: 0, bulk: true,
           visible: (rows) => rows.every((row) => open(row) && row.issueCode === "BYTE_IDENTICAL_DUPLICATE"),
-          confirm: (rows) => ({ title: plural(rows, "Keep the better copy?", "Keep the better copy of {n} duplicates?"), body: "For each pair, the copy a title plays stays and the other moves to the library's .librarian-trash folder, where it can be restored. Pairs where both copies are played are left for you.", confirmLabel: "Keep better copies", tone: "warning" }),
-          run: (rows) => runSelectionAction(rows, "Keep the better copy", (row) => row.mediaFile?.path.split("/").pop() ?? row.issueCode, async (row) => check((await trash({ variables: { issueId: row.id, keep: "best" } })).data?.trashDuplicateScanIssue, "Could not settle the duplicate"), onChanged),
+          // The verification dialog is the one confirmation (design.md Q168).
+          run: async (rows) => {
+            const verification = await requestVerification({ action: "TRASH_DUPLICATE", targetIds: rows.map((row) => row.id), title: plural(rows, "Keep the better copy?", "Keep the better copy of {n} duplicates?"), body: "For each pair, the copy a title plays stays and the other moves to the library's .librarian-trash folder. Pairs where both copies are played are left for you.", confirmLabel: "Keep better copies" });
+            return runSelectionAction(rows, "Keep the better copy", (row) => row.mediaFile?.path.split("/").pop() ?? row.issueCode, async (row) => check((await trash({ variables: { issueId: row.id, keep: "best", verification } })).data?.trashDuplicateScanIssue, "Could not settle the duplicate"), onChanged);
+          },
           successMessage: (rows) => plural(rows, "Kept the better copy", "Kept the better copy of {n} duplicates"),
         },
         {
           id: "trash-duplicate", label: (rows) => plural(rows, "Move duplicate to trash", "Move {n} duplicates to trash"), icon: IconTrash, group: "danger", priority: 1, bulk: true,
           visible: (rows) => rows.every((row) => open(row) && row.issueCode === "BYTE_IDENTICAL_DUPLICATE"),
-          confirm: (rows) => ({ title: plural(rows, "Move the duplicate copy to the trash?", "Move {n} duplicate copies to the trash?"), body: "Only the duplicate moves, into the library's .librarian-trash folder where it can be restored. The copy the library uses stays where it is.", confirmLabel: "Move to trash", tone: "warning" }),
-          run: (rows) => runSelectionAction(rows, "Trash duplicates", (row) => row.issueCode, async (row) => check((await trash({ variables: { issueId: row.id } })).data?.trashDuplicateScanIssue, "Could not move the duplicate"), onChanged),
+          run: async (rows) => {
+            const verification = await requestVerification({ action: "TRASH_DUPLICATE", targetIds: rows.map((row) => row.id), title: plural(rows, "Move the duplicate copy to the trash?", "Move {n} duplicate copies to the trash?"), body: "Only the duplicate moves, into the library's .librarian-trash folder. The copy the library uses stays where it is.", confirmLabel: "Move to trash" });
+            return runSelectionAction(rows, "Trash duplicates", (row) => row.issueCode, async (row) => check((await trash({ variables: { issueId: row.id, verification } })).data?.trashDuplicateScanIssue, "Could not move the duplicate"), onChanged);
+          },
           successMessage: (rows) => plural(rows, "Duplicate moved to trash", "Moved {n} duplicates to trash"),
         },
         {

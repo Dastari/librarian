@@ -6,6 +6,7 @@ use crate::services::graphql::auth::AuthExt;
 use crate::services::graphql::policy::AppFieldPolicy;
 use crate::services::library_scan::{MatchMethod, MatchRequest, MatchWantedPolicy};
 use crate::services::ollama::OllamaParsedHint;
+use crate::services::protected_actions::ProtectedAction;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
 #[graphql(name = "MatchMethod")]
@@ -423,8 +424,24 @@ impl LibraryScanMutations {
         &self,
         ctx: &Context<'_>,
         #[graphql(name = "libraryId")] library_id: String,
+        #[graphql(
+            name = "verification",
+            desc = "From `confirmProtectedAction` for `SETTLE_DUPLICATES` on this library."
+        )]
+        verification: Option<String>,
     ) -> async_graphql::Result<ScanIssueActionResult> {
         ctx.require_admin()?;
+        // Checked again now: more open duplicates than were confirmed needs a new verification.
+        let db = ctx.data::<crate::db::Database>()?;
+        let open = super::protected_actions::open_duplicate_count(db, &library_id).await?;
+        super::protected_actions::require_verification(
+            ctx,
+            ProtectedAction::SettleDuplicates,
+            &library_id,
+            Some(open),
+            verification.as_deref(),
+        )
+        .await?;
         let services = ctx.data_unchecked::<std::sync::Arc<crate::services::ServicesManager>>();
         let scan_service = services
             .get_library_scan()
@@ -459,6 +476,11 @@ impl LibraryScanMutations {
             desc = "`keeper` (the default) keeps the copy the scan chose, `duplicate` keeps this issue's file, `best` keeps whichever a title plays."
         )]
         keep: Option<String>,
+        #[graphql(
+            name = "verification",
+            desc = "From `confirmProtectedAction` for `TRASH_DUPLICATE` naming this issue."
+        )]
+        verification: Option<String>,
     ) -> async_graphql::Result<TrashDuplicateResult> {
         ctx.require_admin()?;
         let keep = match keep.as_deref() {
@@ -471,6 +493,21 @@ impl LibraryScanMutations {
                 )));
             }
         };
+        let db = ctx.data::<crate::db::Database>()?;
+        if !super::protected_actions::open_duplicate_issue(db, &issue_id).await? {
+            return Err(crate::services::graphql::error::public_error(
+                crate::services::graphql::error::CONFLICT_CODE,
+                "Duplicate issue not found or already settled",
+            ));
+        }
+        super::protected_actions::require_verification(
+            ctx,
+            ProtectedAction::TrashDuplicate,
+            &issue_id,
+            None,
+            verification.as_deref(),
+        )
+        .await?;
         let services = ctx.data_unchecked::<std::sync::Arc<crate::services::ServicesManager>>();
         let scan_service = services
             .get_library_scan()
@@ -666,15 +703,29 @@ impl LibraryScanMutations {
     }
 
     /// Delete a media file from disk as well as from the library. It cannot be undone, so it
-    /// takes an administrator, whoever owns the library.
+    /// takes an administrator, whoever owns the library, and a recent two-factor verification
+    /// of that administrator's session (design.md Q168).
     #[graphql(name = "deleteMediaFileFromDisk")]
     async fn delete_media_file_from_disk(
         &self,
         ctx: &Context<'_>,
         #[graphql(name = "mediaFileId")] media_file_id: String,
+        #[graphql(
+            name = "verification",
+            desc = "From `confirmProtectedAction` for `DELETE_MEDIA_FILE_FROM_DISK` naming this file."
+        )]
+        verification: Option<String>,
     ) -> async_graphql::Result<DeleteMediaFileFromDiskResult> {
         ctx.require_admin()?;
         authorized_media_file(ctx, &media_file_id).await?;
+        super::protected_actions::require_verification(
+            ctx,
+            ProtectedAction::DeleteMediaFileFromDisk,
+            &media_file_id,
+            None,
+            verification.as_deref(),
+        )
+        .await?;
         let services = ctx.data_unchecked::<std::sync::Arc<crate::services::ServicesManager>>();
         let scan_service = services
             .get_library_scan()

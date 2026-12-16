@@ -10,12 +10,15 @@ pub mod downloads_move;
 pub mod feeds;
 pub mod filesystem;
 pub mod library_scan;
+pub mod monitoring;
 pub mod network_servers;
 pub mod notifications;
+pub mod protected_actions;
 pub mod quality;
 pub mod recommendations;
 pub mod server_update;
 pub mod subtitles;
+pub mod usenet;
 
 pub use account::AccountMutations;
 pub use artwork::ArtworkMutations;
@@ -27,12 +30,15 @@ pub use downloads_move::{DownloadsMoveMutations, DownloadsMoveQueries};
 pub use feeds::FeedMutations;
 pub use filesystem::FilesystemMutations;
 pub use library_scan::LibraryScanMutations;
+pub use monitoring::MonitoringMutations;
 pub use network_servers::{ServerConnectionMutations, ServerConnectionQueries};
 pub use notifications::NotificationFeedMutations;
+pub use protected_actions::ProtectedActionMutations;
 pub use quality::QualityMutations;
 pub use recommendations::RecommendationMutations;
 pub use server_update::{ServerUpdateMutations, ServerUpdateQueries};
 pub use subtitles::SubtitleActionMutations;
+pub use usenet::UsenetMutations;
 
 #[cfg(test)]
 mod auth_session_tests;
@@ -42,6 +48,8 @@ pub mod maintenance;
 mod media_file_authorization_tests;
 #[cfg(test)]
 mod notification_tests;
+#[cfg(test)]
+mod protected_action_tests;
 pub use maintenance::MaintenanceMutations;
 
 /// The media file, if the caller may reach it through the generated row policy. Hand-written

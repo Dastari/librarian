@@ -7,7 +7,7 @@ import { Notice } from "glass-ux/notice";
 import { Slider } from "glass-ux/slider";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { makeAndModel, playbackBlocker, protocolLabel } from "@/features/casting/castDevice";
+import { castDeviceCapabilities, makeAndModel, playbackBlocker, protocolLabel } from "@/features/casting/castDevice";
 import { castDeviceGlyph } from "@/features/casting/CastDeviceIdentity";
 
 import { useSettingsConnection } from "@/features/settings/useSettingsConnection";
@@ -188,6 +188,7 @@ function CastDialog({ item, position, activationKey, onStarted, className, varia
   const ready = devices.rows.filter((row) => !deviceReason(row)).sort(byFavourite);
   const unavailable = devices.rows.filter((row) => deviceReason(row)).sort(byFavourite);
   const receiverName = (id: string | null | undefined) => devices.rows.find((receiver) => receiver.id === id)?.name ?? "Cast receiver";
+  const activeDevice = active ? devices.rows.find((receiver) => receiver.id === active.deviceId) : undefined;
   const problem = queryError ? `Could not load casting: ${errorMessage(queryError)}` : failure;
 
   return (
@@ -214,7 +215,7 @@ function CastDialog({ item, position, activationKey, onStarted, className, varia
             <section aria-label="Active casting sessions" className="flex flex-col gap-2">
               <h3 className="text-label-sm font-medium text-muted">Now casting</h3>
               {owned.length > 1 ? owned.map((row) => <ListRow key={row.id} title={receiverName(row.deviceId)} meta={row.playerState} selected={active?.id === row.id} aria-label={`Control ${receiverName(row.deviceId)}`} onClick={() => chooseSession(row.id)} disabled={Boolean(pending)} focusableWhenDisabled />) : null}
-              {active ? <SessionControls key={active.id} session={active} receiver={receiverName(active.deviceId)} pending={pending} run={run}
+              {active ? <SessionControls key={active.id} session={active} receiver={receiverName(active.deviceId)} device={activeDevice} pending={pending} run={run}
                 play={async () => { assertSuccess((await play({ variables: { sessionId: active.id } })).data?.castPlay, "Could not play on receiver"); }}
                 pause={async () => { assertSuccess((await pause({ variables: { sessionId: active.id } })).data?.castPause, "Could not pause receiver"); }}
                 seek={async (position) => { assertSuccess((await seek({ variables: { sessionId: active.id, position } })).data?.castSeek, "Could not seek receiver"); }}
@@ -238,7 +239,7 @@ function CastDialog({ item, position, activationKey, onStarted, className, varia
               onChoose={() => { if (!busy.current) { setDeviceId(row.id); setFailure(undefined); retry.current = undefined; } }} />)}
             {!devices.loading && !devices.error && !ready.length ? (
               <p className="text-body-sm text-muted">
-                {devices.rows.length ? "None of the receivers found can play from Librarian yet." : "No receivers found."} Librarian casts to Google Cast receivers (a Chromecast, a Google TV, or a TV with Chromecast built in) on the server's own network.
+                {devices.rows.length ? "None of the receivers found can play from Librarian yet." : "No receivers found."} Librarian casts to Google Cast receivers and supported DLNA renderers on the server's own network.
               </p>
             ) : null}
             {unavailable.length ? (
@@ -264,6 +265,7 @@ function CastDialog({ item, position, activationKey, onStarted, className, varia
 interface SessionControlsProps {
   session: CastSessionFieldsFragment;
   receiver: string;
+  device?: CastDeviceFieldsFragment;
   pending?: string;
   run: (label: string, action: () => Promise<void>) => Promise<void>;
   play: () => Promise<void>;
@@ -276,13 +278,16 @@ interface SessionControlsProps {
 
 const STATE_LABEL: Record<string, string> = { PLAYING: "Playing", PAUSED: "Paused", BUFFERING: "Buffering", IDLE: "Idle", LOADING: "Loading" };
 
-function SessionControls({ session, receiver, pending, run, play, pause, seek, volume, mute, stop }: SessionControlsProps) {
+function SessionControls({ session, receiver, device, pending, run, play, pause, seek, volume, mute, stop }: SessionControlsProps) {
   const [seekDraft, setSeekDraft] = useState<number>();
   const [volumeDraft, setVolumeDraft] = useState<number>();
   const state = session.playerState.toUpperCase();
   const playing = state === "PLAYING";
   const duration = typeof session.duration === "number" && Number.isFinite(session.duration) && session.duration > 0 ? session.duration : 0;
+  const capabilities = device ? castDeviceCapabilities(device) : undefined;
   const reason = pending ? "Wait for the current cast command." : undefined;
+  const volumeDisabled = Boolean(pending) || capabilities?.canVolume === false;
+  const muteReason = reason ?? (capabilities?.canMute === false ? capabilities.volumeBlocker : undefined);
   return <div role="group" aria-label="Receiver playback" className="flex flex-col gap-3 rounded-card bg-surface-secondary p-4">
     <div className="flex items-baseline justify-between gap-3">
       <p className="truncate text-title-sm text-foreground">{receiver}</p>
@@ -299,12 +304,15 @@ function SessionControls({ session, receiver, pending, run, play, pause, seek, v
     </div>
     <div className="flex items-center gap-2">
       <Button shape="circle" variant="primary" tooltip={playing ? "Pause" : "Play"} aria-label={playing ? "Pause" : "Play"} disabledReason={reason} onClick={() => void run(playing ? "Pause" : "Play", playing ? pause : play)} icon={playing ? <IconPause /> : <IconPlay />} />
-      <Button shape="circle" variant="ghost" tooltip={session.isMuted ? "Unmute" : "Mute"} aria-label={session.isMuted ? "Unmute" : "Mute"} disabledReason={reason} onClick={() => void run(session.isMuted ? "Unmute" : "Mute", mute)} icon={session.isMuted ? <IconVolumeOff /> : <IconVolume />} />
+      <Button shape="circle" variant="ghost" tooltip={session.isMuted ? "Unmute" : "Mute"} aria-label={session.isMuted ? "Unmute" : "Mute"} disabledReason={muteReason} onClick={() => void run(session.isMuted ? "Unmute" : "Mute", mute)} icon={session.isMuted ? <IconVolumeOff /> : <IconVolume />} />
       <Slider className="min-w-0 flex-1" aria-label="Receiver volume" min={0} max={1} step={0.01} format={(value) => `${Math.round(value * 100)}%`}
-        value={volumeDraft ?? Math.max(0, Math.min(1, session.volume))}
-        onValueChange={(value) => { if (!pending && typeof value === "number") setVolumeDraft(value); }}
-        onValueCommitted={(value) => { if (!pending && typeof value === "number" && Number.isFinite(value)) void run("Set volume", async () => { try { await volume(value); } finally { setVolumeDraft(undefined); } }); }} />
+        value={volumeDraft ?? Math.max(0, Math.min(1, session.volume))} disabled={volumeDisabled}
+        onValueChange={(value) => { if (!volumeDisabled && typeof value === "number") setVolumeDraft(value); }}
+        onValueCommitted={(value) => { if (!volumeDisabled && typeof value === "number" && Number.isFinite(value)) void run("Set volume", async () => { try { await volume(value); } finally { setVolumeDraft(undefined); } }); }} />
       <Button variant="danger-soft" size="sm" tooltip="Stop casting" disabledReason={reason} onClick={() => void run("Stop casting", stop)}><IconStop /> Stop casting</Button>
     </div>
+    {capabilities?.canVolume === false && capabilities.volumeBlocker ? (
+      <p className="text-label-sm text-muted">{capabilities.volumeBlocker}</p>
+    ) : null}
   </div>;
 }

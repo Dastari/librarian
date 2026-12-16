@@ -41,10 +41,14 @@ pub struct UsenetDownload {
     #[filterable(type = "string")]
     pub nzb_hash: Option<String>,
 
+    /// The NZB, its address and the job folder are written only by the server's own grab: the
+    /// worker downloads, writes and later removes that folder (design.md Q172).
     #[graphql(name = "nzbUrl")]
+    #[graphql_orm(write_policy = "admin.write")]
     pub nzb_url: Option<String>,
 
     #[graphql(name = "nzbData")]
+    #[graphql_orm(write_policy = "admin.write")]
     pub nzb_data: Option<String>,
 
     #[graphql(name = "state")]
@@ -80,6 +84,7 @@ pub struct UsenetDownload {
     pub retry_count: i32,
 
     #[graphql(name = "downloadPath")]
+    #[graphql_orm(write_policy = "admin.write")]
     pub download_path: Option<String>,
 
     #[graphql(name = "libraryId")]
@@ -110,6 +115,38 @@ pub struct UsenetDownload {
     #[graphql(name = "indexerId")]
     #[filterable(type = "string")]
     pub indexer_id: Option<String>,
+
+    /// Parent show of a season-pack grab, set with `season` (design.md Q52, Q172).
+    #[graphql(name = "showId")]
+    #[filterable(type = "string")]
+    #[graphql_orm(write_policy = "owned.link")]
+    pub show_id: Option<String>,
+
+    #[graphql(name = "season")]
+    #[filterable(type = "number")]
+    pub season: Option<i32>,
+
+    /// Wanted track or chapter a grab was for. Set only by the server's own grab.
+    #[graphql(name = "trackId")]
+    #[filterable(type = "string")]
+    #[graphql_orm(write_policy = "admin.write")]
+    pub track_id: Option<String>,
+
+    #[graphql(name = "chapterId")]
+    #[filterable(type = "string")]
+    #[graphql_orm(write_policy = "admin.write")]
+    pub chapter_id: Option<String>,
+
+    /// Where the release came from: the indexer's details page or guid, with any credential in
+    /// it redacted. Provenance only; never fetched.
+    #[graphql(name = "sourceUrl")]
+    pub source_url: Option<String>,
+
+    /// The indexer's guid for the release, kept only when it carries no credential, so a
+    /// release that failed can be blocklisted.
+    #[graphql(name = "sourceGuid")]
+    #[filterable(type = "string")]
+    pub source_guid: Option<String>,
 
     #[graphql(name = "postProcessStatus")]
     #[filterable(type = "string")]

@@ -40,6 +40,9 @@ pub fn release_instant(date: Option<&str>, stamp: Option<&str>) -> Option<DateTi
         if let Ok(parsed) = DateTime::parse_from_rfc3339(value) {
             return Some(parsed.with_timezone(&Utc));
         }
+        if let Ok(parsed) = DateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%z") {
+            return Some(parsed.with_timezone(&Utc));
+        }
         if let Ok(parsed) = NaiveDate::parse_from_str(value, "%Y-%m-%d") {
             return parsed.and_hms_opt(0, 0, 0).map(|naive| naive.and_utc());
         }
@@ -653,6 +656,72 @@ mod tests {
         let undated = parse_release("Some.Movie.1080p.WEB-DL.x264-GRP");
         assert_eq!(wanted.mismatch(&undated, false), None);
         assert!(wanted.mismatch(&undated, true).is_some());
+    }
+
+    #[test]
+    fn air_stamps_honour_positive_negative_and_compact_timezone_offsets_across_utc_midnight() {
+        // US Eastern evening premiere: local air date is Nov 8, UTC air time is Nov 9 02:00.
+        let est = "2026-11-08T21:00:00-05:00";
+        assert_eq!(
+            release_instant(Some("2026-11-08"), Some(est)),
+            Some(at("2026-11-09T02:00:00Z"))
+        );
+        // Still Nov 8 23:30 UTC: not aired yet despite date-only being Nov 8.
+        assert_eq!(
+            classify_episode(
+                Some("2026-11-08"),
+                Some(est),
+                at("2026-11-08T23:30:00Z"),
+                &settings()
+            ),
+            Timing::NotYet {
+                searchable_at: at("2026-11-09T03:00:00Z")
+            }
+        );
+        // Inside grace (Nov 9 02:45 UTC): still not searchable.
+        assert_eq!(
+            classify_episode(
+                Some("2026-11-08"),
+                Some(est),
+                at("2026-11-09T02:45:00Z"),
+                &settings()
+            ),
+            Timing::NotYet {
+                searchable_at: at("2026-11-09T03:00:00Z")
+            }
+        );
+        // Past grace (Nov 9 03:00 UTC): Fresh.
+        assert_eq!(
+            classify_episode(
+                Some("2026-11-08"),
+                Some(est),
+                at("2026-11-09T03:00:00Z"),
+                &settings()
+            ),
+            Timing::Fresh
+        );
+
+        // Positive offset crossing UTC midnight backwards: Nov 9 00:30+11:00 is Nov 8 13:30Z.
+        let aedt = "2026-11-09T00:30:00+11:00";
+        assert_eq!(
+            release_instant(Some("2026-11-09"), Some(aedt)),
+            Some(at("2026-11-08T13:30:00Z"))
+        );
+        assert_eq!(
+            classify_episode(
+                Some("2026-11-09"),
+                Some(aedt),
+                at("2026-11-08T14:30:00Z"),
+                &settings()
+            ),
+            Timing::Fresh
+        );
+
+        // Compact offset without colon (`+0900`).
+        assert_eq!(
+            release_instant(None, Some("2026-11-09T11:00:00+0900")),
+            Some(at("2026-11-09T02:00:00Z"))
+        );
     }
 
     #[test]

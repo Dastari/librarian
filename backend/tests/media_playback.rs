@@ -582,7 +582,8 @@ fn real_media_delivery_enforces_scope_and_delivers_subtitles_and_selected_audio(
                 |data| data["mediaFile"]["analyzedAt"].is_string(),
             )
             .await;
-        for (index, codec, decision) in [(1, "aac", "remux"), (2, "ac3", "transcode")] {
+        // H.264 with an AC-3 selection copies the picture and converts only the audio (Q162).
+        for (index, codec, decision) in [(1, "aac", "remux"), (2, "ac3", "audio_transcode")] {
             let info: Value = get(
                 &http,
                 &app,

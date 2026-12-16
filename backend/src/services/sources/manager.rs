@@ -209,6 +209,20 @@ impl SourcesManager {
                     settings,
                 )?)
             }
+            "newznab" => {
+                let api_key = credentials.get("ApiKey").cloned().unwrap_or_default();
+
+                Arc::new(
+                    TorznabSource::new(
+                        source_id.to_string(),
+                        name.to_string(),
+                        site_url,
+                        &api_key,
+                        settings,
+                    )?
+                    .into_usenet(),
+                )
+            }
             _ => {
                 return Err(anyhow!("Unknown source definition: {}", definition_id));
             }
@@ -558,7 +572,7 @@ impl SourcesManager {
         tracing::debug!(
             source_id = %source_id,
             source_name = %source.name(),
-            link = %link,
+            target = %crate::services::http_client::sanitized_request_target(link),
             "Downloading via source '{}'",
             source.name()
         );

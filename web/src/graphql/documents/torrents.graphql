@@ -167,7 +167,7 @@ query DownloadCounts {
   downloading: torrents(where: { state: { inList: ["downloading", "checking", "initializing", "queued"] } }, page: { limit: 1, offset: 0 }) { pageInfo { totalCount } }
   seeding: torrents(where: { state: { eq: "seeding" } }, page: { limit: 1, offset: 0 }) { pageInfo { totalCount } }
   paused: torrents(where: { state: { eq: "paused" } }, page: { limit: 1, offset: 0 }) { pageInfo { totalCount } }
-  failed: torrents(where: { or: [{ state: { eq: "error" } }, { postProcessStatus: { eq: "failed" } }] }, page: { limit: 1, offset: 0 }) { pageInfo { totalCount } }
+  failed: torrents(where: { or: [{ state: { eq: "error" } }, { postProcessStatus: { inList: ["failed", "needs_review"] } }] }, page: { limit: 1, offset: 0 }) { pageInfo { totalCount } }
 }
 
 # Every file in a download and what became of it. Matching records one row per file it looked at,

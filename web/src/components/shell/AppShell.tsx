@@ -3,6 +3,7 @@ import { AppShell as GlassAppShell, ShellBrand } from "glass-ux/shell";
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 
 import { useDeviceCheckIn } from "@/features/devices/useDeviceCheckIn";
+import { ProtectedActionDialogHost } from "@/features/auth/ProtectedActionDialog";
 import { FileDialogHost } from "@/features/files/FileDetailDialog";
 import { useGlobalMediaKeys } from "@/features/player/mediaKeys";
 import { useNowPlayingShortcut } from "@/features/player/nowPlaying";
@@ -105,6 +106,7 @@ export function AppShell() {
         </div>
       </GlassAppShell>
       <FileDialogHost />
+      <ProtectedActionDialogHost />
     </div>
   );
 }

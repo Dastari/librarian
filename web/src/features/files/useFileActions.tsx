@@ -15,6 +15,7 @@ import {
   type LinkedMediaFileFragment,
   type MediaFileFieldsFragment,
 } from "@/graphql/generated/graphql";
+import { requestVerification } from "@/features/auth/protectedAction";
 import { runSelectionAction } from "@/lib/actions/runSelectionAction";
 import { useIsAdmin } from "@/lib/auth/useSession";
 import { fileName, linkedItem } from "@/lib/entities/linked";
@@ -110,18 +111,22 @@ export function useFileActions(onChanged?: () => void, { inDialog = false }: { i
         },
         {
           id: "delete", label: (rows: readonly FileEntity[]) => rows.length === 1 ? "Delete file" : `Delete ${rows.length} files`, icon: IconTrash, group: "danger" as const, bulk: true,
-          confirm: (rows: readonly FileEntity[]) => ({
-            title: rows.length === 1 ? `Delete ${fileName(rows[0]!.path)} from disk?` : `Delete ${rows.length} files from disk?`,
-            body: `Permanently deletes ${rows.length === 1 ? "the file" : "these files"} from disk and removes ${rows.length === 1 ? "it" : "them"} from the library. This can't be undone.`,
-            confirmLabel: rows.length === 1 ? "Delete file" : `Delete ${rows.length} files`,
-            tone: "danger" as const,
-          }),
-          run: (rows: readonly FileEntity[]) => run(rows, "Delete", async (row) => {
-            const { data } = await deleteFile({ variables: { mediaFileId: row.id } });
-            const ok = Boolean(data?.deleteMediaFileFromDisk.success);
-            if (ok) closeFileDialog();
-            return { ok, message: data?.deleteMediaFileFromDisk.reason };
-          }), successMessage: (rows: readonly FileEntity[]) => rows.length === 1 ? "File deleted" : "Files deleted",
+          // The verification dialog is this action's one confirmation (design.md Q168).
+          run: async (rows: readonly FileEntity[]) => {
+            const verification = await requestVerification({
+              action: "DELETE_MEDIA_FILE_FROM_DISK",
+              targetIds: rows.map((row) => row.id),
+              title: rows.length === 1 ? `Delete ${fileName(rows[0]!.path)} from disk?` : `Delete ${rows.length} files from disk?`,
+              body: `Permanently deletes ${rows.length === 1 ? "the file" : "these files"} from disk and removes ${rows.length === 1 ? "it" : "them"} from the library.`,
+              confirmLabel: rows.length === 1 ? "Delete file" : `Delete ${rows.length} files`,
+            });
+            return run(rows, "Delete", async (row) => {
+              const { data } = await deleteFile({ variables: { mediaFileId: row.id, verification } });
+              const ok = Boolean(data?.deleteMediaFileFromDisk.success);
+              if (ok) closeFileDialog();
+              return { ok, message: data?.deleteMediaFileFromDisk.reason };
+            });
+          }, successMessage: (rows: readonly FileEntity[]) => rows.length === 1 ? "File deleted" : "Files deleted",
         },
       ] : []),
     ]);

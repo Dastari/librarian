@@ -1,0 +1,41 @@
+# Recent two-factor proof for high-impact media actions (design.md Q168): begin, confirm with a
+# code and the affected count, then pass `verification` to the action; or cancel.
+
+mutation BeginProtectedAction($input: BeginProtectedActionInput!) {
+  beginProtectedAction(input: $input) {
+    success
+    error
+    challengeToken
+    action
+    targetCount
+    affectedCount
+    recoverable
+    expiresIn
+  }
+}
+
+mutation ConfirmProtectedAction($input: ConfirmProtectedActionInput!) {
+  confirmProtectedAction(input: $input) {
+    success
+    error
+    verification
+    affectedCount
+    expiresIn
+  }
+}
+
+mutation CancelProtectedAction($input: CancelProtectedActionInput!) {
+  cancelProtectedAction(input: $input) {
+    success
+    cancelled
+  }
+}
+
+# Turning on a library's unattended duplicate settling needs a verification for
+# ENABLE_AUTO_RESOLVE_DUPLICATES; generic library updates can only keep it or turn it off.
+mutation EnableLibraryAutoResolveDuplicates($libraryId: String!, $verification: String) {
+  enableLibraryAutoResolveDuplicates(libraryId: $libraryId, verification: $verification) {
+    id
+    autoResolveDuplicates
+  }
+}

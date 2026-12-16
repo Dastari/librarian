@@ -1,6 +1,6 @@
 import { IconArrowUpCircle } from "@tabler/icons-react";
 import { Outlet, useRouterState } from "@tanstack/react-router";
-import { IconCast, IconChartLine, IconCloudDownload, IconDatabase, IconFileText, IconFolder, IconGlobe, IconInfo, IconLayers, IconPlug, IconSliders, IconTag, IconUsers } from "glass-ux/icons";
+import { IconActivity, IconCast, IconChartLine, IconCloudDownload, IconDatabase, IconFileText, IconFolder, IconGlobe, IconInfo, IconLayers, IconPlug, IconSliders, IconTag, IconUsers } from "glass-ux/icons";
 
 import { PageScroller } from "@/components/shell/PageScroller";
 import { PageHeader, SideTabs, type TabItem } from "@/components/ui";
@@ -22,6 +22,7 @@ const SECTIONS: Array<TabItem & { adminOnly?: boolean }> = [
   { key: "casting", label: "Casting", href: "/settings/casting", icon: IconCast },
   { key: "users", label: "Users", href: "/settings/users", icon: IconUsers, adminOnly: true },
   { key: "statistics", label: "Statistics", href: "/settings/statistics", icon: IconChartLine, adminOnly: true },
+  { key: "health", label: "Health", href: "/settings/health", icon: IconActivity, adminOnly: true },
   { key: "backup", label: "Backup", href: "/settings/backup", icon: IconDatabase, adminOnly: true },
   { key: "logs", label: "Logs", href: "/settings/logs", icon: IconFileText, adminOnly: true },
   { key: "updates", label: "Updates", href: "/settings/updates", icon: IconArrowUpCircle, adminOnly: true },

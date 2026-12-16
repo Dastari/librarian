@@ -1,0 +1,19 @@
+# Whether a request can really be downloaded, and what to fix if not (design.md Q171).
+query AcquisitionReadiness($input: AcquisitionReadinessInput) {
+  acquisitionReadiness(input: $input) {
+    ready
+    schedulerEnabled
+    usableSources
+    watchedFeeds
+    qualityProfile
+    suggestedDownloadDir
+    checks {
+      area
+      level
+      title
+      detail
+      fixPath
+      fixLabel
+    }
+  }
+}

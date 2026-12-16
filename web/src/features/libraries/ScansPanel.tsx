@@ -14,7 +14,8 @@ import { TableBulkActions } from "@/components/ui/TableBulkActions";
 import { useTableSelection } from "@/hooks/useTableSelection";
 import { EntityChip } from "@/components/entities/EntityChip";
 import { refCellEntity } from "@/lib/entities/resolver";
-import { Button, ConfirmDialog, Dialog } from "@/components/ui";
+import { Button, Dialog } from "@/components/ui";
+import { requestVerification, VerificationCancelled } from "@/features/auth/protectedAction";
 import { SettleDuplicateScanIssuesDocument } from "@/graphql/generated/graphql";
 import { usePrintMode } from "@/hooks/usePrintMode";
 import { tableUrlFilters, useTableUrlState } from "@/hooks/useTableUrlState";
@@ -23,6 +24,7 @@ import { ENTITY_KINDS, type EntityKindName } from "@/lib/entities/kinds";
 import { linkedItem, mediaFileRef } from "@/lib/entities/linked";
 import { issueLabel, scanDuration, scanRunStatus, scanSeverity, scanStage, SCAN_RUN_STATUSES, SCAN_SEVERITIES, SCAN_STAGES } from "@/lib/entities/scan";
 import { formatDateTime, parseTimestamp } from "@/lib/format";
+import { errorMessage } from "@/lib/graphql/errors";
 
 import { ScanIssueDetail } from "./scans/ScanIssueDetail";
 import { ScanRunDetail } from "./scans/ScanRunDetail";
@@ -34,7 +36,7 @@ type IssueView = (typeof ISSUE_VIEWS)[number]["value"];
 /** Issue codes the scanner writes (library_scan.rs); the filter lists them by name. */
 const ISSUE_CODES = [
   "BYTE_IDENTICAL_DUPLICATE", "DUPLICATE_HASH_FAILED", "NOT_ANALYZED", "FFPROBE_UNAVAILABLE", "FFPROBE_TIMEOUT", "FFPROBE_MALFORMED_OUTPUT", "FFPROBE_OUTPUT_TOO_LARGE",
-  "MEDIA_UNSUPPORTED_OR_CORRUPT", "MEDIA_PERMISSION_DENIED", "ANALYSIS_QUEUE_FAILED", "ANALYSIS_SETTLE_TIMEOUT", "ANALYSIS_INTERNAL_ERROR", "MATCH_PIPELINE_FAILED",
+  "MEDIA_UNSUPPORTED_OR_CORRUPT", "MEDIA_PERMISSION_DENIED", "ANALYSIS_QUEUE_FAILED", "ANALYSIS_SETTLE_TIMEOUT", "ANALYSIS_INTERNAL_ERROR", "MATCH_PIPELINE_FAILED", "MATCH_AMBIGUOUS", "MATCH_LOW_CONFIDENCE",
   "PROVIDER_REQUEST_FAILED", "TMDB_NOT_CONFIGURED", "FILE_DISCOVERY_ERROR", "LIBRARY_ROOT_UNAVAILABLE", "QUEUE_UNAVAILABLE", "SCAN_FAILED", "SCAN_CANCELLED",
 ];
 const IssueGlyph = ENTITY_KINDS.scanIssue.icon;
@@ -281,28 +283,28 @@ export function ScansPanel({ libraryId, section, scanRunId, onScanRunChange, onS
   );
 }
 
-/** Every open duplicate in the library at once: keep the copy each title plays. */
+/**
+ * Every open duplicate in the library at once: keep the copy each title plays. The verification
+ * dialog is the one confirmation; it shows how many duplicates this settles (design.md Q168).
+ */
 function SettleDuplicates({ libraryId, onDone }: { libraryId: string; onDone: () => void }) {
   const [settle, { loading }] = useMutation(SettleDuplicateScanIssuesDocument);
-  const [asking, setAsking] = useState(false);
-  return (
-    <>
-      <Button size="sm" variant="secondary" isPending={loading} onPress={() => setAsking(true)}>Keep better copies</Button>
-      <ConfirmDialog
-        isOpen={asking}
-        onOpenChange={setAsking}
-        title="Settle every duplicate in this library?"
-        confirmLabel="Keep better copies"
-        onConfirm={async () => {
-          const result = (await settle({ variables: { libraryId } })).data?.settleDuplicateScanIssues;
-          if (!result?.success) throw new Error(result?.message ?? "Could not settle the duplicates");
-          toast.success(result.message);
-          setAsking(false);
-          onDone();
-        }}
-      >
-        <p className="text-body-sm text-muted">For each identical pair, the copy a title plays stays and the other moves to the library&apos;s .librarian-trash folder, where it can be restored. Pairs where both copies are played are left for you to choose.</p>
-      </ConfirmDialog>
-    </>
-  );
+  const run = async () => {
+    try {
+      const verification = await requestVerification({
+        action: "SETTLE_DUPLICATES",
+        targetIds: [libraryId],
+        title: "Settle every duplicate in this library?",
+        body: "For each identical pair, the copy a title plays stays and the other moves to the library's .librarian-trash folder. Pairs where both copies are played are left for you to choose.",
+        confirmLabel: "Keep better copies",
+      });
+      const result = (await settle({ variables: { libraryId, verification } })).data?.settleDuplicateScanIssues;
+      if (!result?.success) throw new Error(result?.message ?? "Could not settle the duplicates");
+      toast.success(result.message);
+      onDone();
+    } catch (error) {
+      if (!(error instanceof VerificationCancelled)) toast.danger(errorMessage(error, "Could not settle the duplicates"));
+    }
+  };
+  return <Button size="sm" variant="secondary" isPending={loading} onPress={() => void run()}>Keep better copies</Button>;
 }

@@ -244,9 +244,10 @@ impl LibraryStorage {
             return target.copy_within(&src, &dst, mode).await;
         }
         let opened = self.for_path(&src).await?.open_read(&src).await?;
-        target
-            .put_from_reader(Box::new(opened.reader), &dst, mode)
-            .await
+        // Checked against the size the source reported: a share that drops mid-read fails the
+        // copy instead of placing a short file (issue #68).
+        let reader = super::LengthChecked::new(opened.reader, opened.meta.size);
+        target.put_from_reader(Box::new(reader), &dst, mode).await
     }
 
     /// Copy a file from any storage to a path on this machine (which must not exist yet).

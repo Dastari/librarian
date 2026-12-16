@@ -51,9 +51,9 @@ describe("NavRail", () => {
   });
 
   it("marks the current page and counts downloads", () => {
-    rail();
-    expect(screen.getByRole("link", { name: "Home" , current: "page" })).toBeInTheDocument();
-    expect(screen.getByText("3")).toBeInTheDocument();
+    const nav = rail();
+    expect(screen.getByRole("link", { name: "Home", current: "page" })).toBeInTheDocument();
+    expect(nav.querySelector('[data-overlay][data-count="3"]')).toBeInTheDocument();
   });
 
   it("keeps Settings at the foot, after the libraries", () => {

@@ -77,7 +77,11 @@ pub struct Library {
 
     /// After each scan, settle byte-identical duplicates by moving the copy no title plays to the
     /// library's recoverable trash. Pairs both played by titles are left for a person.
+    ///
+    /// Generic writes may keep it or turn it off; newly turning it on takes an administrator's
+    /// verification through `enableLibraryAutoResolveDuplicates` (design.md Q168).
     #[graphql(name = "autoResolveDuplicates")]
+    #[graphql_orm(write_policy = "library.auto_resolve")]
     pub auto_resolve_duplicates: Option<bool>,
 
     #[graphql(name = "namingPattern")]

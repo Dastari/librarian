@@ -90,6 +90,8 @@ pub struct PendingSignIns {
 }
 
 const INVITE_TOKEN_HASH_PREFIX: &str = "sha256:";
+/// Hashes of secrets that are only valid together with their invite id (`<id>.<secret>`).
+const INVITE_SELECTOR_HASH_PREFIX: &str = "sha256:sel:";
 
 fn token_key(token: &str) -> String {
     hex::encode(Sha256::digest(token.trim().as_bytes()))
@@ -106,17 +108,50 @@ pub fn generate_invite_token() -> String {
     URL_SAFE_NO_PAD.encode(random_bytes::<32>())
 }
 
-/// Hash an invite token for persistence in `InviteToken.token`.
+/// How long an invite works when the administrator doesn't say.
+pub const DEFAULT_INVITE_TTL_DAYS: i32 = 7;
+
+/// The token handed out: the invite's id (a public selector, so redemption is one
+/// primary-key read) and the secret, whose hash alone is stored.
+pub fn compose_invite_token(invite_id: &str, secret: &str) -> String {
+    format!("{invite_id}.{secret}")
+}
+
+/// Split `<invite id>.<secret>`; `None` for older tokens without an id.
+pub fn split_invite_token(raw: &str) -> Option<(&str, &str)> {
+    let (invite_id, secret) = raw.trim().split_once('.')?;
+    (!invite_id.is_empty() && !secret.is_empty() && !secret.contains('.'))
+        .then_some((invite_id, secret))
+}
+
+/// Hash a whole older-style invite token (no id) for `InviteToken.token`.
 pub fn hash_invite_token(raw: &str) -> String {
     format!("{INVITE_TOKEN_HASH_PREFIX}{}", token_key(raw))
 }
 
-/// Check a submitted invite token against a persisted `InviteToken.token`.
-/// Empty stored values never match. Hashed tokens (`sha256:…`) compare by SHA-256;
-/// unprefixed legacy/test values compare directly.
+/// Hash the secret of a `<id>.<secret>` invite for `InviteToken.token`. Such a row matches
+/// only through its id ([`selector_invite_matches`]), never through the older-token scan.
+pub fn hash_invite_secret(secret: &str) -> String {
+    format!("{INVITE_SELECTOR_HASH_PREFIX}{}", token_key(secret))
+}
+
+/// Whether `secret` (from `<id>.<secret>`) belongs to the row found by that id.
+pub fn selector_invite_matches(stored: &str, secret: &str) -> bool {
+    let secret = secret.trim();
+    match stored.strip_prefix(INVITE_SELECTOR_HASH_PREFIX) {
+        Some(expected_hex) if !secret.is_empty() => {
+            constant_time_eq(expected_hex.as_bytes(), token_key(secret).as_bytes())
+        }
+        _ => false,
+    }
+}
+
+/// Check a submitted older-style invite token (no id) against a persisted
+/// `InviteToken.token`. Empty stored values and selector-bound rows never match. Hashed
+/// tokens (`sha256:…`) compare by SHA-256; unprefixed legacy/test values compare directly.
 pub fn invite_token_matches(stored: &str, raw: &str) -> bool {
     let raw = raw.trim();
-    if stored.is_empty() || raw.is_empty() {
+    if stored.is_empty() || raw.is_empty() || stored.starts_with(INVITE_SELECTOR_HASH_PREFIX) {
         return false;
     }
     if let Some(expected_hex) = stored.strip_prefix(INVITE_TOKEN_HASH_PREFIX) {
@@ -429,6 +464,32 @@ mod tests {
         assert!(consume_recovery_code(Some(&left_json), "user-1", "abcde-fghjk").is_none());
         // Salted with the account: another account's hashes never match.
         assert!(consume_recovery_code(Some(&stored), "user-2", "abcde-fghjk").is_none());
+    }
+
+    #[test]
+    fn invite_secrets_match_only_through_their_id() {
+        let secret = generate_invite_token();
+        let token = compose_invite_token("invite-1", &secret);
+        assert_eq!(
+            split_invite_token(&token),
+            Some(("invite-1", secret.as_str()))
+        );
+        assert_eq!(split_invite_token(&secret), None);
+        assert_eq!(split_invite_token("a.b.c"), None);
+        assert_eq!(split_invite_token(".secret"), None);
+        let stored = hash_invite_secret(&secret);
+        assert!(!stored.contains(&secret));
+        assert!(selector_invite_matches(&stored, &secret));
+        assert!(!selector_invite_matches(&stored, "other"));
+        assert!(!selector_invite_matches(&stored, ""));
+        // The secret alone, or the whole token, never matches through the older path.
+        assert!(!invite_token_matches(&stored, &secret));
+        assert!(!invite_token_matches(&stored, &token));
+        // Older rows still match their whole token, and never through a selector.
+        let older = hash_invite_token(&secret);
+        assert!(invite_token_matches(&older, &secret));
+        assert!(!selector_invite_matches(&older, &secret));
+        assert!(!invite_token_matches("", "x"));
     }
 
     #[test]

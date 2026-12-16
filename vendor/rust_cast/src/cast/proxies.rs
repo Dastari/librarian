@@ -63,6 +63,50 @@ pub mod media {
 
         #[serde(rename = "queueData", skip_serializing_if = "Option::is_none")]
         pub queue_data: Option<QueueData>,
+
+        #[serde(rename = "activeTrackIds", skip_serializing_if = "Option::is_none")]
+        pub active_track_ids: Option<Vec<u32>>,
+    }
+
+    /// https://developers.google.com/cast/docs/reference/web_sender/chrome.cast.media.Track
+    #[derive(Serialize, Deserialize, Debug, Clone)]
+    pub struct Track {
+        #[serde(rename = "trackId")]
+        pub track_id: u32,
+
+        #[serde(rename = "type")]
+        pub typ: String,
+
+        #[serde(rename = "subtype", skip_serializing_if = "Option::is_none")]
+        pub subtype: Option<String>,
+
+        #[serde(rename = "trackContentId", skip_serializing_if = "Option::is_none")]
+        pub track_content_id: Option<String>,
+
+        #[serde(rename = "trackContentType", skip_serializing_if = "Option::is_none")]
+        pub track_content_type: Option<String>,
+
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub name: Option<String>,
+
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub language: Option<String>,
+    }
+
+    /// `EDIT_TRACKS_INFO`: choose which tracks of the loaded media are active.
+    #[derive(Serialize, Debug)]
+    pub struct EditTracksInfoRequest {
+        #[serde(rename = "requestId")]
+        pub request_id: u32,
+
+        #[serde(rename = "mediaSessionId")]
+        pub media_session_id: i32,
+
+        #[serde(rename = "type")]
+        pub typ: String,
+
+        #[serde(rename = "activeTrackIds")]
+        pub active_track_ids: Vec<u32>,
     }
 
     /// https://developers.google.com/cast/docs/reference/web_sender/chrome.cast.media.QueueItem
@@ -185,6 +229,8 @@ pub mod media {
         pub metadata: Option<Metadata>,
         #[serde(skip_serializing_if = "Option::is_none")]
         pub duration: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        pub tracks: Option<Vec<Track>>,
     }
 
     #[derive(Serialize, Deserialize, Debug)]

@@ -17,6 +17,8 @@ use crate::services::auth::AuthService;
     table = "users",
     plural = "Users",
     default_sort = "username",
+    index = "username",
+    index = "email",
     read_policy = "member.read",
     write_policy = "member.write"
 )]

@@ -29,6 +29,7 @@ use crate::db::Database;
 use crate::graphql::entities::Torrent;
 use crate::services::graphql::AuthUser;
 use crate::services::graphql::LibrarianSchema;
+use crate::services::indexer_destination::{ReleaseFile, fetch_release_file};
 use crate::services::library_scan::IdentifyTrigger;
 use crate::services::library_scan::{LibraryScanService, SourceFileImport, SourceProcessSummary};
 use crate::services::manager::{Service, ServiceHealth};
@@ -75,8 +76,12 @@ struct TorrentRuntime {
     download_queue: Arc<Mutex<VecDeque<String>>>,
     /// Set when the configured download directory is unusable. Adds are
     /// refused (rather than silently written somewhere else) and `health`
-    /// reports degraded until it is fixed.
-    download_dir_error: Option<String>,
+    /// reports degraded until it is fixed. An add re-checks the folder first, so a folder that
+    /// was repaired (mounted, permissions fixed) is used again without a restart.
+    download_dir_error: RwLock<Option<String>>,
+    /// Set when the configured session folder was unusable at start and the client fell back to a
+    /// temporary one: torrents still download, but resume state does not survive a reboot.
+    session_dir_problem: Option<String>,
     cancel_token: CancellationToken,
     progress_handle: tokio::task::JoinHandle<()>,
     db_sync_handle: tokio::task::JoinHandle<()>,
@@ -88,6 +93,26 @@ struct TorrentRuntime {
 }
 
 impl TorrentRuntime {
+    /// The download folder's problem, if it still has one. A folder that was unusable at start is
+    /// probed again (create, write and remove a probe file), so one that has been repaired since
+    /// is accepted without restarting the client.
+    async fn recheck_download_dir(&self) -> Option<String> {
+        self.download_dir_error.read().as_ref()?;
+        match ensure_writable_dir(&self.config.download_dir).await {
+            Ok(()) => {
+                info!(
+                    service = "torrent",
+                    path = %self.config.download_dir.display(),
+                    "The torrent download folder '{}' is usable again",
+                    self.config.download_dir.display()
+                );
+                *self.download_dir_error.write() = None;
+                None
+            }
+            Err(_) => self.download_dir_error.read().clone(),
+        }
+    }
+
     async fn shutdown(self) {
         self.cancel_token.cancel();
         let _ = self.progress_handle.await;
@@ -113,6 +138,19 @@ pub struct TorrentService {
     add_lock: tokio::sync::Mutex<()>,
 }
 
+/// The running client's folders and what is wrong with them (`TorrentService::client_readiness`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientFolders {
+    /// Where new downloads go (a local path or an `smb://` folder).
+    pub download_dir: String,
+    /// Why new downloads cannot be accepted, when the folder was unusable at start and is still.
+    pub download_dir_problem: Option<String>,
+    /// The folder the client keeps its resume state in (the fallback when it had to use one).
+    pub session_dir: String,
+    /// Set when the configured session folder could not be used and a temporary one was.
+    pub session_dir_problem: Option<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TorrentAddMetadata {
     pub library_id: Option<String>,
@@ -133,6 +171,18 @@ pub struct TorrentAddMetadata {
     /// For a pack: the files that fill what is missing. Set when "Download only the missing files
     /// from packs" is on; the torrent then downloads just those (see `torrent::partial`).
     pub wanted_files: Option<crate::services::torrent::partial::WantedFiles>,
+    /// Where a web link came from (its source's configured site, or its RSS feed's address): the
+    /// one host the link may reach on the LAN, besides `LIBRARIAN_INDEXER_TRUSTED_NETWORKS`. Not
+    /// stored. `None` (a pasted link) allows public addresses and the trusted networks only.
+    pub link_site: Option<String>,
+}
+
+/// Whether librqbit takes `uri` as a magnet (it fetches anything else over HTTP itself).
+fn is_magnet_uri(uri: &str) -> bool {
+    let uri = uri.trim();
+    uri.get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("magnet:"))
+        || (uri.len() == 40 && uri.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 /// `created` means a new owned persisted record. Reusing a registered runtime identity
@@ -395,7 +445,30 @@ impl TorrentService {
     /// an `http(s)` link is fetched, in librqbit's list-only mode, which answers before any storage,
     /// handle or session entry exists. Nothing is downloaded or kept, and `timeout` bounds it. A
     /// torrent the session already has answers from its handle.
-    pub async fn read_metadata_only(&self, uri: &str, timeout: Duration) -> Result<bytes::Bytes> {
+    ///
+    /// A web link is fetched under the indexer destination policy, never by librqbit itself;
+    /// `link_site` is where it came from (see [`TorrentAddMetadata::link_site`]).
+    pub async fn read_metadata_only(
+        &self,
+        uri: &str,
+        timeout: Duration,
+        link_site: Option<&str>,
+    ) -> Result<bytes::Bytes> {
+        let redirected: String;
+        let uri = if is_magnet_uri(uri) {
+            uri
+        } else {
+            match tokio::time::timeout(timeout, fetch_release_file(uri, link_site))
+                .await
+                .context("Timed out fetching the torrent file")??
+            {
+                ReleaseFile::Torrent(bytes) => return Ok(bytes),
+                ReleaseFile::Magnet(magnet) => {
+                    redirected = magnet;
+                    redirected.as_str()
+                }
+            }
+        };
         let r = self
             .runtime()
             .await
@@ -424,6 +497,28 @@ impl TorrentService {
         actor: &AuthUser,
         metadata: TorrentAddMetadata,
     ) -> Result<TorrentAddOutcome> {
+        // librqbit would fetch a web link itself, following redirects anywhere with no destination
+        // checks. Fetch it here under the indexer policy and give librqbit the file (or the magnet
+        // the link redirected to). The link itself is not kept on the row: it can hold a passkey.
+        let redirected: String;
+        let add = match add {
+            TorrentAddRequest::Uri(uri) if !is_magnet_uri(uri) => {
+                match tokio::time::timeout(
+                    ADD_TORRENT_TIMEOUT,
+                    fetch_release_file(uri, metadata.link_site.as_deref()),
+                )
+                .await
+                .context("Timed out fetching the torrent file")??
+                {
+                    ReleaseFile::Torrent(bytes) => TorrentAddRequest::File(bytes.to_vec(), None),
+                    ReleaseFile::Magnet(magnet) => {
+                        redirected = magnet;
+                        TorrentAddRequest::Uri(redirected.as_str())
+                    }
+                }
+            }
+            other => other,
+        };
         let kept_magnet = match &add {
             TorrentAddRequest::File(_, magnet) => magnet.clone(),
             TorrentAddRequest::Uri(_) => None,
@@ -448,7 +543,7 @@ impl TorrentService {
             metadata.source_feed_id.as_deref(),
         )
         .await?;
-        if let Some(problem) = &r.download_dir_error {
+        if let Some(problem) = r.recheck_download_dir().await {
             anyhow::bail!("{problem}");
         }
         let download_dir = r.config.download_dir.to_string_lossy().into_owned();
@@ -927,6 +1022,25 @@ impl TorrentService {
         Ok(())
     }
 
+    /// What the running client knows about its own folders, for the readiness report. `None` when
+    /// the client has not started. Reads only: nothing is probed or written.
+    pub async fn client_readiness(&self) -> Option<ClientFolders> {
+        let runtime = self.runtime().await?;
+        Some(ClientFolders {
+            download_dir: runtime.config.download_dir.to_string_lossy().into_owned(),
+            download_dir_problem: runtime.download_dir_error.read().clone(),
+            session_dir: runtime.config.session_dir.to_string_lossy().into_owned(),
+            session_dir_problem: runtime.session_dir_problem.clone(),
+        })
+    }
+
+    /// Probe the download folder again if it was unusable, clearing the problem once it works.
+    /// Returns the problem that remains. Used before accepting a request, so a repaired folder is
+    /// used without a restart.
+    pub async fn recheck_download_dir(&self) -> Option<String> {
+        self.runtime().await?.recheck_download_dir().await
+    }
+
     /// The download folder the client was started with.
     pub async fn download_dir(&self) -> Option<PathBuf> {
         Some(self.runtime().await?.config.download_dir.clone())
@@ -1285,9 +1399,14 @@ impl Service for TorrentService {
         // The session directory only holds resume state, so falling back keeps
         // the service usable — but at ERROR level, because losing it silently
         // means torrents stop being restored across restarts.
+        let mut session_dir_problem = None;
         let effective_session_dir = match ensure_writable_dir(&config.session_dir).await {
             Ok(()) => config.session_dir.clone(),
             Err(e) => {
+                session_dir_problem = Some(format!(
+                    "The session folder '{}' is not usable ({e}), so a temporary folder is used and download progress will not survive a restart.",
+                    config.session_dir.display()
+                ));
                 let temp = std::env::temp_dir().join("librarian-session");
                 error!(
                     service = "torrent",
@@ -1446,7 +1565,10 @@ impl Service for TorrentService {
         // torrent that finished without being processed gets its Completed event now.
         let mut completed_hashes: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        match database::find_completed_torrents(&db).await {
+        match crate::graphql::entities::Torrent::query(db.pool())
+            .fetch_all()
+            .await
+        {
             Ok(rows) => completed_hashes.extend(
                 rows.into_iter()
                     .filter(|row| row.post_process_status.is_some())
@@ -1590,7 +1712,8 @@ impl Service for TorrentService {
             completed,
             processing,
             download_queue,
-            download_dir_error,
+            download_dir_error: RwLock::new(download_dir_error),
+            session_dir_problem,
             cancel_token,
             progress_handle,
             db_sync_handle,
@@ -1661,8 +1784,8 @@ impl Service for TorrentService {
                 "one or more torrent background workers exited unexpectedly",
             ));
         }
-        if let Some(ref problem) = runtime.download_dir_error {
-            return Ok(ServiceHealth::degraded(problem.clone()));
+        if let Some(problem) = runtime.download_dir_error.read().clone() {
+            return Ok(ServiceHealth::degraded(problem));
         }
         Ok(ServiceHealth::healthy())
     }
@@ -2582,6 +2705,18 @@ fn get_torrent_files_list(handle: &Arc<librqbit::ManagedTorrent>) -> Vec<Torrent
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_magnets_reach_librqbit_as_links() {
+        // Anything else librqbit would fetch over HTTP itself, with no destination policy.
+        assert!(is_magnet_uri("magnet:?xt=urn:btih:abc"));
+        assert!(is_magnet_uri("  MAGNET:?xt=urn:btih:abc"));
+        assert!(is_magnet_uri("0123456789abcdef0123456789abcdef01234567"));
+        assert!(!is_magnet_uri("http://127.0.0.1:9117/dl/x.torrent"));
+        assert!(!is_magnet_uri("https://indexer.example/a.torrent"));
+        assert!(!is_magnet_uri("file:///etc/passwd"));
+        assert!(!is_magnet_uri(""));
+    }
 
     // -------------------------------------------------------------------------
     // Concurrency limit (pause-on-max-concurrent + queue drain)

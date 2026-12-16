@@ -9,8 +9,17 @@ mod account;
 #[cfg(test)]
 #[path = "auth_account_tests.rs"]
 mod account_tests;
+#[cfg(test)]
+#[path = "auth_hardening_tests.rs"]
+mod hardening_tests;
+#[path = "auth_setup.rs"]
+mod setup;
+#[path = "auth_step_up.rs"]
+mod step_up;
 
 pub use account::{SignIn, SignInChallenge, TwoFactorEnrollment};
+pub use setup::{AdminRecovery, SETUP_MARKER_KEY, SetupState, recover_administrator};
+pub use step_up::{ProtectedActionChallenge, ProtectedActionProof};
 
 use std::sync::Arc;
 
@@ -23,7 +32,7 @@ use agql_auth::{
 use anyhow::{Result, anyhow};
 use async_graphql::SimpleObject;
 use async_trait::async_trait;
-use graphql_orm::graphql::filters::{DateFilter, IntFilter, StringFilter};
+use graphql_orm::graphql::filters::{BoolFilter, DateFilter, IntFilter, StringFilter};
 use graphql_orm::graphql::orm::{MutationContext, TransactionMode};
 use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
@@ -34,8 +43,9 @@ use uuid::Uuid;
 
 use crate::db::Database;
 use crate::graphql::entities::{
-    CreateRefreshTokenInput, CreateUserInput, InviteToken, InviteTokenWhereInput, RefreshToken,
-    RefreshTokenWhereInput, UpdateInviteTokenInput, UpdateRefreshTokenInput, UpdateUserInput, User,
+    AppSetting, CreateRefreshTokenInput, CreateUserInput, InviteToken, InviteTokenWhereInput,
+    RefreshToken, RefreshTokenWhereInput, UpdateInviteTokenInput, UpdateRefreshTokenInput,
+    UpdateUserInput, User,
 };
 use crate::services::graphql::auth::Role;
 use crate::services::manager::{Service, ServiceHealth};
@@ -130,8 +140,8 @@ pub struct RegisterInput {
     pub email: String,
     pub name: String,
     pub password: String,
-    /// Optional invite token value. Required for every registration except the very
-    /// first (see [`AuthService::needs_setup`]), which self-bootstraps the initial admin.
+    /// Optional invite token value. Required for every registration except first setup
+    /// (see [`AuthService::needs_setup`]), which creates the initial administrator once.
     pub invite_token: Option<String>,
 }
 
@@ -151,8 +161,8 @@ pub struct InviteTokenState {
 
 /// Pure gate deciding whether a registration attempt may proceed.
 ///
-/// - If no users exist yet (`needs_setup`), registration is always allowed regardless of
-///   `token` - the first user self-bootstraps as admin, matching legacy behavior.
+/// - During first setup (`needs_setup`: no setup marker and no accounts at all), registration
+///   is allowed without `token` and creates the first administrator.
 /// - Otherwise a token must be supplied (`Some`) and must be `is_active`, not expired as
 ///   of `now` (an unset `expires_at` never expires), and under its use limit (an unset or
 ///   non-positive `max_uses` means unlimited uses).
@@ -200,6 +210,8 @@ impl LibrarianAuthStore {
         Self { db }
     }
 
+    /// Every account, for tests. Production lookups are scoped (`users_by_principal`).
+    #[cfg(test)]
     async fn users(&self) -> agql_auth::AuthResult<Vec<User>> {
         let mut rows = Vec::new();
         loop {
@@ -216,6 +228,8 @@ impl LibrarianAuthStore {
         }
     }
 
+    /// Every refresh token, for tests. Production lookups use the indexed hash filter.
+    #[cfg(test)]
     async fn refresh_tokens(&self) -> agql_auth::AuthResult<Vec<RefreshToken>> {
         let mut rows = Vec::new();
         loop {
@@ -246,6 +260,11 @@ fn parse_time(value: &str) -> agql_auth::AuthResult<OffsetDateTime> {
 
 fn format_time(value: OffsetDateTime) -> String {
     value.format(&Rfc3339).unwrap_or_else(|_| value.to_string())
+}
+
+/// RFC 3339 text, as stored and shown.
+pub fn format_rfc3339(value: OffsetDateTime) -> String {
+    format_time(value)
 }
 
 fn to_stored_user(user: User) -> Option<StoredUser> {
@@ -318,20 +337,11 @@ impl UserStore for LibrarianAuthStore {
         &self,
         principal: &str,
     ) -> agql_auth::AuthResult<Option<StoredUser>> {
-        let principal = principal.trim().to_ascii_lowercase();
-        Ok(self.users().await?.into_iter().find_map(|user| {
-            let username_matches = user.username.eq_ignore_ascii_case(&principal);
-            let email_matches = user
-                .email
-                .as_deref()
-                .map(|email| email.eq_ignore_ascii_case(&principal))
-                .unwrap_or(false);
-            if username_matches || email_matches {
-                to_stored_user(user)
-            } else {
-                None
-            }
-        }))
+        Ok(self
+            .users_by_principal(principal)
+            .await?
+            .into_iter()
+            .find_map(to_stored_user))
     }
 
     async fn find_user_by_id(&self, user_id: &str) -> agql_auth::AuthResult<Option<StoredUser>> {
@@ -407,12 +417,25 @@ impl RefreshTokenStore for LibrarianAuthStore {
         &self,
         token_hash: &str,
     ) -> agql_auth::AuthResult<Option<StoredRefreshToken>> {
-        self.refresh_tokens()
-            .await?
-            .into_iter()
-            .find(|token| token.token_hash == token_hash)
-            .map(to_stored_refresh_token)
-            .transpose()
+        // Indexed lookup on the hash. Private: the generated GraphQL filter refuses it, so
+        // only this trusted store can match on it.
+        setup::read_bounded::<RefreshToken, _>(
+            &self.db,
+            RefreshTokenWhereInput {
+                token_hash: Some(StringFilter {
+                    eq: Some(token_hash.to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            2,
+        )
+        .await
+        .map_err(|err| agql_auth::AuthError::Store(err.to_string()))?
+        .into_iter()
+        .find(|token| token.token_hash == token_hash)
+        .map(to_stored_refresh_token)
+        .transpose()
     }
 
     async fn revoke_refresh_token(
@@ -586,6 +609,8 @@ pub struct AuthService {
     totp_replay: crate::services::account_security::MemoryTotpReplay,
     /// One recovery code is spent at a time, so two requests can't both use the same one.
     recovery_lock: tokio::sync::Mutex<()>,
+    /// Challenges and proofs for high-impact media actions (design.md Q168).
+    protected: crate::services::protected_actions::ProtectedActions,
 }
 
 impl AuthService {
@@ -599,6 +624,7 @@ impl AuthService {
             pending: Default::default(),
             totp_replay: Default::default(),
             recovery_lock: tokio::sync::Mutex::new(()),
+            protected: Default::default(),
         }
     }
 
@@ -713,61 +739,144 @@ impl AuthService {
         Ok(())
     }
 
+    /// Whether public first-run registration is open: only on an install that has neither
+    /// recorded setup nor any account (see `auth_setup.rs`).
     pub async fn needs_setup(&self) -> Result<bool> {
-        let db = self.db().await?;
-        let users = LibrarianAuthStore::new(db)
-            .users()
+        Ok(self.setup_state().await?.needs_setup())
+    }
+
+    pub async fn setup_state(&self) -> Result<SetupState> {
+        LibrarianAuthStore::new(self.db().await?)
+            .setup_state()
             .await
-            .map_err(|error| anyhow!(error.to_string()))?;
-        Ok(!users.into_iter().any(|user| {
-            user.is_active && user.role == "admin" && user.password_hash.starts_with("$argon2")
-        }))
+            .map_err(|error| anyhow!(error.to_string()))
+    }
+
+    /// Find the invite a submitted token names. New tokens are `<invite id>.<secret>`: one
+    /// primary-key read, then a constant-time hash comparison. Older tokens without the id
+    /// are compared against active, unexpired invites only.
+    async fn find_invite(&self, db: &Database, raw_token: &str) -> Result<Option<InviteToken>> {
+        let raw_token = raw_token.trim();
+        if raw_token.is_empty() || raw_token.len() > 512 {
+            return Ok(None);
+        }
+        if let Some((invite_id, secret)) =
+            crate::services::account_security::split_invite_token(raw_token)
+        {
+            let by_id = InviteTokenWhereInput {
+                id: Some(StringFilter {
+                    eq: Some(invite_id.to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            return Ok(setup::read_bounded::<InviteToken, _>(db, by_id, 1)
+                .await?
+                .into_iter()
+                .find(|invite| {
+                    crate::services::account_security::selector_invite_matches(
+                        &invite.token,
+                        secret,
+                    )
+                }));
+        }
+        let now = format_time(OffsetDateTime::now_utc());
+        let mut offset = 0;
+        loop {
+            let page = InviteToken::query(db.pool())
+                .filter(InviteTokenWhereInput {
+                    is_active: Some(BoolFilter {
+                        eq: Some(true),
+                        ..Default::default()
+                    }),
+                    or: Some(vec![
+                        InviteTokenWhereInput {
+                            expires_at: Some(DateFilter {
+                                is_null: Some(true),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                        InviteTokenWhereInput {
+                            expires_at: Some(DateFilter {
+                                gt: Some(now.clone()),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    ]),
+                    ..Default::default()
+                })
+                .limit(100)
+                .offset(offset)
+                .fetch_all()
+                .await?;
+            if page.is_empty() {
+                return Ok(None);
+            }
+            offset += page.len() as i64;
+            if let Some(found) = page.into_iter().find(|candidate| {
+                crate::services::account_security::invite_token_matches(&candidate.token, raw_token)
+            }) {
+                return Ok(Some(found));
+            }
+        }
     }
 
     pub async fn register(&self, input: RegisterInput) -> Result<LoginResult> {
         let db = self.db().await?;
         let inner = self.inner().await?;
-        let needs_setup = self.needs_setup().await?;
+        let email = input.email.trim().to_string();
 
-        // InviteToken's `token` field is `#[graphql_orm(private)]` (not filterable via
-        // the generated WhereInput), so - matching the existing lookup pattern for
-        // RefreshToken's private `token_hash` field in this file - page through
-        // typed private-store reads. Never infer absence from the first page.
+        // Read the invite before the serialised transaction; it is re-read and redeemed
+        // atomically inside it.
+        let matched_token = match input.invite_token.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => self.find_invite(&db, raw).await?,
+            _ => None,
+        };
+        // Hash before taking the write lock, so the transaction stays short.
+        let password_hash = self.hash_new_password(&input.password).await?;
+        let username = email
+            .split('@')
+            .next()
+            .filter(|value| !value.is_empty())
+            .unwrap_or("admin")
+            .to_string();
+
+        let mut transaction = MutationContext::begin(&db, TransactionMode::StateMachine).await?;
+        // Setup is decided inside the serialised transaction: two first registrations racing
+        // each other see each other's account, and only one becomes the administrator.
+        let marker = !transaction
+            .query::<AppSetting>()
+            .filter(setup::marker_filter())
+            .limit(1)
+            .fetch_all()
+            .await?
+            .is_empty();
+        let any_account = !transaction
+            .query::<User>()
+            .limit(1)
+            .fetch_all()
+            .await?
+            .is_empty();
+        let needs_setup = SetupState {
+            marker,
+            any_account,
+        }
+        .needs_setup();
+        if setup::email_taken(
+            &setup::accounts_with_email(&mut transaction, &email).await?,
+            &email,
+        ) {
+            return Err(anyhow!("An account with that email already exists"));
+        }
         let matched_token = if needs_setup {
             None
+        } else if let Some(candidate) = matched_token {
+            transaction.find_by_id::<InviteToken>(&candidate.id).await?
         } else {
-            let raw_token = input
-                .invite_token
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if raw_token.is_empty() {
-                None
-            } else {
-                let mut offset = 0;
-                loop {
-                    let page = InviteToken::query(db.pool())
-                        .limit(100)
-                        .offset(offset)
-                        .fetch_all()
-                        .await?;
-                    if page.is_empty() {
-                        break None;
-                    }
-                    offset += page.len() as i64;
-                    if let Some(candidate) = page.into_iter().find(|candidate| {
-                        crate::services::account_security::invite_token_matches(
-                            &candidate.token,
-                            &raw_token,
-                        )
-                    }) {
-                        break Some(candidate);
-                    }
-                }
-            }
+            None
         };
-
         let now = OffsetDateTime::now_utc();
         let token_state = matched_token.as_ref().map(|token| InviteTokenState {
             is_active: token.is_active,
@@ -779,62 +888,6 @@ impl AuthService {
             max_uses: token.max_uses,
         });
         validate_invite_token(needs_setup, token_state.as_ref(), now)
-            .map_err(|message| anyhow!(message))?;
-
-        let password_hash = inner
-            .hash_password(&input.password)
-            .map_err(|err| anyhow!(err.to_string()))?;
-        let username = input
-            .email
-            .split('@')
-            .next()
-            .filter(|value| !value.is_empty())
-            .unwrap_or("admin")
-            .to_string();
-        let mut transaction = MutationContext::begin(&db, TransactionMode::StateMachine).await?;
-        // MutationQuery has a bounded default page. Bootstrap and duplicate
-        // decisions must inspect the entire pinned snapshot, including an admin
-        // after the first page. Continue to an empty batch even if limits clamp.
-        let mut users = Vec::new();
-        loop {
-            let batch = transaction
-                .query::<User>()
-                .limit(100)
-                .offset(users.len() as i64)
-                .fetch_all()
-                .await?;
-            if batch.is_empty() {
-                break;
-            }
-            users.extend(batch);
-        }
-        if users.iter().any(|user| {
-            user.email
-                .as_deref()
-                .is_some_and(|email| email.eq_ignore_ascii_case(&input.email))
-        }) {
-            return Err(anyhow!("An account with that email already exists"));
-        }
-        let needs_setup = !users.iter().any(|user| {
-            user.is_active && user.role == "admin" && user.password_hash.starts_with("$argon2")
-        });
-        let matched_token = if needs_setup {
-            None
-        } else if let Some(candidate) = matched_token {
-            transaction.find_by_id::<InviteToken>(&candidate.id).await?
-        } else {
-            None
-        };
-        let token_state = matched_token.as_ref().map(|token| InviteTokenState {
-            is_active: token.is_active,
-            expires_at: token
-                .expires_at
-                .as_deref()
-                .and_then(|value| parse_time(value).ok()),
-            use_count: token.use_count,
-            max_uses: token.max_uses,
-        });
-        validate_invite_token(needs_setup, token_state.as_ref(), OffsetDateTime::now_utc())
             .map_err(|message| anyhow!(message))?;
         let role = if needs_setup {
             Role::Admin
@@ -852,6 +905,8 @@ impl AuthService {
             let exhausted = token
                 .max_uses
                 .is_some_and(|maximum| maximum > 0 && new_use_count >= maximum);
+            // Conditional on the state just validated: a concurrent redemption, revocation or
+            // change makes this match nothing and the registration fail.
             let changed = transaction
                 .update_where::<InviteToken>(
                     InviteTokenWhereInput {
@@ -861,6 +916,10 @@ impl AuthService {
                         }),
                         use_count: Some(IntFilter {
                             eq: Some(token.use_count),
+                            ..Default::default()
+                        }),
+                        is_active: Some(BoolFilter {
+                            eq: Some(true),
                             ..Default::default()
                         }),
                         ..Default::default()
@@ -879,7 +938,7 @@ impl AuthService {
         let user = transaction
             .insert::<User>(CreateUserInput {
                 username,
-                email: Some(input.email.clone()),
+                email: Some(email.clone()),
                 password_hash,
                 role: role.as_str().to_string(),
                 display_name: Some(input.name),
@@ -897,12 +956,22 @@ impl AuthService {
                 recovery_codes: None,
             })
             .await?;
+        if needs_setup {
+            transaction
+                .insert::<AppSetting>(setup::marker_input())
+                .await?;
+        }
         transaction.commit_and_emit().await?;
+        if needs_setup {
+            info!(user = %user.username, "First setup complete: '{}' is the administrator", user.username);
+        } else if let Some(token) = &matched_token {
+            info!(user = %user.username, invite_id = %token.id, "'{}' registered with an invite", user.username);
+        }
 
         let payload = inner
             // Use password issuance so the refresh grant is tied to StoredUser
             // authority, including current roles on every subsequent rotation.
-            .login(&input.email, &input.password, ClientMetadata::default())
+            .login(&email, &input.password, ClientMetadata::default())
             .await
             .map_err(|err| anyhow!(err.to_string()))?;
         Ok(to_login_result(user, payload))
@@ -1039,6 +1108,7 @@ impl Service for AuthService {
                 .map_err(|err| anyhow!(err.to_string()))?
                 .with_refresh_grant_authority(store),
         );
+        setup::reconcile_setup_marker(&db).await?;
         *self.db.write().await = Some(db);
         *self.inner.write().await = Some(inner);
         info!(service = "auth", "Auth service started");

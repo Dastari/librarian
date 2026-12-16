@@ -1313,6 +1313,7 @@ impl TorrentClientMutations {
         let db = ctx.data::<Database>()?;
         let user = current_torrent_user(db, ctx.require_member()?).await?;
         let manager = ctx.data::<Arc<ServicesManager>>()?;
+        let mut trusted_feed_id = None;
         if let Some(item_id) = input.feed_item_id.take() {
             let (link, feed) = resolve_feed_item_for_grab(db, manager, &user, &item_id).await?;
             input.magnet = None;
@@ -1322,6 +1323,7 @@ impl TorrentClientMutations {
             } else {
                 input.url = Some(link);
             }
+            trusted_feed_id = Some(feed.id.clone());
             input.source_feed_id = Some(feed.id);
         }
         let owner_id = authorize_add_torrent_targets(db, &user, &input).await?;
@@ -1360,6 +1362,18 @@ impl TorrentClientMutations {
             }
             _ => None,
         };
+        // Only a feed reached through one of its items vouches for the link's host.
+        let link_site = if source_file.is_none() && input.magnet.is_none() {
+            release_link_site(
+                manager,
+                db,
+                input.source_indexer_id.as_deref(),
+                trusted_feed_id.as_deref(),
+            )
+            .await
+        } else {
+            None
+        };
         let linkage = crate::jobs::auto_download::CandidateLinkage {
             episode_id: input.episode_id.clone(),
             movie_id: input.movie_id.clone(),
@@ -1383,6 +1397,7 @@ impl TorrentClientMutations {
             source_indexer_id: input.source_indexer_id,
             source_feed_id: input.source_feed_id,
             wanted_files: None,
+            link_site,
         };
         let result = match source_file {
             Some(file) => {
@@ -1863,6 +1878,28 @@ fn link_is_on_source_site(link: &str, site_link: &str) -> bool {
 /// A bencoded torrent is a dictionary; a login or error page is HTML.
 fn looks_like_torrent_file(bytes: &[u8]) -> bool {
     bytes.first() == Some(&b'd')
+}
+
+/// Where a release's web link came from, for the outbound destination policy: its RSS feed's
+/// address, else its source's configured site. That host may be on the LAN (a self-hosted
+/// Jackett or Prowlarr); every other local address needs `LIBRARIAN_INDEXER_TRUSTED_NETWORKS`.
+pub(crate) async fn release_link_site(
+    manager: &Arc<ServicesManager>,
+    db: &Database,
+    source_id: Option<&str>,
+    feed_id: Option<&str>,
+) -> Option<String> {
+    if let Some(feed_id) = feed_id
+        && let Ok(Some(feed)) = RssFeed::get(db.pool(), &feed_id.to_string()).await
+        && let Ok(address) = crate::jobs::rss_poll::reveal_feed_url(manager, &feed).await
+    {
+        return Some(address);
+    }
+    let source_id = source_id?;
+    let sources = manager.get_sources().await?;
+    let sources = sources.get_manager().await?;
+    let source = sources.get_source(source_id)?;
+    Some(source.site_link().to_string())
 }
 
 /// The release's torrent file, fetched with its source's login. `None` means the source has no

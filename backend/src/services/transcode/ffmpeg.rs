@@ -24,6 +24,7 @@ use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tracing::warn;
 
+use super::hwaccel::VideoEncoder;
 use super::session::TranscodeKind;
 use crate::services::library_storage::{TOOL_PROTOCOL_WHITELIST, is_tool_url};
 
@@ -149,6 +150,131 @@ pub fn build_transcode_args(input: &Path, output_dir: &Path) -> Vec<String> {
     ]
 }
 
+/// [`build_transcode_args`] whose video stays within `limit`.
+pub fn build_limited_transcode_args(
+    input: &Path,
+    output_dir: &Path,
+    limit: Option<&OutputLimit>,
+) -> Vec<String> {
+    let mut args = build_transcode_args(input, output_dir);
+    if let Some(limit) = limit
+        && let Some(at) = args.iter().position(|arg| arg == "-c:a")
+    {
+        let mut extra = vec!["-vf".to_owned(), limit.scale_filter()];
+        extra.extend(limit.rate_args());
+        args.splice(at..at, extra);
+    }
+    args
+}
+
+/// Build the argument vector for an audio-only conversion: the video stream is copied
+/// untouched and only the audio is encoded to AAC (Q162). Packaged start to finish like a
+/// remux, because copied video can only be cut at the source's own key frames.
+pub fn build_audio_transcode_args(
+    input: &Path,
+    output_dir: &Path,
+    audio_stream: Option<i32>,
+) -> Vec<String> {
+    let mut args: Vec<String> = ["-y", "-i"].map(str::to_owned).to_vec();
+    args.push(input.to_string_lossy().into_owned());
+    args.extend([
+        "-map".to_owned(),
+        "0:v:0".to_owned(),
+        "-map".to_owned(),
+        match audio_stream {
+            Some(index) => format!("0:{index}"),
+            None => "0:a:0?".to_owned(),
+        },
+    ]);
+    args.extend(
+        [
+            "-c:v",
+            "copy",
+            // Subtitles are served by their own route; data streams have no place in MPEG-TS.
+            "-sn",
+            "-dn",
+            "-af",
+            AAC_CHANNEL_LAYOUTS,
+            "-c:a",
+            "aac",
+            "-f",
+            "hls",
+            "-hls_time",
+            "6",
+            // Publish segments during encoding; VOD withholds the playlist until EOF.
+            "-hls_playlist_type",
+            "event",
+            "-hls_segment_filename",
+        ]
+        .map(str::to_owned),
+    );
+    args.push(
+        segment_filename_pattern(output_dir)
+            .to_string_lossy()
+            .into_owned(),
+    );
+    args.push(playlist_path(output_dir).to_string_lossy().into_owned());
+    args
+}
+
+/// Arguments for a variant packaged start to finish (no known length, or a stream copy).
+/// The selected audio is the authorized absolute stream index; subtitles must be delivered
+/// separately rather than accidentally mapped into MPEG-TS.
+pub fn build_packaged_args(
+    kind: TranscodeKind,
+    input: &Path,
+    output_dir: &Path,
+    audio_stream: Option<i32>,
+) -> Result<Vec<String>> {
+    build_packaged_args_limited(kind, input, output_dir, audio_stream, None)
+}
+
+/// [`build_packaged_args`] whose transcoded video stays within `limit` (a Cast quality ceiling).
+/// Remux and audio-only stream copies ignore `limit`.
+pub fn build_packaged_args_limited(
+    kind: TranscodeKind,
+    input: &Path,
+    output_dir: &Path,
+    audio_stream: Option<i32>,
+    limit: Option<&OutputLimit>,
+) -> Result<Vec<String>> {
+    anyhow::ensure!(
+        audio_stream.is_none_or(|index| index >= 0),
+        "negative audio stream index"
+    );
+    let mut args = match kind {
+        TranscodeKind::Remux => build_remux_args(input, output_dir),
+        TranscodeKind::Transcode => build_limited_transcode_args(input, output_dir, limit),
+        TranscodeKind::AudioTranscode => {
+            return Ok(build_audio_transcode_args(input, output_dir, audio_stream));
+        }
+    };
+    // Keep legacy default selection unchanged; explicit selection maps one video
+    // (if present) and precisely the authorized absolute audio index.
+    if let Some(index) = audio_stream {
+        args.splice(
+            3..3,
+            [
+                "-map".to_owned(),
+                "0:v:0?".to_owned(),
+                "-map".to_owned(),
+                format!("0:{index}"),
+                "-sn".to_owned(),
+                "-dn".to_owned(),
+            ],
+        );
+    }
+    Ok(args)
+}
+
+/// What a packaged variant falls back to when its first `ffmpeg` run fails before writing a
+/// playlist: a full software re-encode, which plays whatever the stream copy tripped on.
+pub fn packaged_fallback(kind: TranscodeKind) -> Option<TranscodeKind> {
+    match kind {
+        TranscodeKind::Remux | TranscodeKind::AudioTranscode => Some(TranscodeKind::Transcode),
+        TranscodeKind::Transcode => None,
+    }
+}
 /// How many segments a file of this length has.
 pub fn segment_count(duration_seconds: u32) -> u32 {
     duration_seconds.div_ceil(SEGMENT_SECONDS)
@@ -193,6 +319,67 @@ impl BurnIn {
     }
 }
 
+/// How far before a seek point a burned-in subtitle is read, in seconds, so a picture that is
+/// already showing there is drawn too. A picture shown for longer than this before the seek
+/// point is lost until the next one, as before; reading further would cost more reading of the
+/// source on every seek.
+pub const BURN_LOOKBACK_SECONDS: u32 = 10;
+
+/// The subtitle lookback of a run starting at `start_segment`: none at the very start.
+pub fn burn_lookback(start_segment: u32) -> u32 {
+    (start_segment * SEGMENT_SECONDS).min(BURN_LOOKBACK_SECONDS)
+}
+
+/// A subtitle burned into a file whose length is unknown (missing or zero in the catalogue):
+/// the whole file is encoded start to finish into a growing playlist, like a packaged variant,
+/// because an on-demand playlist must list every segment up front (Q164). The playlist ends
+/// with `#EXT-X-ENDLIST` when ffmpeg reaches the end of the file.
+pub fn build_packaged_burn_args(
+    input: &Path,
+    output_dir: &Path,
+    audio_stream: Option<i32>,
+    burn: &BurnIn,
+    limit: Option<&OutputLimit>,
+) -> Vec<String> {
+    let mut args = build_on_demand_encode_args(
+        input,
+        output_dir,
+        &OnDemandEncode {
+            start_segment: 0,
+            audio_stream,
+            audio_only: false,
+            burn: Some(burn),
+            limit,
+            encoder: &VideoEncoder::Software,
+        },
+    );
+    // Written where the playlist route reads it, as an event playlist that grows.
+    if let Some(last) = args.last_mut() {
+        *last = playlist_path(output_dir).to_string_lossy().into_owned();
+    }
+    if let Some(at) = args.iter().position(|arg| arg == "-hls_segment_filename") {
+        args.splice(
+            at..at,
+            ["-hls_playlist_type".to_owned(), "event".to_owned()],
+        );
+    }
+    args
+}
+
+/// Start [`build_packaged_burn_args`].
+pub fn spawn_packaged_burn(
+    ffmpeg_path: &str,
+    input: &Path,
+    output_dir: &Path,
+    session_id: &str,
+    audio_stream: Option<i32>,
+    burn: &BurnIn,
+    limit: Option<&OutputLimit>,
+) -> Result<Child> {
+    let args = build_packaged_burn_args(input, output_dir, audio_stream, burn, limit);
+    spawn_ffmpeg(ffmpeg_path, &args, session_id)
+}
+
 /// Re-encode from `start_segment` to the end of the file. The output keeps the file's own
 /// timeline, so a segment is the same wherever the encoder started: a later seek can reuse it.
 pub fn build_on_demand_transcode_args(
@@ -212,6 +399,36 @@ pub fn build_on_demand_transcode_args(
     )
 }
 
+/// A ceiling on an encode's picture height and video bitrate: a Cast receiver's
+/// quality limit (#85). Smaller sources keep their size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputLimit {
+    pub max_height: u32,
+    pub max_video_kbps: u32,
+}
+
+impl OutputLimit {
+    /// Names the variant in a session key.
+    pub fn key(&self) -> String {
+        format!("limit:{}p:{}k", self.max_height, self.max_video_kbps)
+    }
+
+    /// Scale down (never up) to the height, keeping an even width.
+    fn scale_filter(&self) -> String {
+        format!("scale=-2:'min(ih,{})'", self.max_height)
+    }
+
+    fn rate_args(&self) -> [String; 4] {
+        [
+            "-maxrate".to_owned(),
+            format!("{}k", self.max_video_kbps),
+            "-bufsize".to_owned(),
+            format!("{}k", self.max_video_kbps.saturating_mul(2)),
+        ]
+    }
+}
+
 /// [`build_on_demand_transcode_args`], optionally with a picture subtitle burned in. The
 /// subtitle input is seeked like the video, so its pictures stay on the file's timeline.
 pub fn build_on_demand_transcode_args_with_burn(
@@ -222,23 +439,118 @@ pub fn build_on_demand_transcode_args_with_burn(
     audio_only: bool,
     burn: Option<&BurnIn>,
 ) -> Vec<String> {
+    build_on_demand_transcode_args_limited(
+        input,
+        output_dir,
+        start_segment,
+        audio_stream,
+        audio_only,
+        burn,
+        None,
+    )
+}
+
+/// [`build_on_demand_transcode_args_with_burn`] whose video stays within `limit` (software).
+pub fn build_on_demand_transcode_args_limited(
+    input: &Path,
+    output_dir: &Path,
+    start_segment: u32,
+    audio_stream: Option<i32>,
+    audio_only: bool,
+    burn: Option<&BurnIn>,
+    limit: Option<&OutputLimit>,
+) -> Vec<String> {
+    build_on_demand_encode_args(
+        input,
+        output_dir,
+        &OnDemandEncode {
+            start_segment,
+            audio_stream,
+            audio_only,
+            burn,
+            encoder: &VideoEncoder::Software,
+            limit,
+        },
+    )
+}
+
+/// One on-demand encoder run.
+#[derive(Debug, Clone, Copy)]
+pub struct OnDemandEncode<'a> {
+    pub start_segment: u32,
+    pub audio_stream: Option<i32>,
+    pub audio_only: bool,
+    pub burn: Option<&'a BurnIn>,
+    /// Software or a hardware encoder; decoding is always software.
+    pub encoder: &'a VideoEncoder,
+    /// Optional Cast receiver height/bitrate ceiling (#85).
+    pub limit: Option<&'a OutputLimit>,
+}
+
+/// [`build_on_demand_transcode_args_with_burn`] with the video encoder and output limit chosen.
+pub fn build_on_demand_encode_args(
+    input: &Path,
+    output_dir: &Path,
+    run: &OnDemandEncode<'_>,
+) -> Vec<String> {
+    let OnDemandEncode {
+        start_segment,
+        audio_stream,
+        audio_only,
+        burn,
+        encoder,
+        limit,
+    } = *run;
+    let limit = limit.filter(|_| !audio_only);
     let offset = (start_segment * SEGMENT_SECONDS).to_string();
-    let mut args: Vec<String> = ["-y", "-ss", &offset, "-i"].map(str::to_owned).to_vec();
+    let mut args: Vec<String> = vec!["-y".to_owned()];
+    if !audio_only {
+        args.extend(encoder.device_args());
+    }
+    args.extend(["-ss", &offset, "-i"].map(str::to_owned));
     args.push(input.to_string_lossy().into_owned());
     let burn = burn.filter(|_| !audio_only);
-    if let Some(BurnIn::VobSub(index_file)) = burn {
-        args.extend(["-ss".to_owned(), offset.clone(), "-i".to_owned()]);
-        args.push(index_file.to_string_lossy().into_owned());
+    let upload = encoder.upload_filter().filter(|_| !audio_only);
+    // Seeking drops a subtitle picture that began before the seek point, so the subtitle is
+    // read from a little earlier (Q164). Its own input starts `lookback` seconds sooner and the
+    // picture is shifted by as much for the overlay, so both stay on the file's timeline.
+    let lookback = burn_lookback(start_segment);
+    let subtitle_from = (start_segment * SEGMENT_SECONDS - lookback).to_string();
+    match burn {
+        Some(BurnIn::VobSub(index_file)) => {
+            args.extend(["-ss".to_owned(), subtitle_from, "-i".to_owned()]);
+            args.push(index_file.to_string_lossy().into_owned());
+        }
+        Some(BurnIn::Stream(_)) if lookback > 0 => {
+            args.extend(["-ss".to_owned(), subtitle_from, "-i".to_owned()]);
+            args.push(input.to_string_lossy().into_owned());
+        }
+        _ => {}
     }
     if let Some(burn) = burn {
         let subtitle = match burn {
+            BurnIn::Stream(index) if lookback > 0 => format!("[1:{index}]"),
             BurnIn::Stream(index) => format!("[0:{index}]"),
             BurnIn::VobSub(_) => "[1:s:0]".to_owned(),
         };
         // `eof_action=pass` keeps the picture going after the last subtitle.
+        // Scale on software frames before any VAAPI upload.
+        let scale = limit
+            .map(|limit| format!(",{}", limit.scale_filter()))
+            .unwrap_or_default();
+        let upload = upload
+            .map(|filter| format!(",{filter}"))
+            .unwrap_or_default();
+        let graph = if lookback > 0 {
+            format!(
+                "[0:v:0]setpts=PTS+{lookback}/TB[picture];[picture]{subtitle}overlay=eof_action=pass,setpts=PTS-{lookback}/TB{scale}{upload}[burned]"
+            )
+        } else {
+            format!("[0:v:0]{subtitle}overlay=eof_action=pass{scale}{upload}[burned]")
+        };
         args.extend([
             "-filter_complex".to_owned(),
-            format!("[0:v:0]{subtitle}overlay=eof_action=pass[burned]"),
+            graph,
             "-map".to_owned(),
             "[burned]".to_owned(),
             "-map".to_owned(),
@@ -262,18 +574,28 @@ pub fn build_on_demand_transcode_args_with_burn(
         // An audiobook's "video" is its cover. Stereo is what every browser's AAC decoder plays.
         args.extend(["-vn", "-sn", "-dn", "-ac", "2"].map(str::to_owned));
     } else {
+        if burn.is_none() {
+            let mut filters = Vec::new();
+            if let Some(limit) = limit {
+                filters.push(limit.scale_filter());
+            }
+            if let Some(filter) = upload {
+                filters.push(filter.to_owned());
+            }
+            if !filters.is_empty() {
+                args.extend(["-vf".to_owned(), filters.join(",")]);
+            }
+        }
+        args.extend(
+            encoder.codec_args_limited(&forced_key_frames, limit.map(|l| l.max_video_kbps)),
+        );
+        if encoder.accel().is_none()
+            && let Some(limit) = limit
+        {
+            args.extend(limit.rate_args());
+        }
         args.extend(
             [
-                "-threads",
-                "2",
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-force_key_frames",
-                &forced_key_frames,
-                "-preset",
-                "veryfast",
                 // Subtitles are served by their own route. Converting them here wastes work, and
                 // an image format would stop the encoder.
                 "-sn",
@@ -326,19 +648,9 @@ pub fn spawn_on_demand_transcode(
     input: &Path,
     output_dir: &Path,
     session_id: &str,
-    start_segment: u32,
-    audio_stream: Option<i32>,
-    audio_only: bool,
-    burn: Option<&BurnIn>,
+    run: &OnDemandEncode<'_>,
 ) -> Result<Child> {
-    let args = build_on_demand_transcode_args_with_burn(
-        input,
-        output_dir,
-        start_segment,
-        audio_stream,
-        audio_only,
-        burn,
-    );
+    let args = build_on_demand_encode_args(input, output_dir, run);
     spawn_ffmpeg(ffmpeg_path, &args, session_id)
 }
 
@@ -396,9 +708,7 @@ pub fn spawn_hls_transcode(
     spawn_ffmpeg(ffmpeg_path, &args, session_id)
 }
 
-/// Keep legacy default selection unchanged; explicit selection maps one video
-/// (if present) and precisely the authorized absolute audio index. Subtitles
-/// must be delivered separately rather than accidentally mapped into MPEG-TS.
+/// Start a packaged (start-to-finish) variant; see [`build_packaged_args_limited`].
 pub fn spawn_hls_with_audio(
     ffmpeg_path: &str,
     input: &Path,
@@ -406,29 +716,172 @@ pub fn spawn_hls_with_audio(
     session_id: &str,
     kind: TranscodeKind,
     audio_stream: Option<i32>,
+    limit: Option<&OutputLimit>,
 ) -> Result<Child> {
-    let mut args = match kind {
-        TranscodeKind::Remux => build_remux_args(input, output_dir),
-        TranscodeKind::Transcode => build_transcode_args(input, output_dir),
-    };
-    if let Some(index) = audio_stream {
-        anyhow::ensure!(
-            index >= 0,
-            "negative audio stream index for HLS session {session_id}"
+    let args = build_packaged_args_limited(kind, input, output_dir, audio_stream, limit)
+        .with_context(|| format!("invalid HLS variant for session {session_id}"))?;
+    spawn_ffmpeg(ffmpeg_path, &args, session_id)
+}
+
+/// Build arguments for a progressive DLNA remux piped to stdout (MPEG-TS for
+/// video, MP3 for audio-only). Avoids unbounded HLS cache writes for DLNA.
+pub fn build_dlna_progressive_remux_args(
+    input: &Path,
+    audio_only: bool,
+    start_seconds: Option<f64>,
+) -> Vec<String> {
+    let mut args = vec!["-nostdin".to_owned(), "-v".to_owned(), "error".to_owned()];
+    if let Some(start) = start_seconds.filter(|s| s.is_finite() && *s > 0.0) {
+        args.extend(["-ss".to_owned(), format!("{start:.3}")]);
+    }
+    args.extend(["-i".to_owned(), input.to_string_lossy().into_owned()]);
+    if audio_only {
+        args.extend(
+            ["-vn", "-sn", "-dn", "-c:a", "copy", "-f", "mp3", "pipe:1"].map(str::to_owned),
         );
-        args.splice(
-            3..3,
+    } else {
+        args.extend(["-sn", "-dn", "-c", "copy", "-f", "mpegts", "pipe:1"].map(str::to_owned));
+    }
+    args
+}
+
+/// Build arguments for a progressive DLNA transcode piped to stdout (H.264/AAC
+/// MPEG-TS for video respecting `limit`, or stereo MP3 for audio-only).
+pub fn build_dlna_progressive_transcode_args(
+    input: &Path,
+    audio_only: bool,
+    start_seconds: Option<f64>,
+    limit: Option<&OutputLimit>,
+) -> Vec<String> {
+    let mut args = vec!["-nostdin".to_owned(), "-v".to_owned(), "error".to_owned()];
+    if let Some(start) = start_seconds.filter(|s| s.is_finite() && *s > 0.0) {
+        args.extend(["-ss".to_owned(), format!("{start:.3}")]);
+    }
+    args.extend(["-i".to_owned(), input.to_string_lossy().into_owned()]);
+    if audio_only {
+        args.extend(
             [
-                "-map".to_owned(),
-                "0:v:0?".to_owned(),
-                "-map".to_owned(),
-                format!("0:{index}"),
-                "-sn".to_owned(),
-                "-dn".to_owned(),
-            ],
+                "-vn",
+                "-sn",
+                "-dn",
+                "-ac",
+                "2",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "192k",
+                "-f",
+                "mp3",
+                "pipe:1",
+            ]
+            .map(str::to_owned),
+        );
+    } else {
+        args.extend(
+            [
+                "-threads", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
+                "-sn", "-dn",
+            ]
+            .map(str::to_owned),
+        );
+        if let Some(limit) = limit {
+            args.extend(["-vf".to_owned(), limit.scale_filter()]);
+            args.extend(limit.rate_args());
+        }
+        args.extend(
+            [
+                "-af",
+                AAC_CHANNEL_LAYOUTS,
+                "-c:a",
+                "aac",
+                "-f",
+                "mpegts",
+                "pipe:1",
+            ]
+            .map(str::to_owned),
         );
     }
-    spawn_ffmpeg(ffmpeg_path, &args, session_id)
+    args
+}
+
+/// Build arguments for a progressive DLNA audio-only conversion piped to stdout
+/// (copied video + stereo AAC MPEG-TS for video, or stereo MP3 for audio-only).
+pub fn build_dlna_progressive_audio_transcode_args(
+    input: &Path,
+    audio_only: bool,
+    start_seconds: Option<f64>,
+) -> Vec<String> {
+    if audio_only {
+        return build_dlna_progressive_transcode_args(input, true, start_seconds, None);
+    }
+    let mut args = vec!["-nostdin".to_owned(), "-v".to_owned(), "error".to_owned()];
+    if let Some(start) = start_seconds.filter(|s| s.is_finite() && *s > 0.0) {
+        args.extend(["-ss".to_owned(), format!("{start:.3}")]);
+    }
+    args.extend(["-i".to_owned(), input.to_string_lossy().into_owned()]);
+    args.extend(
+        [
+            "-c:v",
+            "copy",
+            "-sn",
+            "-dn",
+            "-af",
+            AAC_CHANNEL_LAYOUTS,
+            "-c:a",
+            "aac",
+            "-f",
+            "mpegts",
+            "pipe:1",
+        ]
+        .map(str::to_owned),
+    );
+    args
+}
+
+/// Spawn a progressive DLNA remux/transcode child whose output streams on stdout.
+/// Caller must retain the returned `Child` until streaming finishes so
+/// `kill_on_drop(true)` reaps `ffmpeg` on client disconnect.
+pub fn spawn_dlna_progressive(
+    ffmpeg_path: &str,
+    input: &Path,
+    kind: TranscodeKind,
+    audio_only: bool,
+    start_seconds: Option<f64>,
+    limit: Option<&OutputLimit>,
+) -> Result<(Child, tokio::process::ChildStdout)> {
+    let args = match kind {
+        TranscodeKind::Remux => build_dlna_progressive_remux_args(input, audio_only, start_seconds),
+        TranscodeKind::Transcode => {
+            build_dlna_progressive_transcode_args(input, audio_only, start_seconds, limit)
+        }
+        TranscodeKind::AudioTranscode => {
+            build_dlna_progressive_audio_transcode_args(input, audio_only, start_seconds)
+        }
+    };
+    let whitelist: &[&str] = if args.iter().any(|arg| is_tool_url(arg)) {
+        &["-protocol_whitelist", TOOL_PROTOCOL_WHITELIST]
+    } else {
+        &[]
+    };
+    let mut child = Command::new(ffmpeg_path)
+        .args(whitelist)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| {
+            format!(
+                "failed to spawn progressive DLNA ffmpeg for {}",
+                input.display()
+            )
+        })?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("progressive DLNA ffmpeg stdout pipe missing")?;
+    Ok((child, stdout))
 }
 
 /// Hard allocation/output cap, including for embedded subtitles in large files.
@@ -518,6 +971,119 @@ pub async fn subtitle_webvtt(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn output_limit_scales_down_and_caps_the_video_bitrate() {
+        let limit = OutputLimit {
+            max_height: 720,
+            max_video_kbps: 4000,
+        };
+        let joined = build_on_demand_transcode_args_limited(
+            Path::new("/in.mkv"),
+            Path::new("/out"),
+            0,
+            None,
+            false,
+            None,
+            Some(&limit),
+        )
+        .join(" ");
+        assert!(joined.contains("-vf scale=-2:'min(ih,720)'"), "{joined}");
+        assert!(joined.contains("-maxrate 4000k -bufsize 8000k"), "{joined}");
+        let burned = build_on_demand_transcode_args_limited(
+            Path::new("/in.mkv"),
+            Path::new("/out"),
+            0,
+            None,
+            false,
+            Some(&BurnIn::Stream(4)),
+            Some(&limit),
+        )
+        .join(" ");
+        assert!(
+            burned.contains("overlay=eof_action=pass,scale=-2:'min(ih,720)'[burned]"),
+            "{burned}"
+        );
+        assert!(!burned.contains("-vf"), "{burned}");
+        // Sound alone has no picture to limit.
+        let audio = build_on_demand_transcode_args_limited(
+            Path::new("/in.m4b"),
+            Path::new("/out"),
+            0,
+            None,
+            true,
+            None,
+            Some(&limit),
+        )
+        .join(" ");
+        assert!(
+            !audio.contains("maxrate") && !audio.contains("scale="),
+            "{audio}"
+        );
+        // Without a limit nothing changes.
+        let plain =
+            build_on_demand_transcode_args(Path::new("/in.mkv"), Path::new("/out"), 0, None, false)
+                .join(" ");
+        assert!(
+            !plain.contains("maxrate") && !plain.contains("-vf"),
+            "{plain}"
+        );
+        assert_eq!(limit.key(), "limit:720p:4000k");
+        let full =
+            build_limited_transcode_args(Path::new("/in.mkv"), Path::new("/out"), Some(&limit))
+                .join(" ");
+        assert!(
+            full.contains("-vf scale=-2:'min(ih,720)' -maxrate 4000k -bufsize 8000k -c:a aac"),
+            "{full}"
+        );
+    }
+
+    #[test]
+    fn dlna_progressive_remux_and_transcode_args_cover_video_audio_seek_and_limits() {
+        let remux = build_dlna_progressive_remux_args(Path::new("/in.mkv"), false, Some(45.5));
+        let remux_joined = remux.join(" ");
+        assert!(
+            remux_joined.contains("-ss 45.500 -i /in.mkv"),
+            "{remux_joined}"
+        );
+        assert!(
+            remux_joined.contains("-c copy -f mpegts pipe:1"),
+            "{remux_joined}"
+        );
+
+        let limit = OutputLimit {
+            max_height: 720,
+            max_video_kbps: 6000,
+        };
+        let video_tx = build_dlna_progressive_transcode_args(
+            Path::new("/in.mkv"),
+            false,
+            Some(12.0),
+            Some(&limit),
+        )
+        .join(" ");
+        assert!(video_tx.contains("-ss 12.000 -i /in.mkv"), "{video_tx}");
+        assert!(video_tx.contains("-c:v libx264"), "{video_tx}");
+        assert!(
+            video_tx.contains("-vf scale=-2:'min(ih,720)'"),
+            "{video_tx}"
+        );
+        assert!(
+            video_tx.contains("-maxrate 6000k -bufsize 12000k"),
+            "{video_tx}"
+        );
+        assert!(video_tx.contains("-f mpegts pipe:1"), "{video_tx}");
+
+        let audio_tx =
+            build_dlna_progressive_transcode_args(Path::new("/in.flac"), true, None, Some(&limit))
+                .join(" ");
+        assert!(
+            audio_tx.contains("-vn -sn -dn -ac 2 -c:a libmp3lame"),
+            "{audio_tx}"
+        );
+        assert!(audio_tx.contains("-f mp3 pipe:1"), "{audio_tx}");
+        assert!(!audio_tx.contains("scale="), "{audio_tx}");
+    }
+
+    #[test]
     fn burn_in_overlays_the_subtitle_and_keeps_the_audio() {
         let args = build_on_demand_transcode_args_with_burn(
             Path::new("/in.mkv"),
@@ -528,7 +1094,20 @@ mod tests {
             Some(&BurnIn::Stream(4)),
         );
         let joined = args.join(" ");
-        assert!(joined.starts_with("-y -ss 12 -i /in.mkv -filter_complex [0:v:0][0:4]overlay=eof_action=pass[burned] -map [burned] -map 0:1"), "{joined}");
+        // From segment 2 (12 s) the subtitle is read from 10 s earlier and shifted back onto
+        // the picture, so a picture already showing at 12 s is drawn.
+        assert!(joined.starts_with("-y -ss 12 -i /in.mkv -ss 2 -i /in.mkv -filter_complex [0:v:0]setpts=PTS+10/TB[picture];[picture][1:4]overlay=eof_action=pass,setpts=PTS-10/TB[burned] -map [burned] -map 0:1"), "{joined}");
+        // Never further back than the start of the file.
+        let early = build_on_demand_transcode_args_with_burn(
+            Path::new("/in.mkv"),
+            Path::new("/out"),
+            1,
+            None,
+            false,
+            Some(&BurnIn::Stream(4)),
+        )
+        .join(" ");
+        assert!(early.starts_with("-y -ss 6 -i /in.mkv -ss 0 -i /in.mkv -filter_complex [0:v:0]setpts=PTS+6/TB[picture];[picture][1:4]overlay"), "{early}");
         let vobsub = build_on_demand_transcode_args_with_burn(
             Path::new("/in.mkv"),
             Path::new("/out"),
@@ -541,6 +1120,57 @@ mod tests {
         assert!(vobsub.starts_with("-y -ss 0 -i /in.mkv -ss 0 -i /m/Film.idx -filter_complex [0:v:0][1:s:0]overlay=eof_action=pass[burned] -map [burned] -map 0:a:0?"), "{vobsub}");
         // Still no subtitle stream in the output.
         assert!(vobsub.contains(" -sn "));
+        let vobsub_seek = build_on_demand_transcode_args_with_burn(
+            Path::new("/in.mkv"),
+            Path::new("/out"),
+            5,
+            None,
+            false,
+            Some(&BurnIn::VobSub(PathBuf::from("/m/Film.idx"))),
+        )
+        .join(" ");
+        assert!(vobsub_seek.starts_with("-y -ss 30 -i /in.mkv -ss 20 -i /m/Film.idx -filter_complex [0:v:0]setpts=PTS+10/TB[picture];[picture][1:s:0]overlay=eof_action=pass,setpts=PTS-10/TB[burned]"), "{vobsub_seek}");
+    }
+
+    #[test]
+    fn packaged_subtitle_burn_respects_cast_limits() {
+        let limit = OutputLimit {
+            max_height: 720,
+            max_video_kbps: 4000,
+        };
+        let args = build_packaged_burn_args(
+            Path::new("/in.mkv"),
+            Path::new("/out"),
+            None,
+            &BurnIn::Stream(3),
+            Some(&limit),
+        );
+        let graph = after(&args, "-filter_complex").unwrap();
+        assert!(graph.contains("overlay=eof_action=pass,scale=-2:'min(ih,720)'[burned]"));
+        assert_eq!(after(&args, "-maxrate").as_deref(), Some("4000k"));
+        assert_eq!(after(&args, "-hls_playlist_type").as_deref(), Some("event"));
+    }
+
+    #[test]
+    fn unknown_length_burn_in_is_packaged_start_to_finish() {
+        let args = build_packaged_burn_args(
+            Path::new("/in.mkv"),
+            Path::new("/out"),
+            Some(1),
+            &BurnIn::Stream(3),
+            None,
+        );
+        let joined = args.join(" ");
+        assert!(joined.starts_with("-y -ss 0 -i /in.mkv -filter_complex [0:v:0][0:3]overlay=eof_action=pass[burned] -map [burned] -map 0:1"), "{joined}");
+        assert_eq!(after(&args, "-hls_playlist_type").as_deref(), Some("event"));
+        assert_eq!(after(&args, "-start_number").as_deref(), Some("0"));
+        assert_eq!(after(&args, "-output_ts_offset").as_deref(), Some("0"));
+        assert!(args.contains(&"libx264".to_owned()));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some(Path::new("/out").join(PLAYLIST_FILENAME).to_str().unwrap())
+        );
+        assert!(!joined.contains(ENCODER_PLAYLIST_FILENAME));
     }
 
     use super::*;
@@ -660,6 +1290,215 @@ mod tests {
             args.last().unwrap(),
             "/data/cache/hls/mf1/sess2/playlist.m3u8"
         );
+    }
+
+    #[test]
+    fn audio_only_conversion_copies_the_picture_and_encodes_selected_audio() {
+        let args = build_audio_transcode_args(Path::new("/in.mkv"), Path::new("/out"), Some(3));
+        let joined = args.join(" ");
+        assert!(
+            joined.starts_with("-y -i /in.mkv -map 0:v:0 -map 0:3 -c:v copy -sn -dn"),
+            "{joined}"
+        );
+        assert_eq!(after(&args, "-c:v").as_deref(), Some("copy"));
+        assert_eq!(after(&args, "-c:a").as_deref(), Some("aac"));
+        assert_eq!(after(&args, "-af").as_deref(), Some(AAC_CHANNEL_LAYOUTS));
+        assert_eq!(after(&args, "-hls_playlist_type").as_deref(), Some("event"));
+        assert!(!args.contains(&"libx264".to_string()));
+        assert_eq!(args.last().unwrap(), "/out/playlist.m3u8");
+        // Without a selection the first audio is taken, if there is one.
+        let default = build_audio_transcode_args(Path::new("/in.mkv"), Path::new("/out"), None);
+        assert!(default.contains(&"0:a:0?".to_string()));
+        assert_eq!(
+            build_packaged_args(
+                TranscodeKind::AudioTranscode,
+                Path::new("/in.mkv"),
+                Path::new("/out"),
+                Some(3)
+            )
+            .unwrap(),
+            args
+        );
+    }
+
+    #[test]
+    fn packaged_variants_map_the_selected_audio_and_fall_back_to_a_full_encode() {
+        let remux = build_packaged_args(
+            TranscodeKind::Remux,
+            Path::new("/in.mkv"),
+            Path::new("/out"),
+            Some(2),
+        )
+        .unwrap();
+        assert!(
+            remux
+                .join(" ")
+                .starts_with("-y -i /in.mkv -map 0:v:0? -map 0:2 -sn -dn -c copy")
+        );
+        assert_eq!(
+            build_packaged_args(
+                TranscodeKind::Remux,
+                Path::new("/in.mkv"),
+                Path::new("/out"),
+                None
+            )
+            .unwrap(),
+            build_remux_args(Path::new("/in.mkv"), Path::new("/out"))
+        );
+        assert!(
+            build_packaged_args(
+                TranscodeKind::Transcode,
+                Path::new("/in.mkv"),
+                Path::new("/out"),
+                Some(-1)
+            )
+            .is_err()
+        );
+        assert_eq!(
+            packaged_fallback(TranscodeKind::Remux),
+            Some(TranscodeKind::Transcode)
+        );
+        assert_eq!(
+            packaged_fallback(TranscodeKind::AudioTranscode),
+            Some(TranscodeKind::Transcode)
+        );
+        // A full encode has nothing cheaper to fall back from.
+        assert_eq!(packaged_fallback(TranscodeKind::Transcode), None);
+        let fallback = build_packaged_args(
+            TranscodeKind::Transcode,
+            Path::new("/in.mkv"),
+            Path::new("/out"),
+            Some(2),
+        )
+        .unwrap();
+        assert!(fallback.contains(&"libx264".to_string()));
+        assert!(fallback.contains(&"0:2".to_string()));
+    }
+
+    #[test]
+    fn on_demand_hardware_runs_keep_seek_timeline_and_audio() {
+        use crate::services::transcode::hwaccel::{HwAccel, VideoEncoder};
+        let vaapi = VideoEncoder::hardware(HwAccel::Vaapi, Path::new("/dev/dri/renderD128"));
+        let run = OnDemandEncode {
+            start_segment: 10,
+            audio_stream: Some(2),
+            audio_only: false,
+            burn: None,
+            encoder: &vaapi,
+            limit: None,
+        };
+        let args = build_on_demand_encode_args(Path::new("/in.mkv"), Path::new("/out"), &run);
+        let joined = args.join(" ");
+        // The device is opened before the input; the seek still precedes the input.
+        assert!(joined.starts_with("-y -init_hw_device vaapi=librarian_va:/dev/dri/renderD128 -filter_hw_device librarian_va -ss 60 -i /in.mkv -map 0:v:0? -map 0:2 -vf format=nv12,hwupload -c:v h264_vaapi"), "{joined}");
+        assert_eq!(after(&args, "-output_ts_offset").as_deref(), Some("60"));
+        assert_eq!(after(&args, "-start_number").as_deref(), Some("10"));
+        assert_eq!(after(&args, "-af").as_deref(), Some(AAC_CHANNEL_LAYOUTS));
+        assert!(!args.contains(&"libx264".to_string()));
+
+        // Burned-in subtitles are uploaded after the overlay, inside the same graph.
+        let burn = BurnIn::Stream(4);
+        let burned = build_on_demand_encode_args(
+            Path::new("/in.mkv"),
+            Path::new("/out"),
+            &OnDemandEncode {
+                burn: Some(&burn),
+                ..run
+            },
+        )
+        .join(" ");
+        assert!(
+            burned.contains(
+                "-filter_complex [0:v:0]setpts=PTS+10/TB[picture];[picture][1:4]overlay=eof_action=pass,setpts=PTS-10/TB,format=nv12,hwupload[burned]"
+            ),
+            "{burned}"
+        );
+        assert!(!burned.contains("-vf "));
+
+        // Audio-only runs never open a device.
+        let audio = build_on_demand_encode_args(
+            Path::new("/in.m4b"),
+            Path::new("/out"),
+            &OnDemandEncode {
+                audio_only: true,
+                audio_stream: None,
+                ..run
+            },
+        );
+        assert!(!audio.contains(&"-init_hw_device".to_string()));
+        assert!(!audio.contains(&"h264_vaapi".to_string()));
+        assert!(audio.contains(&"-vn".to_string()));
+
+        // Software runs are exactly what they were.
+        let software = build_on_demand_encode_args(
+            Path::new("/in.mkv"),
+            Path::new("/out"),
+            &OnDemandEncode {
+                encoder: &VideoEncoder::Software,
+                ..run
+            },
+        );
+        assert_eq!(
+            software,
+            build_on_demand_transcode_args(
+                Path::new("/in.mkv"),
+                Path::new("/out"),
+                10,
+                Some(2),
+                false
+            )
+        );
+
+        // Cast output limits compose cleanly with VAAPI: software scale before hwupload,
+        // single -vf, and capped hardware rate control without duplicate -maxrate/-bufsize.
+        let limit = OutputLimit {
+            max_height: 720,
+            max_video_kbps: 4000,
+        };
+        let limited_hw = build_on_demand_encode_args(
+            Path::new("/in.mkv"),
+            Path::new("/out"),
+            &OnDemandEncode {
+                limit: Some(&limit),
+                ..run
+            },
+        );
+        let limited_hw_joined = limited_hw.join(" ");
+        assert!(
+            limited_hw_joined.contains("-vf scale=-2:'min(ih,720)',format=nv12,hwupload"),
+            "{limited_hw_joined}"
+        );
+        assert_eq!(limited_hw.iter().filter(|a| a.as_str() == "-vf").count(), 1);
+        assert_eq!(
+            limited_hw
+                .iter()
+                .filter(|a| a.as_str() == "-maxrate")
+                .count(),
+            1
+        );
+        assert!(
+            limited_hw_joined.contains("-b:v 4000k -maxrate 4000k -bufsize 8000k"),
+            "{limited_hw_joined}"
+        );
+
+        // Burn-in + output limit + VAAPI keeps scale after overlay and before hwupload.
+        let burned_limited_hw = build_on_demand_encode_args(
+            Path::new("/in.mkv"),
+            Path::new("/out"),
+            &OnDemandEncode {
+                burn: Some(&burn),
+                limit: Some(&limit),
+                ..run
+            },
+        )
+        .join(" ");
+        assert!(
+            burned_limited_hw.contains(
+                "overlay=eof_action=pass,setpts=PTS-10/TB,scale=-2:'min(ih,720)',format=nv12,hwupload[burned]"
+            ),
+            "{burned_limited_hw}"
+        );
+        assert!(!burned_limited_hw.contains("-vf "), "{burned_limited_hw}");
     }
 
     #[test]

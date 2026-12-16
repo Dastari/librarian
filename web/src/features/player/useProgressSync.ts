@@ -28,7 +28,8 @@ export type PlaybackDetails = { method: "direct" | "hls" | "transcode" | "cast";
 export function playbackDetails(source: { isHls: boolean; info: { transcode_decision?: string | null; resolution?: string | null; audio_codec?: string | null; size_bytes?: number | null; duration?: number | null } | null } | null | undefined): PlaybackDetails | null {
   if (!source) return null;
   const info = source.info;
-  const method = !source.isHls ? "direct" : info?.transcode_decision === "transcode" ? "transcode" : "hls";
+  // Converting only the audio still transcodes: report it with the full conversions.
+  const method = !source.isHls ? "direct" : info?.transcode_decision === "transcode" || info?.transcode_decision === "audio_transcode" ? "transcode" : "hls";
   const quality = info?.resolution || (info?.audio_codec ? info.audio_codec.toUpperCase() : null);
   // A direct file's average rate; a stream's is whatever the server makes of it.
   const bitrate = method === "direct" && info?.size_bytes && info.duration ? Math.round((info.size_bytes * 8) / info.duration) : null;

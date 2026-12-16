@@ -119,7 +119,7 @@ macro_rules! all_rows {
 /// Rows to rewrite through an update mutation: the id and the input for it.
 type RewriteRows = Vec<(String, serde_json::Value)>;
 
-fn marker_key(library_id: &str) -> String {
+pub(super) fn marker_key(library_id: &str) -> String {
     format!("{MOVE_MARKER_PREFIX}{library_id}")
 }
 

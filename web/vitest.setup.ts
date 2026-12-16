@@ -59,6 +59,33 @@ if (typeof window !== "undefined") {
   // jsdom logs "Not implemented" for these; the components only use them for polish.
   Object.defineProperty(window, "scrollTo", { configurable: true, writable: true, value: () => {} });
   if (!("PointerEvent" in window)) Object.defineProperty(window, "PointerEvent", { writable: true, value: MouseEvent });
+
+  // Vitest 5.1.2 looks up jsdom Blob bytes in `jsdom/lib/generated/idl/utils.js`, which
+  // jsdom 31.3 moved to `webidl2js-internals.js`. Bridge `URL.createObjectURL` for jsdom Blobs
+  // when needed; becomes a no-op once Vitest adds `webidl2js-internals.js`.
+  try {
+    URL.revokeObjectURL(URL.createObjectURL(new window.Blob()));
+  } catch {
+    const originalCreateObjectURL = URL.createObjectURL.bind(URL);
+    const { createRequire } = await import("node:module");
+    const { Blob: NodeBlob } = await import("node:buffer");
+    const require = createRequire(import.meta.url);
+    const { implForWrapper } = require("jsdom/lib/generated/idl/webidl2js-internals.js") as {
+      implForWrapper?: (wrapper: unknown) => { _bytes?: Uint8Array<ArrayBuffer>; _buffer?: Uint8Array<ArrayBuffer> } | undefined;
+    };
+    URL.createObjectURL = (obj: Blob | MediaSource) => {
+      if (obj instanceof window.Blob && implForWrapper) {
+        const impl = implForWrapper(obj);
+        if (impl) {
+          const bytes = impl._bytes ?? impl._buffer ?? new Uint8Array(new ArrayBuffer(0));
+          return originalCreateObjectURL(
+            new NodeBlob([bytes], { type: obj.type }) as unknown as Blob,
+          );
+        }
+      }
+      return originalCreateObjectURL(obj);
+    };
+  }
 }
 
 afterEach(async () => {

@@ -284,6 +284,35 @@ impl<'a> CastDevice<'a> {
         Ok(ChannelMessage::Raw(cast_message))
     }
 
+    /// Parses and removes every message that arrived while waiting for other replies. Messages
+    /// that cannot be parsed are returned raw. Librarian extension for long-lived connections.
+    pub fn take_buffered(&self) -> Vec<ChannelMessage> {
+        self.message_manager
+            .take_buffered()
+            .into_iter()
+            .map(|message| {
+                if self.connection.can_handle(&message) {
+                    if let Ok(parsed) = self.connection.parse(&message) {
+                        return ChannelMessage::Connection(parsed);
+                    }
+                } else if self.heartbeat.can_handle(&message) {
+                    if let Ok(parsed) = self.heartbeat.parse(&message) {
+                        return ChannelMessage::Heartbeat(parsed);
+                    }
+                } else if self.media.can_handle(&message) {
+                    if let Ok(parsed) = self.media.parse(&message) {
+                        return ChannelMessage::Media(parsed);
+                    }
+                } else if self.receiver.can_handle(&message) {
+                    if let Ok(parsed) = self.receiver.parse(&message) {
+                        return ChannelMessage::Receiver(parsed);
+                    }
+                }
+                ChannelMessage::Raw(message)
+            })
+            .collect()
+    }
+
     /// Connects to the cast device using provided ssl stream.
     ///
     /// # Arguments

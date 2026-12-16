@@ -17,7 +17,9 @@ const out = resolve(dirname(manifestPath), 'browser');
 mkdirSync(out, { recursive: true });
 const results = [];
 const selectedCases = process.env.PLAYBACK_CASE ? new RegExp(process.env.PLAYBACK_CASE) : null;
-const browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--autoplay-policy=no-user-gesture-required'] });
+// An already provisioned Chromium other than Playwright's default build (never downloaded here).
+const executablePath = process.env.PLAYBACK_CHROMIUM_PATH || undefined;
+const browser = await chromium.launch({ headless: true, executablePath, args: ['--no-sandbox', '--autoplay-policy=no-user-gesture-required'] });
 let page;
 let pageErrors = [];
 async function gql(query, variables = {}) {
@@ -27,9 +29,9 @@ async function gql(query, variables = {}) {
   assert(!body.errors, JSON.stringify(body.errors));
   return body.data;
 }
-async function login(viewport) {
-  const context = await browser.newContext({ viewport });
-  await context.tracing.start({ screenshots: true, snapshots: true });
+async function login(viewport, options = {}, on = browser, { trace = true } = {}) {
+  const context = await on.newContext({ viewport, ...options });
+  if (trace) await context.tracing.start({ screenshots: true, snapshots: true });
   page = await context.newPage();
   pageErrors = [];
   page.on('pageerror', (error) => pageErrors.push(String(error.stack ?? error)));
@@ -59,7 +61,7 @@ async function open(path) {
   await page.goto(`${base}${path}`, { waitUntil: 'domcontentloaded' });
   // A document load is not session readiness. Wait for the real authenticated
   // shell before mutating a fixture or starting another full-page navigation.
-  await expect(page.getByRole('button', { name: 'Account', exact: true })).toBeVisible({ timeout: 30000 });
+  await expect(page.getByRole('button', { name: /^Account\b/ })).toBeVisible({ timeout: 30000 });
 }
 async function decoded(selector = 'video') {
   await page.waitForFunction((tag) => {
@@ -70,7 +72,7 @@ async function decoded(selector = 'video') {
 }
 async function movie(kind) {
   await open(`/movies/${fixture.movies[kind].id}`);
-  await page.getByRole('button', { name: /^(Play|Resume)$/, exact: true }).first().click();
+  await page.getByRole('button', { name: /^(Play|Resume\b)/ }).first().click();
   await expect(page).toHaveURL(/\/watch\//);
 }
 async function progressRows(fileId) {
@@ -81,6 +83,61 @@ async function seedPosition(fileId, position, duration) {
   for (const row of rows) await gql('mutation($id:String!){deletePlaybackProgress(id:$id){success error}}', { id: row.id });
   const data = await gql('mutation($input:CreatePlaybackProgressInput!){createPlaybackProgress(input:$input){success error}}', { input: { userId: fixture.ownerId, mediaFileId: fileId, currentPosition: position, duration, progressPercent: position / duration * 100, isWatched: false } });
   assert(data.createPlaybackProgress.success, data.createPlaybackProgress.error);
+}
+
+/** Whether the burn-in fixture's white box is drawn in the frame on screen now (canvas read). */
+async function boxShown() {
+  return page.locator('video').evaluate((media) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = media.videoWidth; canvas.height = media.videoHeight;
+    const context = canvas.getContext('2d');
+    context.drawImage(media, 0, 0);
+    // The box is 200x40 at (60,120) of 320x180; sample its middle.
+    const x = Math.round(media.videoWidth * 70 / 320), y = Math.round(media.videoHeight * 125 / 180);
+    const data = context.getImageData(x, y, Math.round(media.videoWidth * 180 / 320), Math.round(media.videoHeight * 30 / 180)).data;
+    let sum = 0;
+    for (let i = 0; i < data.length; i += 4) sum += (data[i] + data[i + 1] + data[i + 2]) / 3;
+    return sum / (data.length / 4) > 200;
+  });
+}
+const videoState = () => page.locator('video').evaluate((m) => ({ position: m.currentTime, paused: m.paused, readyState: m.readyState, duration: m.duration, ended: m.ended, src: m.currentSrc }));
+async function pauseAt(seconds) {
+  await wake();
+  await page.getByRole('button', { name: 'Pause', exact: true }).click();
+  const seek = page.getByRole('slider', { name: 'Seek', exact: true });
+  await seek.focus(); await seek.press('Home');
+  for (let at = 0; at < seconds; at += 5) await seek.press('ArrowRight');
+  await expect.poll(() => page.locator('video').evaluate((m) => m.currentTime)).toBeGreaterThan(seconds - 0.5);
+  await expect.poll(() => page.locator('video').evaluate((m) => m.paused)).toBe(true);
+}
+async function openCaptionsSubmenu() {
+  await wake();
+  // Wait for subtitle tracks to finish loading so Glass's Settings menu does not re-render mid-open.
+  await expect(page.getByRole('button', { name: 'Captions', exact: true })).toBeVisible({ timeout: 15000 });
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const captionsTrigger = page.getByRole('menuitem', { name: 'Captions', exact: true });
+  await expect(captionsTrigger).toBeVisible();
+  await captionsTrigger.focus();
+  await page.keyboard.press('ArrowRight');
+}
+async function selectCaption(matcher) {
+  await openCaptionsSubmenu();
+  const item = typeof matcher === 'string'
+    ? page.getByRole('menuitemradio', { name: matcher, exact: true })
+    : page.getByRole('menuitemradio').filter({ hasText: matcher }).first();
+  await expect(item).toBeVisible();
+  await item.focus();
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Escape');
+}
+async function chooseBurn(label) {
+  await wake();
+  const trigger = page.getByRole('button', { name: 'Subtitle options', exact: true });
+  await trigger.click();
+  const group = page.getByRole('group', { name: 'Burned-in subtitles' }).or(page.getByRole('radiogroup', { name: 'Burned-in subtitles' }));
+  const item = label === 'None' ? group.getByRole('menuitemradio', { name: 'None', exact: true }) : group.getByRole('menuitemradio').filter({ hasNotText: /^None$/ }).first();
+  await item.click();
+  return trigger;
 }
 
 try {
@@ -102,16 +159,16 @@ try {
   await check('subtitles and paused audio language replacement', async () => {
     await movie('direct'); await decoded(); await wake();
     await page.getByRole('button', { name: 'Pause', exact: true }).click();
-    await page.getByRole('button', { name: 'Subtitles', exact: true }).click();
-    const captions = page.getByRole('menuitemradio').filter({ hasText: /eng|English/i });
-    await captions.first().click();
+    await expect.poll(() => page.locator('video').evaluate((m) => m.paused)).toBe(true);
+    await selectCaption(/eng|English/i);
     await page.getByRole('slider', { name: 'Seek', exact: true }).press('Home');
     await page.getByRole('slider', { name: 'Seek', exact: true }).press('ArrowRight');
-    await expect.poll(() => page.locator('video').evaluate((m) => Array.from(m.textTracks).some((t) => t.mode === 'showing' && Array.from(t.activeCues ?? []).some((c) => c.text.includes('Acceptance caption'))))).toBe(true);
+    await expect.poll(() => page.locator('video').evaluate((m) => Array.from(m.textTracks).some((t) => t.mode !== 'disabled' && Array.from(t.activeCues ?? []).some((c) => c.text.includes('Acceptance caption'))))).toBe(true);
+    await expect(page.locator('.fa-media-cues')).toContainText('Acceptance caption');
     await page.screenshot({ path: resolve(out, 'subtitles-desktop.png') });
-    await page.getByRole('button', { name: 'Subtitles', exact: true }).click();
-    await page.getByRole('menuitemradio', { name: 'Off', exact: true }).click();
+    await selectCaption('Off');
     await expect.poll(() => page.locator('video').evaluate((m) => Array.from(m.textTracks).every((t) => t.mode === 'disabled'))).toBe(true);
+    await wake();
     await page.getByRole('button', { name: 'Audio track', exact: true }).click();
     const languageResponse = page.waitForResponse((r) => r.url().includes(`/api/media/${fixture.movies.direct.mediaFileId}/info?audioStream=2`));
     await page.getByRole('menuitemradio').filter({ hasText: /fra|French/i }).first().click();
@@ -122,13 +179,255 @@ try {
     await page.getByRole('button', { name: 'Play', exact: true }).click();
     return decoded();
   });
+  for (const kind of ['direct', 'transcode']) await check(`paused ${kind} subtitle offset and track reattachment keeps pause and position`, async () => {
+    const target = fixture.movies[kind];
+    await movie(kind); await decoded();
+    await pauseAt(5);
+    await selectCaption(/eng|English/i);
+    await expect.poll(() => page.locator('video').evaluate((m) => Array.from(m.textTracks).some((t) => t.mode !== 'disabled' && Array.from(t.activeCues ?? []).some((c) => c.text.includes('Acceptance caption'))))).toBe(true);
+    await expect(page.locator('.fa-media-cues')).toContainText('Acceptance caption');
+    // Adjust subtitle timing offset while paused -> track URLs change and trigger controller re-attach.
+    const offsetResponse = page.waitForResponse((r) => r.url().includes(`/api/media/${target.mediaFileId}/subtitles/`) && r.url().includes('offsetMs=-250'));
+    await wake();
+    await page.getByRole('button', { name: 'Subtitle options', exact: true }).click();
+    await page.getByRole('menuitem', { name: /Earlier by/ }).click();
+    assert.equal((await offsetResponse).status(), 200);
+    await page.keyboard.press('Escape');
+    await expect.poll(() => page.locator('video').evaluate((m) => m.readyState), { timeout: 30000 }).toBeGreaterThanOrEqual(2);
+    await page.waitForTimeout(1500);
+    const afterOffset = await videoState();
+    assert(afterOffset.paused, `${kind}: subtitle timing offset reattach must stay paused`);
+    assert(afterOffset.position > 4.2 && afterOffset.position < 7.5, `${kind}: position after offset ${afterOffset.position}`);
+    await expect(page.locator('.fa-media-cues')).toContainText('Acceptance caption');
+    // Background subtitle addition via GraphQL (simulating a scan/download) also re-attaches while paused.
+    const created = await gql('mutation($input:CreateSubtitleInput!){createSubtitle(input:$input){success error subtitle{id}}}', {
+      input: {
+        mediaFileId: target.mediaFileId,
+        sourceType: 'sidecar',
+        filePath: target.sidecarSubtitlePath,
+        codec: 'subrip',
+        language: 'spa',
+        title: 'Spanish scan subtitle',
+        isDefault: false,
+        isForced: false,
+        isHearingImpaired: false,
+      },
+    });
+    assert.equal(created.createSubtitle.success, true, created.createSubtitle.error);
+    try {
+      await openCaptionsSubmenu();
+      await expect(page.getByRole('menuitemradio').filter({ hasText: /Spanish|spa/i }).first()).toBeVisible({ timeout: 15000 });
+      await page.keyboard.press('Escape');
+      await page.keyboard.press('Escape');
+      await page.waitForTimeout(1500);
+      const afterScan = await videoState();
+      assert(afterScan.paused, `${kind}: background subtitle addition must stay paused`);
+      assert(afterScan.position > 4.2 && afterScan.position < 7.5, `${kind}: position after scan ${afterScan.position}`);
+      await wake();
+      await page.getByRole('button', { name: 'Play', exact: true }).click();
+      return { afterOffset, afterScan, playing: await decoded() };
+    } finally {
+      await gql('mutation($id:String!){deleteSubtitle(id:$id){success error}}', { id: created.createSubtitle.subtitle.id });
+    }
+  });
+  await check('slow seek recovers automatically after transient 503 Retry-After', async () => {
+    const fileId = fixture.movies.transcode.mediaFileId;
+    const pattern = `**/api/media/${fileId}/hls/seg_004.ts*`;
+    let seeked = false;
+    let attemptsAfterSeek = 0;
+    const statuses = [];
+    const onResponse = (r) => { if (r.url().includes(`/api/media/${fileId}/hls/seg_004.ts`)) statuses.push(r.status()); };
+    page.on('response', onResponse);
+    await page.route(pattern, async (route) => {
+      if (!seeked) {
+        await route.fulfill({ status: 503, headers: { 'Retry-After': '1', 'Cache-Control': 'no-store' }, body: '' });
+        return;
+      }
+      attemptsAfterSeek += 1;
+      // 4 consecutive 503s exceed hls.js's internal retries (initial + 2) so useMediaSource's Retry-After recovery runs.
+      if (attemptsAfterSeek <= 4) {
+        await route.fulfill({ status: 503, headers: { 'Retry-After': '1', 'Cache-Control': 'no-store' }, body: '' });
+        return;
+      }
+      await route.continue();
+    });
+    try {
+      await open('/');
+      await seedPosition(fileId, 0, 30);
+      await movie('transcode'); await decoded();
+      await wake();
+      await page.getByRole('button', { name: 'Pause', exact: true }).click();
+      const seek = page.getByRole('slider', { name: 'Seek', exact: true });
+      await seek.focus(); await seek.press('Home');
+      for (let i = 0; i < 5; i += 1) await seek.press('ArrowRight');
+      seeked = true;
+      await expect.poll(() => statuses.includes(200), { timeout: 60000 }).toBe(true);
+      await expect.poll(() => page.locator('video').evaluate((m) => m.readyState), { timeout: 30000 }).toBeGreaterThanOrEqual(2);
+      await page.waitForTimeout(1000);
+      const recovered = await videoState();
+      assert(recovered.paused, 'paused seek recovering after 503 must stay paused');
+      assert(recovered.position >= 24, `seek target ${recovered.position}`);
+      assert(statuses.filter((code) => code === 503).length >= 4, `expected 503s before recovery: ${JSON.stringify(statuses)}`);
+      await expect(page.getByRole('button', { name: /^Retry( playback)?$/ })).toHaveCount(0);
+      await wake();
+      await page.getByRole('button', { name: 'Play', exact: true }).click();
+      const playing = await decoded();
+      assert(playing.position >= 24, `played at ${playing.position}`);
+      return { attemptsAfterSeek, statuses, recovered, playing };
+    } finally {
+      await page.unroute(pattern);
+      page.off('response', onResponse);
+    }
+  });
+  await check('streamed transcode paused audio change keeps pause and position', async () => {
+    await movie('transcode'); await decoded();
+    await pauseAt(10);
+    await wake();
+    await page.getByRole('button', { name: 'Audio track', exact: true }).click();
+    const languageResponse = page.waitForResponse((r) => r.url().includes(`/api/media/${fixture.movies.transcode.mediaFileId}/info?audioStream=`));
+    await page.getByRole('menuitemradio').filter({ hasText: /fra|French|Audio 2/i }).first().click();
+    const response = await languageResponse;
+    assert.equal(response.status(), 200);
+    assert.equal((await response.json()).transcode_decision, 'transcode');
+    await expect.poll(() => page.locator('video').evaluate((m) => m.readyState)).toBeGreaterThanOrEqual(2);
+    const paused = await videoState();
+    assert(paused.paused, 'Changing language on a streamed transcode must preserve pause');
+    assert(paused.position > 9.5 && paused.position < 12, `position ${paused.position}`);
+    await wake();
+    await page.getByRole('button', { name: 'Play', exact: true }).click();
+    return { paused, playing: await decoded() };
+  });
+  await check('paused burn-in selection draws the subtitle where it is paused, then plays', async () => {
+    await movie('burn'); await decoded();
+    await pauseAt(10);
+    const before = await boxShown();
+    const info = page.waitForResponse((r) => r.url().includes(`/api/media/${fixture.movies.burn.mediaFileId}/info?burnSubtitle=`));
+    const trigger = await chooseBurn();
+    assert.equal((await info).status(), 200);
+    // Focus goes back to the menu's button, not to the page.
+    await expect(trigger).toBeFocused();
+    await expect.poll(() => page.locator('video').evaluate((m) => m.readyState), { timeout: 45000 }).toBeGreaterThanOrEqual(2);
+    await expect.poll(boxShown, { timeout: 15000 }).toBe(true);
+    const paused = await videoState();
+    assert(paused.paused, 'Burning a subtitle in must preserve pause');
+    assert(paused.position > 9.5 && paused.position < 12, `position ${paused.position}`);
+    assert(paused.src.startsWith('blob:'), 'burned-in variant plays through hls.js');
+    await page.screenshot({ path: resolve(out, 'burn-in-paused-desktop.png') });
+    await wake();
+    await page.getByRole('button', { name: 'Play', exact: true }).click();
+    const playing = await decoded();
+    // Seek into the middle of the long cue (from 9 s to 20 s): drawn after an on-demand restart.
+    const seek = page.getByRole('slider', { name: 'Seek', exact: true });
+    await seek.focus(); await seek.press('Home');
+    for (let i = 0; i < 3; i += 1) await seek.press('ArrowRight');
+    await expect.poll(() => page.locator('video').evaluate((m) => m.currentTime), { timeout: 45000 }).toBeGreaterThan(15.2);
+    await expect.poll(boxShown, { timeout: 15000 }).toBe(true);
+    // Turning it off goes back to the plain stream, still playing.
+    await chooseBurn('None');
+    await expect.poll(() => page.locator('video').evaluate((m) => !m.paused && m.readyState >= 3), { timeout: 45000 }).toBe(true);
+    return { before, paused, playing };
+  });
+  await check('burn-in with an unknown length plays to the end of the stream', async () => {
+    const infoResponse = page.waitForResponse((r) => r.url().includes(`/api/media/${fixture.movies.burnUnknown.mediaFileId}/info`) && !r.url().includes('burnSubtitle'));
+    await movie('burnUnknown');
+    assert.equal((await (await infoResponse).json()).duration, 0);
+    await decoded();
+    const info = page.waitForResponse((r) => r.url().includes(`/api/media/${fixture.movies.burnUnknown.mediaFileId}/info?burnSubtitle=`));
+    await chooseBurn();
+    const burnInfo = await info;
+    assert.equal(burnInfo.status(), 200, 'an unknown length must not refuse burn-in');
+    const played = await decoded();
+    // The growing playlist ends with the file; then its length is known and the end is reachable.
+    await expect.poll(() => page.locator('video').evaluate((m) => m.duration), { timeout: 90000 }).toBeGreaterThan(35);
+    const seek = page.getByRole('slider', { name: 'Seek', exact: true });
+    await seek.focus(); await seek.press('Home');
+    for (let i = 0; i < 6; i += 1) await seek.press('ArrowRight');
+    await expect.poll(() => page.locator('video').evaluate((m) => m.currentTime), { timeout: 30000 }).toBeGreaterThan(31.2);
+    await expect.poll(boxShown, { timeout: 15000 }).toBe(true);
+    await expect.poll(() => page.locator('video').evaluate((m) => m.ended), { timeout: 30000 }).toBe(true);
+    await expect(page.getByRole('button', { name: /^Retry( playback)?$/ })).toHaveCount(0);
+    return { played, end: await videoState() };
+  });
+  await check('streamed transcode progress resume starts at the saved position', async () => {
+    await open('/');
+    await seedPosition(fixture.movies.transcode.mediaFileId, 15, 30);
+    await movie('transcode');
+    const playing = await decoded();
+    assert(playing.position >= 14.5, `resumed at ${playing.position}`);
+    return playing;
+  });
+  await check('direct play seeks with byte ranges', async () => {
+    const ranges = [];
+    page.on('response', (r) => { if (r.url().includes(`/api/media/${fixture.movies.direct.mediaFileId}/stream`)) ranges.push({ status: r.status(), range: r.request().headers().range ?? null }); });
+    await movie('direct'); await decoded();
+    const seek = page.getByRole('slider', { name: 'Seek', exact: true });
+    await wake(); await seek.focus(); await seek.press('End'); await seek.press('ArrowLeft'); await seek.press('ArrowLeft');
+    await expect.poll(() => page.locator('video').evaluate((m) => m.currentTime)).toBeGreaterThan(19);
+    assert(ranges.some((r) => r.status === 206), JSON.stringify(ranges));
+    return { ranges };
+  });
+  await check('slow packaged resume waits at the saved position, then plays from it', async () => {
+    const slow = fixture.movies.slow;
+    await open('/');
+    await seedPosition(slow.mediaFileId, 36, 48);
+    const started = Date.now();
+    const requests = [];
+    const onResponse = (r) => { if (r.url().includes(`/api/media/${slow.mediaFileId}/hls/`)) requests.push({ at: Date.now() - started, status: r.status(), url: r.url().replace(/^.*\/hls\//, '').replace(/\?.*$/, '') }); };
+    page.on('response', onResponse);
+    const lowest = [];
+    const watcher = setInterval(async () => { try { const rows = await progressRows(slow.mediaFileId); if (rows[0]) lowest.push(rows[0].currentPosition); } catch {} }, 2000);
+    try {
+      await movie('slow');
+      // Packaging reads the source at playback speed: segment 6 (36 s) is far off.
+      await expect(page.getByRole('status').filter({ hasText: 'Preparing this part of the file' })).toBeVisible({ timeout: 30000 });
+      const waiting = { ...(await videoState()), afterMs: Date.now() - started };
+      const playing = await (async () => {
+        await page.waitForFunction(() => { const m = document.querySelector('video'); return m && !m.paused && m.readyState >= 3 && m.currentTime > 36.25; }, null, { timeout: 120000, polling: 500 });
+        return { ...(await videoState()), afterMs: Date.now() - started };
+      })();
+      const segments = requests.filter((r) => r.url.startsWith('seg_'));
+      assert(segments.length > 0 && segments.every((r) => Number(r.url.slice(4, 7)) >= 6), `segments before the resume point were fetched: ${JSON.stringify(segments)}`);
+      assert(lowest.every((position) => position >= 35), `progress regressed while waiting: ${lowest}`);
+      await expect(page.getByRole('button', { name: /^Retry( playback)?$/ })).toHaveCount(0);
+      return { waiting, playing, progress: lowest, requests: requests.slice(0, 40) };
+    } finally { clearInterval(watcher); page.off('response', onResponse); }
+  });
+  await check('paused language change beyond the packaged part keeps pause and position', async () => {
+    const slow = fixture.movies.slow;
+    await open('/');
+    await seedPosition(slow.mediaFileId, 30, 48);
+    await movie('slow');
+    await page.waitForFunction(() => { const m = document.querySelector('video'); return m && !m.paused && m.readyState >= 3 && m.currentTime > 30.25; }, null, { timeout: 120000, polling: 500 });
+    await wake();
+    await page.getByRole('button', { name: 'Pause', exact: true }).click();
+    await expect.poll(() => page.locator('video').evaluate((m) => m.paused)).toBe(true);
+    const at = await page.locator('video').evaluate((m) => m.currentTime);
+    await wake();
+    await page.getByRole('button', { name: 'Audio track', exact: true }).click();
+    const started = Date.now();
+    const languageResponse = page.waitForResponse((r) => r.url().includes(`/api/media/${slow.mediaFileId}/info?audioStream=`));
+    await page.getByRole('menuitemradio').filter({ hasText: /fra|French/i }).first().click();
+    assert.equal((await languageResponse).status(), 200);
+    // The new language is packaged from the start, slowly: it waits, paused, at the same place.
+    await expect(page.getByRole('status').filter({ hasText: 'Preparing this part of the file' })).toBeVisible({ timeout: 30000 });
+    await page.waitForFunction(() => { const m = document.querySelector('video'); return m && m.readyState >= 2 && m.src; }, null, { timeout: 120000, polling: 500 });
+    await page.waitForTimeout(1500);
+    const ready = { ...(await videoState()), afterMs: Date.now() - started };
+    assert(ready.paused, 'A language change while paused must stay paused once ready');
+    assert(Math.abs(ready.position - at) < 1, `position ${ready.position}, paused at ${at}`);
+    await wake();
+    await page.getByRole('button', { name: 'Play', exact: true }).click();
+    const playing = await decoded();
+    assert(playing.position >= at, `played from ${playing.position}`);
+    return { at, ready, playing };
+  });
   await check('episode Home resume identity and natural next', async () => {
     await open('/');
     const [first, second] = fixture.show.episodes;
     await seedPosition(first.mediaFileId, 9, 30);
     await page.reload({ waitUntil: 'domcontentloaded' });
-    await expect(page.getByRole('button', { name: 'Account', exact: true })).toBeVisible({ timeout: 30000 });
-    await page.getByRole('button').filter({ hasText: 'Acceptance Show' }).first().click();
+    await expect(page.getByRole('button', { name: /^Account\b/ })).toBeVisible({ timeout: 30000 });
+    await page.getByRole('button', { name: /Acceptance Show/ }).first().click();
     await expect(page).toHaveURL(new RegExp(`/watch/${first.mediaFileId}`));
     await decoded();
     assert(await page.locator('video').evaluate((m) => m.currentTime >= 8.5));
@@ -193,7 +492,7 @@ try {
     await decoded('audio');
     await page.getByRole('slider', { name: 'Seek', exact: true }).press('Home');
     await page.getByRole('slider', { name: 'Seek', exact: true }).press('ArrowRight');
-    await page.getByRole('button', { name: 'Pause', exact: true }).click();
+    await page.getByRole('region', { name: 'Now playing' }).getByRole('button', { name: 'Pause', exact: true }).click();
     await expect.poll(async () => (await progressRows(a.mediaFileId))[0]?.currentPosition).toBeGreaterThanOrEqual(5);
     const aRows = await progressRows(a.mediaFileId);
     const bRows = await progressRows(b.mediaFileId);
@@ -205,23 +504,24 @@ try {
   });
   await check('missing file actionable error', async () => {
     await movie('missing');
-    await expect(page.getByRole('alert')).toContainText(/missing|unavailable|not found/i);
-    await expect(page.getByRole('button', { name: 'Retry playback', exact: true })).toBeVisible();
+    await expect(page.getByRole('alert')).toBeVisible();
+    await expect(page.getByRole('status')).toContainText(/missing|unavailable|not found/i);
+    await expect(page.getByRole('button', { name: /^Retry( playback)?$/ })).toBeVisible();
   });
   await check('source failure Retry recovers actual decode', async () => {
     const pattern = `**/api/media/${fixture.movies.direct.mediaFileId}/info*`;
     await page.route(pattern, (route) => route.fulfill({ status: 503, body: 'Acceptance temporary failure' }));
     await movie('direct');
-    await expect(page.getByRole('button', { name: 'Retry playback', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: /^Retry( playback)?$/ })).toBeVisible();
     await page.unroute(pattern);
-    await page.getByRole('button', { name: 'Retry playback', exact: true }).click();
+    await page.getByRole('button', { name: /^Retry( playback)?$/ }).click();
     return decoded();
   });
   await check('casting empty state and focus return', async () => {
     await movie('direct'); await decoded(); await wake();
-    const trigger = page.getByRole('button', { name: 'Cast', exact: true });
+    const trigger = page.getByRole('button', { name: /^Cast( to a device)?$/ });
     await trigger.click();
-    const dialog = page.getByRole('dialog', { name: 'Casting', exact: true });
+    const dialog = page.getByRole('dialog', { name: /^Cast(ing)?$/ });
     await expect(dialog).toContainText('No receivers found');
     await expect(dialog.getByRole('button', { name: 'Start casting', exact: true })).toBeDisabled();
     await page.keyboard.press('Escape');
@@ -234,25 +534,70 @@ try {
     await page.getByRole('button', { name: /^(Play|Resume)$/, exact: true }).first().click();
     await expect(page.getByRole('alert')).toContainText(/unavailable|retry|failed/i);
     await page.unroute(pattern);
-    await page.getByRole('button', { name: 'Retry', exact: true }).click();
+    await page.getByRole('button', { name: /^Retry( playback)?$/ }).click();
     return decoded('audio');
   });
   await check('persistent HLS segment failure terminates and Retry recovers', async () => {
     const pattern = `**/api/media/${fixture.movies.remux.mediaFileId}/hls/*.ts*`;
     await page.route(pattern, (route) => route.fulfill({ status: 404, body: 'Acceptance unavailable segment' }));
     await movie('remux');
-    await expect(page.getByRole('button', { name: 'Retry playback', exact: true })).toBeVisible({ timeout: 70000 });
+    await expect(page.getByRole('button', { name: /^Retry( playback)?$/ })).toBeVisible({ timeout: 70000 });
     await page.unroute(pattern);
-    await page.getByRole('button', { name: 'Retry playback', exact: true }).click();
+    await page.getByRole('button', { name: /^Retry( playback)?$/ }).click();
     return decoded();
   });
   await context.tracing.stop({ path: resolve(out, 'desktop-trace.zip') });
   await context.close();
-  for (const viewport of [{ width: 390, height: 844 }, { width: 834, height: 1112 }]) {
-    context = await login(viewport);
+  {
+    // A browser that refuses sound without a gesture: a fresh load of /watch has none.
+    const strict = await chromium.launch({
+      headless: true,
+      executablePath,
+      ignoreDefaultArgs: ['--mute-audio'],
+      args: ['--no-sandbox', '--autoplay-policy=document-user-activation-required'],
+    });
+    try {
+      // Do not start Playwright DOM-snapshot tracing on this context: snapshots run with userGesture:true in Chromium.
+      context = await login({ width: 1440, height: 900 }, {}, strict, { trace: false });
+      await check('autoplay refused leaves a focused, paused player with Play', async () => {
+        await open('/');
+        await seedPosition(fixture.movies.direct.mediaFileId, 0, 30);
+        const infoResponse = page.waitForResponse((r) => r.url().includes(`/api/media/${fixture.movies.direct.mediaFileId}/info`));
+        await page.goto(`${base}/watch/${fixture.movies.direct.mediaFileId}`, { waitUntil: 'domcontentloaded' });
+        assert.equal((await infoResponse).status(), 200);
+        // Wait passively before any Playwright evaluate/locator call (CDP Runtime.evaluate grants user activation in Chromium).
+        await page.waitForTimeout(2500);
+        const refused = await videoState();
+        assert(refused.paused && refused.position < 0.5, JSON.stringify(refused));
+        assert(await page.evaluate(() => document.activeElement?.tagName === 'VIDEO'), 'the picture takes focus for shortcuts');
+        await expect(page.getByRole('alert')).toHaveCount(0);
+        await expect(page.getByRole('button', { name: /^Retry( playback)?$/ })).toHaveCount(0);
+        await wake();
+        await expect(page.getByRole('button', { name: 'Play', exact: true })).toBeVisible();
+        await page.getByRole('button', { name: 'Play', exact: true }).click();
+        return { refused, playing: await decoded() };
+      });
+      await context.close();
+    } finally { await strict.close(); }
+  }
+  for (const viewport of [{ width: 390, height: 844, mobile: true }, { width: 834, height: 1112, mobile: true }]) {
+    const { mobile, ...size } = viewport;
+    context = await login(size, mobile ? { isMobile: true, hasTouch: true, deviceScaleFactor: 2 } : {});
+    await check(`${viewport.width}px touch streamed transcode decode and seek`, async () => {
+      await movie('transcode'); await decoded();
+      await page.getByRole('button', { name: 'Pause', exact: true }).tap();
+      await expect.poll(() => page.locator('video').evaluate((m) => m.paused)).toBe(true);
+      const seek = page.locator('.fa-media-seek');
+      const box = await seek.boundingBox();
+      await page.touchscreen.tap(box.x + box.width * 0.6, box.y + box.height / 2);
+      await expect.poll(() => page.locator('video').evaluate((m) => m.currentTime), { timeout: 30000 }).toBeGreaterThan(12);
+      assert(await page.locator('video').evaluate((m) => m.paused), 'a seek while paused stays paused');
+      await page.getByRole('button', { name: 'Play', exact: true }).tap();
+      return decoded();
+    });
     await check(`${viewport.width}px decoded player controls fit`, async () => {
       await movie('direct'); await decoded(); await wake();
-      for (const name of ['Seek', 'Subtitles', 'Audio track', 'Fullscreen']) {
+      for (const name of ['Seek', 'Captions', 'Audio track', 'Full screen']) {
         const control = name === 'Seek' ? page.getByRole('slider', { name, exact: true }) : page.getByRole('button', { name, exact: true });
         await expect(control).toBeVisible();
         const box = await control.boundingBox();
@@ -271,7 +616,8 @@ try {
       await dialog.getByText('Acceptance Track 2', { exact: true }).click();
       await expect.poll(() => page.locator('audio').evaluate((m) => m.currentSrc)).toContain(fixture.album.tracks[1].mediaFileId);
       await decoded('audio');
-      await dialog.getByRole('button', { name: 'Pause', exact: true }).click();
+      const pauseScope = viewport.width < 768 ? dialog : page.getByRole('region', { name: 'Now playing' });
+      await pauseScope.getByRole('button', { name: 'Pause', exact: true }).click();
       await expect.poll(() => page.locator('audio').evaluate((m) => m.paused)).toBe(true);
       await page.screenshot({ path: resolve(out, `queue-${viewport.width}.png`) });
       await page.keyboard.press('Escape');

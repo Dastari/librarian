@@ -107,7 +107,11 @@ function columnsFor(libraries: Array<{ id: string; name: string }>) {
     column.accessor((row) => row.record.postProcessStatus ?? "waiting", {
       id: "import", header: "Import", width: 9, priority: 2, cardRole: "status",
       filter: filters.options({ field: "postProcessStatus", nullable: false, operators: ["in"], options: [...TORRENT_IMPORT_STATES, "waiting"].map((value) => ({ value, label: torrentImport(value === "waiting" ? null : value).label })) }),
-      cell: ({ row }) => { const state = torrentImport(row.original.record.postProcessStatus); return <Badge size="sm" marker="dot" tone={state.tone}>{state.label}</Badge>; },
+      cell: ({ row }) => {
+        const state = torrentImport(row.original.record.postProcessStatus);
+        const badge = <Badge size="sm" marker="dot" tone={state.tone}>{state.label}</Badge>;
+        return row.original.record.postProcessError ? <Tooltip content={row.original.record.postProcessError}><span>{badge}</span></Tooltip> : badge;
+      },
     }),
     column.accessor((row) => row.record.libraryId ?? "none", {
       id: "library", header: "Library", width: 9, priority: 5, cardRole: "hidden",
@@ -242,9 +246,9 @@ export function DownloadsPage() {
   );
 
   return (
-    <div data-print-flow className="page-gutter flex min-h-0 flex-1 flex-col gap-4 overflow-hidden py-4 md:py-6 [@media(max-height:35rem)]:gap-2 [@media(max-height:35rem)]:py-2">
+    <div data-print-flow className="flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-clip">
       <h1 className="sr-only">Downloads</h1>
-      <div data-print-flow className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">{table}</div>
+      <div data-print-flow className="flex min-h-0 min-w-0 flex-1 flex-col overflow-clip">{table}</div>
       {selected ? <TorrentDetail key={selected.id} open row={selected} rates={rates.byHash.get(selected.record.infoHash.toLowerCase())} actions={actions} onClose={() => setSelectedId(null)} finalFocus={finalFocus} /> : null}
 
       <AddTorrentDialog isOpen={adding} onOpenChange={setAdding} onAdded={refetch} />

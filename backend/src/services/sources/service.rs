@@ -328,6 +328,13 @@ impl SourcesService {
         self.manager.read().await.clone()
     }
 
+    /// The credential key configured outside the database (`LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE`),
+    /// if any. Never the legacy database-resident key: whatever needs a secret that GraphQL cannot
+    /// read (the restore verification seal, `services::restore_verification`) uses this.
+    pub(crate) fn configured_credential_key(&self) -> Option<&str> {
+        self.config.credential_key()
+    }
+
     /// Read the historical database-resident key only for compatibility while
     /// an operator performs the explicit external-key migration.
     async fn legacy_database_key(&self) -> Result<Option<String>> {

@@ -240,6 +240,7 @@ pub(super) async fn show(db: &Database, library: &Library) -> Show {
             status: None,
             auto_download: false,
             auto_download_mode: AutoDownloadMode::None,
+            monitor_from: None,
             quality_profile_id: None,
             path: None,
         },
@@ -437,6 +438,10 @@ pub(super) async fn library_scan_run(db: &Database, library: &Library) -> Librar
             reconciled_count: 0,
             summary: None,
             error_code: None,
+            stage_processed: None,
+            stage_total: None,
+            last_activity_at: None,
+            stage_timings: None,
         },
     )
     .await

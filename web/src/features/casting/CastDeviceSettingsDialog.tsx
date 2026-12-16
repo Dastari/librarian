@@ -99,6 +99,15 @@ export function CastDeviceDiscovery({ device }: { device: CastDevice }) {
           <Fact label="Name it reports" value={details.reportedName} />
           <Fact label="Description" value={details.descriptionUrl} mono />
           <Fact label="Description problem" value={details.descriptionError} />
+          <Fact label="URL base" value={details.dlna?.urlBase} mono />
+          <Fact label="Endpoint scope problem" value={details.dlna?.scopeError} />
+          <Fact label="AVTransport" value={details.dlna?.avTransport?.controlUrl} mono />
+          <Fact label="RenderingControl" value={details.dlna?.renderingControl?.controlUrl} mono />
+          <Fact label="ConnectionManager" value={details.dlna?.connectionManager?.controlUrl} mono />
+          <Fact
+            label="Advertised formats"
+            value={details.dlna?.sinkProtocols?.length ? `${details.dlna.sinkProtocols.length} HTTP sink format${details.dlna.sinkProtocols.length === 1 ? "" : "s"}` : undefined}
+          />
           <Fact label="Server" value={details.server} mono />
           <Fact label="USN" value={details.usn} mono />
           <Fact label="Services" value={details.services?.join(", ")} />

@@ -1,0 +1,90 @@
+# Monitoring choices and the scope of automatic downloads (design.md Q175–Q177).
+
+# A show's episodes, for choosing which of them download automatically.
+query ShowMonitoringEpisodes($showId: String!) {
+  episodes(where: { showId: { eq: $showId } }, orderBy: [{ season: ASC }, { episode: ASC }], page: { limit: 2000, offset: 0 }) {
+    edges {
+      node {
+        id
+        season
+        episode
+        title
+        airDate
+        airStamp
+        wanted
+        ignored
+        mediaFileId
+      }
+    }
+  }
+}
+
+mutation SetShowMonitoring($input: SetShowMonitoringInput!) {
+  setShowMonitoring(input: $input) {
+    success
+    error
+    aired
+    upcoming
+    show {
+      ...ShowFields
+    }
+  }
+}
+
+fragment AutomaticDownloadScopeFields on AutomaticDownloadScope {
+  enabled
+  targets
+  maxBytes
+  unsizedTargets
+  upcoming
+  ignored
+  inFlight
+  unmonitoredTitles
+  unmonitoredItems
+  sourcesEnabled
+  sourcesDisabled
+  token
+  libraries {
+    id
+    name
+    titles
+    targets
+    maxBytes
+    unsizedTargets
+  }
+  titles {
+    kind
+    id
+    name
+    libraryId
+    mode
+    monitorFrom
+    targets
+    seasons
+    ignored
+    upcoming
+    inFlight
+    maxBytes
+    minBytes
+    excluded
+  }
+}
+
+# Read-only: what the scheduler would search for now, with some titles left out.
+query AutomaticDownloadScope($excludeTitles: [MonitoredTitleInput!]) {
+  automaticDownloadScope(excludeTitles: $excludeTitles) {
+    ...AutomaticDownloadScopeFields
+  }
+}
+
+mutation ConfirmAutomaticDownloadScope($input: ConfirmAutomaticDownloadScopeInput!) {
+  confirmAutomaticDownloadScope(input: $input) {
+    success
+    error
+    changed
+    turnedOff
+    scope {
+      ...AutomaticDownloadScopeFields
+    }
+  }
+}

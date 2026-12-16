@@ -5,6 +5,21 @@ import { formatRelative, parseTimestamp } from "@/lib/format";
 
 export type CastDevice = CastDeviceFieldsFragment;
 
+export interface DlnaServiceEndpoint {
+  serviceType: string;
+  controlUrl: string;
+  scpdUrl?: string;
+}
+
+export interface DlnaDiscoveryEndpoints {
+  urlBase?: string;
+  avTransport?: DlnaServiceEndpoint;
+  renderingControl?: DlnaServiceEndpoint;
+  connectionManager?: DlnaServiceEndpoint;
+  sinkProtocols?: string[];
+  scopeError?: string;
+}
+
 /** What discovery learned about a receiver (`CastDevice.discoveryDetails`, written by the server's `cast::describe`). */
 export interface CastDiscoveryDetails {
   protocol?: "googleCast" | "dlna";
@@ -22,6 +37,16 @@ export interface CastDiscoveryDetails {
   usn?: string;
   services?: string[];
   descriptionError?: string;
+  dlna?: DlnaDiscoveryEndpoints;
+}
+
+export interface CastDeviceCapabilities {
+  canPlay: boolean;
+  canVolume: boolean;
+  canMute: boolean;
+  audioOnly: boolean;
+  blocker?: string;
+  volumeBlocker?: string;
 }
 
 export function discoveryDetails(device: Pick<CastDevice, "discoveryDetails">): CastDiscoveryDetails {
@@ -56,10 +81,119 @@ export function castProtocol(device: Pick<CastDevice, "deviceType">): CastProtoc
 
 export const PROTOCOL_LABEL: Record<CastProtocol, string> = { googleCast: "Google Cast", dlna: "DLNA", unknown: "Unknown" };
 
-/** "Google Cast", "Google Cast · audio only", "DLNA". */
-export function protocolLabel(device: Pick<CastDevice, "deviceType">): string {
-  const audio = device.deviceType.trim().toUpperCase() === "CHROMECAST_AUDIO";
-  return audio ? "Google Cast · audio only" : PROTOCOL_LABEL[castProtocol(device)];
+/** True when a DLNA renderer explicitly advertised only HTTP audio formats. */
+function dlnaIsAudioOnly(details: CastDiscoveryDetails): boolean {
+  const sinks = details.dlna?.sinkProtocols;
+  if (!sinks?.length) return false;
+  let hasAudio = false;
+  for (const entry of sinks) {
+    const parts = entry.split(":");
+    const proto = (parts[0] ?? "").trim().toLowerCase();
+    const format = (parts[2] ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+    if (proto !== "http-get" && proto !== "*") continue;
+    if (format === "*" || format === "*/*" || format.startsWith("video/")) return false;
+    if (format.startsWith("audio/")) hasAudio = true;
+  }
+  return hasAudio;
+}
+
+/** Capability checks derived from the receiver's persisted protocol and UPnP details. */
+export function castDeviceCapabilities(
+  device: Pick<CastDevice, "deviceType" | "enabled" | "playbackSupported" | "discoveryDetails">,
+): CastDeviceCapabilities {
+  const protocol = castProtocol(device);
+  const details = discoveryDetails(device);
+  const audioOnly =
+    device.deviceType.trim().toUpperCase() === "CHROMECAST_AUDIO" ||
+    (protocol === "dlna" && dlnaIsAudioOnly(details));
+
+  if (device.enabled === false) {
+    return {
+      canPlay: false,
+      canVolume: false,
+      canMute: false,
+      audioOnly,
+      blocker: "Turned off in Settings › Casting.",
+    };
+  }
+
+  if (protocol === "googleCast") {
+    if (device.playbackSupported !== true) {
+      return {
+        canPlay: false,
+        canVolume: false,
+        canMute: false,
+        audioOnly,
+        blocker: "This Google Cast receiver is not ready for playback.",
+      };
+    }
+    return { canPlay: true, canVolume: true, canMute: true, audioOnly };
+  }
+
+  if (protocol === "dlna") {
+    if (details.descriptionError) {
+      return {
+        canPlay: false,
+        canVolume: false,
+        canMute: false,
+        audioOnly,
+        blocker: `Could not read this DLNA renderer's description (${details.descriptionError}). Run discovery again when it is on.`,
+      };
+    }
+    if (details.dlna?.scopeError) {
+      return {
+        canPlay: false,
+        canVolume: false,
+        canMute: false,
+        audioOnly,
+        blocker: "This DLNA renderer's service URLs point outside its own address and cannot be used.",
+      };
+    }
+    const hasAvTransport = Boolean(details.dlna?.avTransport) || (device.playbackSupported === true && !details.dlna);
+    if (!hasAvTransport || device.playbackSupported !== true) {
+      const blocker = details.services?.length
+        ? "This DLNA device does not advertise an AVTransport playback service."
+        : "DLNA playback services have not been verified yet. Run discovery again to inspect this renderer.";
+      return {
+        canPlay: false,
+        canVolume: false,
+        canMute: false,
+        audioOnly,
+        blocker,
+      };
+    }
+    const hasRenderingControl =
+      Boolean(details.dlna?.renderingControl) ||
+      (!details.dlna && Boolean(details.services?.some((service) => service.toLowerCase().startsWith("renderingcontrol"))));
+    return {
+      canPlay: true,
+      canVolume: hasRenderingControl,
+      canMute: hasRenderingControl,
+      audioOnly,
+      volumeBlocker: hasRenderingControl
+        ? undefined
+        : "This DLNA renderer does not advertise RenderingControl for volume and mute.",
+    };
+  }
+
+  return {
+    canPlay: false,
+    canVolume: false,
+    canMute: false,
+    audioOnly,
+    blocker: "This receiver's protocol is not supported for playback.",
+  };
+}
+
+/** "Google Cast", "Google Cast · audio only", "DLNA", "DLNA · audio only". */
+export function protocolLabel(device: Pick<CastDevice, "deviceType" | "discoveryDetails">): string {
+  const protocol = castProtocol(device);
+  const audio =
+    device.deviceType.trim().toUpperCase() === "CHROMECAST_AUDIO" ||
+    (protocol === "dlna" && dlnaIsAudioOnly(discoveryDetails(device)));
+  if (audio && protocol === "googleCast") return "Google Cast · audio only";
+  if (audio && protocol === "dlna") return "DLNA · audio only";
+  return PROTOCOL_LABEL[protocol];
 }
 
 /** How the row came to exist. */
@@ -71,12 +205,9 @@ export function originLabel(device: Pick<CastDevice, "isManual" | "discoveryOrig
   return "Found on the network";
 }
 
-/** Why Librarian can't send video to it, or nothing when it can. */
+/** Why Librarian can't send media to it, or nothing when it can. */
 export function playbackBlocker(device: CastDevice): string | undefined {
-  if (device.enabled === false) return "Turned off in Settings › Casting.";
-  if (castProtocol(device) === "dlna") return "DLNA receivers are listed but can't play from Librarian yet.";
-  if (castProtocol(device) !== "googleCast" || device.playbackSupported !== true) return "Only Google Cast receivers can play.";
-  return undefined;
+  return castDeviceCapabilities(device).blocker;
 }
 
 /** "Samsung Electronics UA55KS8000", or the model alone. */
@@ -103,6 +234,7 @@ export function castDeviceState(device: CastDevice, now = Date.now()): EntitySta
 export function castDeviceForm(device: CastDevice): "tv" | "speaker" | "cast" {
   if (device.deviceType.trim().toUpperCase() === "CHROMECAST_AUDIO") return "speaker";
   const details = discoveryDetails(device);
+  if (castProtocol(device) === "dlna" && dlnaIsAudioOnly(details)) return "speaker";
   const said = [device.model, details.reportedName, details.modelDescription].filter(Boolean).join(" ").toLowerCase();
   if (/\btv\b|television|\[tv\]|bravia|tizen|webos|roku|shield|fire ?tv/.test(said)) return "tv";
   if (castProtocol(device) === "dlna") return /speaker|audio|sonos|receiver|\[av\]/.test(said) ? "speaker" : "tv";

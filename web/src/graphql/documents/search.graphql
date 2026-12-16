@@ -286,6 +286,18 @@ mutation SearchMissing($input: SearchMissingInput!) {
     error
     queued
     searched
+    outcome
+    retryScheduled
+    detail
+    upcoming
+    blockers {
+      area
+      level
+      title
+      detail
+      fixPath
+      fixLabel
+    }
   }
 }
 
