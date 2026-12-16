@@ -782,13 +782,9 @@ async fn graphql_cannot_filter_on_the_refresh_token_hash() {
 
     let db = DatabaseService::new(fixture().await).pool().clone();
     let admin = account(&db, "admin").await;
-    let schema = Schema::build(
-        RefreshTokenQueries::default(),
-        EmptyMutation,
-        EmptySubscription,
-    )
-    .data(db.clone())
-    .finish();
+    let schema = Schema::build(RefreshTokenQueries, EmptyMutation, EmptySubscription)
+        .data(db.clone())
+        .finish();
     let run = |document: &'static str| {
         let request = Request::new(document)
             .data(admin.clone())
