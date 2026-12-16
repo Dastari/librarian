@@ -800,12 +800,71 @@ async fn graphql_cannot_filter_on_the_refresh_token_hash() {
     // The administrator can list sessions...
     let listed = run("{ refreshTokens { edges { node { id } } } }").await;
     assert!(listed.errors.is_empty(), "{:?}", listed.errors);
-    // ...but cannot use the private hash as a lookup oracle.
+    // ...but cannot use the private hash as a lookup oracle: the field does not exist in the
+    // GraphQL filter, so validation rejects the document before any resolver runs.
     let filtered =
         run(r#"{ refreshTokens(where: { tokenHash: { eq: "00" } }) { edges { node { id } } } }"#)
             .await;
     assert!(
-        !filtered.errors.is_empty(),
-        "filtering on tokenHash through GraphQL must be refused"
+        filtered
+            .errors
+            .iter()
+            .any(|error| error.message.contains("tokenHash")),
+        "filtering on tokenHash through GraphQL must be refused: {:?}",
+        filtered.errors
     );
+    let nested = run(
+        r#"{ refreshTokens(where: { or: [{ not: { tokenHash: { eq: "00" } } }] }) { edges { node { id } } } }"#,
+    )
+    .await;
+    assert!(!nested.errors.is_empty(), "nested tokenHash filter refused");
+    let ordered =
+        run(r#"{ refreshTokens(orderBy: [{ tokenHash: ASC }]) { edges { node { id } } } }"#).await;
+    assert!(
+        !ordered.errors.is_empty(),
+        "tokenHash is not an order field"
+    );
+    let output = run("{ refreshTokens { edges { node { id tokenHash } } } }").await;
+    assert!(
+        !output.errors.is_empty(),
+        "tokenHash is not an output field"
+    );
+}
+
+/// The merged public schema never mentions the refresh-token hash: not as an output, a filter
+/// (including the nested and/or/not inputs, which reuse the same type) or an order field.
+#[tokio::test]
+async fn public_schema_has_no_refresh_token_hash_surface() {
+    let pool = crate::db::DbPool::connect("sqlite::memory:").await.unwrap();
+    let schema = crate::graphql::build_schema(
+        crate::db::Database::new(pool),
+        (),
+        Arc::new(ServicesManager::new()),
+    );
+    let sdl = schema.sdl();
+    for type_name in [
+        "type RefreshToken ",
+        "input RefreshTokenWhereInput ",
+        "input RefreshTokenOrderByInput ",
+    ] {
+        let start = sdl
+            .find(type_name)
+            .unwrap_or_else(|| panic!("{type_name} missing from SDL"));
+        let body = &sdl[start..start + sdl[start..].find('}').unwrap()];
+        assert!(!body.contains("tokenHash"), "{type_name} exposes tokenHash");
+        if type_name.starts_with("input RefreshTokenWhereInput") {
+            // The trusted filter is gone, the public ones remain.
+            assert!(body.contains("userId: StringFilter"), "{body}");
+            assert!(body.contains("sessionId: StringFilter"), "{body}");
+        }
+    }
+    // The generated Rust filter still carries the trusted field for the credential store.
+    let trusted = RefreshTokenWhereInput {
+        token_hash: Some(StringFilter {
+            eq: Some("00".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(trusted.token_hash.is_some());
 }

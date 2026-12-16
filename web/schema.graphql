@@ -14442,7 +14442,6 @@ input RefreshTokenOrderByInput {
 input RefreshTokenWhereInput {
 	id: StringFilter
 	userId: StringFilter
-	tokenHash: StringFilter
 	sessionId: StringFilter
 	sessionFamilyId: StringFilter
 	expiresAt: DateFilter

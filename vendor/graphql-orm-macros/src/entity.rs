@@ -1325,6 +1325,10 @@ pub(crate) struct FieldMetadata {
     /// the Rust entity, and generated trusted Rust Create/Update input structs.
     pub(crate) skip_input: bool,
     pub(crate) is_private: bool,
+    /// Local patch: a private field filterable only through the generated Rust WhereInput
+    /// (trusted repository reads). The GraphQL WhereInput skips it, so it never appears in
+    /// the public schema. Requires `private`.
+    pub(crate) trusted_filter: bool,
     pub(crate) sensitive: bool,
     pub(crate) is_date_field: bool,
     pub(crate) is_boolean_field: bool,
@@ -1508,6 +1512,7 @@ impl Default for FieldMetadata {
             skip_db: false,
             skip_input: false,
             is_private: false,
+            trusted_filter: false,
             sensitive: false,
             is_date_field: false,
             is_boolean_field: false,
@@ -1933,6 +1938,8 @@ pub(crate) fn parse_field_metadata(field: &Field) -> syn::Result<FieldMetadata> 
                             meta.order = false;
                             meta.subscribe = false;
                             meta.skip_input = true;
+                        } else if nested.path.is_ident("trusted_filter") {
+                            meta.trusted_filter = true;
                         } else if nested.path.is_ident("sensitive") {
                             meta.sensitive = true;
                         } else if nested.path.is_ident("description") {
@@ -2544,6 +2551,21 @@ pub(crate) fn parse_field_metadata(field: &Field) -> syn::Result<FieldMetadata> 
             ));
         }
         meta.decimal = Some((19, 4));
+    }
+    if meta.trusted_filter {
+        if !meta.is_private {
+            return Err(syn::Error::new_spanned(
+                field,
+                "trusted_filter is only valid on private fields",
+            ));
+        }
+        if meta.filterable.is_none() {
+            return Err(syn::Error::new_spanned(
+                field,
+                "trusted_filter requires #[filterable(type = \"...\")]",
+            ));
+        }
+        meta.filter = true;
     }
     if is_decimal && meta.decimal.is_none() {
         return Err(syn::Error::new_spanned(
@@ -4551,7 +4573,16 @@ fn generate_entity_impl(
                     filter_type,
                     &field_meta,
                 )?;
-                where_input_fields.push(input_field);
+                if field_meta.trusted_filter {
+                    // Rust-only: async-graphql leaves skipped input fields out of the schema
+                    // and fills them with Default (None) for GraphQL callers.
+                    where_input_fields.push(quote! {
+                        #[graphql(skip)]
+                        #input_field
+                    });
+                } else {
+                    where_input_fields.push(input_field);
+                }
                 filter_to_sql.push(sql_gen);
                 filter_to_entity_match.push(entity_match_gen);
                 filter_is_empty_checks.push(is_empty_check);
