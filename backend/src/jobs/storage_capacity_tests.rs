@@ -279,20 +279,175 @@ async fn a_low_share_alerts_once_per_level_and_resolves_when_space_comes_back() 
     );
 }
 
-#[tokio::test]
-async fn a_critical_download_volume_refuses_a_release_that_would_not_fit() {
-    let db = database().await;
-    let members = vec![Location {
+fn downloads() -> Vec<Location> {
+    vec![Location {
         resident: Resident::Downloads,
         path: format!("{SHARE}/downloads"),
-    }];
-    store(&db, &groups(members), reading(10 * GB), &[], Utc::now())
+    }]
+}
+
+#[tokio::test]
+async fn a_grab_keeps_the_download_volume_reserve() {
+    let db = database().await;
+    // 1 TB volume: the reserve is 50 GB.
+    store(
+        &db,
+        &groups(downloads()),
+        reading(100 * GB),
+        &[],
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        download_refusal(&db, Some((30 * GB) as i64))
+            .await
+            .is_none()
+    );
+    let reason = download_refusal(&db, Some((60 * GB) as i64)).await.unwrap();
+    assert!(reason.contains("100 GB free"), "{reason}");
+    assert!(reason.contains("50 GB stays in reserve"), "{reason}");
+    assert!(download_refusal(&db, None).await.is_none());
+}
+
+#[tokio::test]
+async fn space_promised_to_other_work_on_the_download_volume_counts() {
+    // Its own volume key: the ledger is process-wide and other tests run alongside.
+    const OTHER: &str = "smb://10.0.1.199/scratch";
+    let db = database().await;
+    let mut members = BTreeMap::new();
+    members.insert(
+        OTHER.to_string(),
+        vec![Location {
+            resident: Resident::Downloads,
+            path: format!("{OTHER}/downloads"),
+        }],
+    );
+    let mut readings = BTreeMap::new();
+    readings.insert(
+        OTHER.to_string(),
+        Ok(VolumeCapacity::new(TB, 100 * GB, 100 * GB)),
+    );
+    store(&db, &members, readings, &[], Utc::now())
         .await
         .unwrap();
-    let reason = download_refusal(&db, Some((30 * GB) as i64)).await;
-    assert!(reason.is_some_and(|reason| reason.contains("10 GB free")));
-    assert!(download_refusal(&db, Some(GB as i64)).await.is_none());
-    assert!(download_refusal(&db, None).await.is_none());
+    let ledger = SpaceLedger::global();
+    let _extraction = ledger
+        .try_reserve(
+            OTHER,
+            crate::services::space_reserve::VolumeRoom::Unknown,
+            0,
+            40 * GB,
+            crate::services::space_reserve::WorkKind::Extraction,
+            "fixture",
+        )
+        .unwrap();
+    // 100 free - 50 reserve - 40 promised = 10 < 30.
+    let reason = download_refusal(&db, Some((30 * GB) as i64)).await.unwrap();
+    assert!(reason.contains("40 GB is still to come"), "{reason}");
+}
+
+#[tokio::test]
+async fn a_lost_download_volume_refuses_every_grab() {
+    let db = database().await;
+    store(
+        &db,
+        &groups(downloads()),
+        reading(500 * GB),
+        &[],
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    store(&db, &groups(downloads()), unreachable(), &[], Utc::now())
+        .await
+        .unwrap();
+    let reason = download_refusal(&db, None).await.unwrap();
+    assert!(reason.contains("cannot be read"), "{reason}");
+}
+
+#[derive(Default)]
+struct FakeDownloads {
+    active: std::sync::Mutex<Vec<String>>,
+    paused: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl DownloadControl for FakeDownloads {
+    async fn active_downloads(&self) -> Result<Vec<String>> {
+        Ok(self.active.lock().unwrap().clone())
+    }
+    async fn pause(&self, info_hash: &str) -> Result<()> {
+        self.active.lock().unwrap().retain(|hash| hash != info_hash);
+        self.paused.lock().unwrap().push(info_hash.to_string());
+        Ok(())
+    }
+    async fn resume(&self, info_hash: &str) -> Result<()> {
+        self.paused.lock().unwrap().retain(|hash| hash != info_hash);
+        self.active.lock().unwrap().push(info_hash.to_string());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn downloads_pause_on_a_full_or_lost_disk_and_only_those_resume() {
+    let db = database().await;
+    let control = FakeDownloads::default();
+    *control.active.lock().unwrap() = vec!["aaa".into(), "bbb".into()];
+    // A person paused this one: never resumed by the guard.
+    control.paused.lock().unwrap().push("person".into());
+
+    store(
+        &db,
+        &groups(downloads()),
+        reading(500 * GB),
+        &[],
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        guard_downloads(&db, &control).await.unwrap(),
+        GuardSummary::default()
+    );
+
+    // Critical: both active downloads pause; data is kept (nothing is removed).
+    store(&db, &groups(downloads()), reading(10 * GB), &[], Utc::now())
+        .await
+        .unwrap();
+    let summary = guard_downloads(&db, &control).await.unwrap();
+    assert_eq!(summary.paused, vec!["aaa".to_string(), "bbb".to_string()]);
+    assert!(control.active.lock().unwrap().is_empty());
+
+    // The share drops while paused: nothing more to do, nothing resumed.
+    store(&db, &groups(downloads()), unreachable(), &[], Utc::now())
+        .await
+        .unwrap();
+    let summary = guard_downloads(&db, &control).await.unwrap();
+    assert!(summary.paused.is_empty() && summary.resumed.is_empty());
+
+    // Back with room (clear of the hysteresis band): exactly the guard's downloads resume.
+    store(
+        &db,
+        &groups(downloads()),
+        reading(500 * GB),
+        &[],
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let mut summary = guard_downloads(&db, &control).await.unwrap();
+    summary.resumed.sort();
+    assert_eq!(summary.resumed, vec!["aaa".to_string(), "bbb".to_string()]);
+    assert_eq!(*control.paused.lock().unwrap(), vec!["person".to_string()]);
+    // And the record is empty, so a restart resumes nothing more.
+    assert!(
+        guard_downloads(&db, &control)
+            .await
+            .unwrap()
+            .resumed
+            .is_empty()
+    );
 }
 
 #[tokio::test]

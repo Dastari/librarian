@@ -490,6 +490,7 @@ pub fn place_no_clobber_blocking(
 ) -> anyhow::Result<PlaceOutcome> {
     match std::fs::hard_link(src, dst) {
         Ok(()) => {
+            sync_parent(dst);
             if remove_source_on_success {
                 std::fs::remove_file(src).with_context(|| {
                     format!("failed to remove source file after move: {}", src.display())
@@ -516,15 +517,24 @@ fn cross_device_no_clobber_place(
 ) -> anyhow::Result<PlaceOutcome> {
     let tmp_path = cross_device_temp_path(dst);
     let result = (|| -> anyhow::Result<PlaceOutcome> {
-        std::fs::copy(src, &tmp_path).with_context(|| {
+        let expected = std::fs::metadata(src)
+            .with_context(|| format!("cannot read the size of {}", src.display()))?
+            .len();
+        let copied = std::fs::copy(src, &tmp_path).with_context(|| {
             format!(
                 "cross-device copy-to-temp failed: {} -> {}",
                 src.display(),
                 tmp_path.display()
             )
         })?;
+        // Verified and on disk before it gets its real name (issue #68): a source that changed
+        // size mid-copy, or a power cut before the data was written, never publishes a short file.
+        verify_staged_copy(&tmp_path, expected, copied)?;
         match std::fs::hard_link(&tmp_path, dst) {
-            Ok(()) => Ok(PlaceOutcome::Placed),
+            Ok(()) => {
+                sync_parent(dst);
+                Ok(PlaceOutcome::Placed)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 Ok(PlaceOutcome::TargetExists)
             }
@@ -550,6 +560,76 @@ fn cross_device_no_clobber_place(
     Ok(outcome)
 }
 
+/// Check a staged copy holds exactly the source's `expected` bytes and flush it to disk.
+fn verify_staged_copy(staged: &Path, expected: u64, copied: u64) -> anyhow::Result<()> {
+    let file = std::fs::File::open(staged)
+        .with_context(|| format!("cannot reopen the staged copy {}", staged.display()))?;
+    let on_disk = file.metadata()?.len();
+    if copied != expected || on_disk != expected {
+        return Err(anyhow::Error::from(super::length_mismatch(
+            expected,
+            copied.min(on_disk),
+        )));
+    }
+    file.sync_all()
+        .with_context(|| format!("cannot flush the staged copy {}", staged.display()))?;
+    Ok(())
+}
+
+/// Make a new name in `path`'s folder durable. Best effort: not every filesystem allows it.
+fn sync_parent(path: &Path) {
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+}
+
+/// Whether `name` is a temporary copy this module or the share storage made on the way to a real
+/// name (`<name>.librarian-tmp-<uuid>`).
+pub fn is_interrupted_copy_name(name: &str) -> bool {
+    name.rsplit_once(".librarian-tmp-")
+        .is_some_and(|(stem, id)| !stem.is_empty() && Uuid::parse_str(id).is_ok())
+}
+
+/// Remove the temporary copies an interrupted import left under `root` (a crash or power cut
+/// between copying and placing, issue #68), older than `min_age` so a copy in progress is never
+/// touched. Only names [`is_interrupted_copy_name`] recognises are removed: never a media file.
+/// Returns what was removed.
+pub fn sweep_interrupted_copies(root: &Path, min_age: std::time::Duration) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    let now = std::time::SystemTime::now();
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if kind.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !kind.is_file() || !is_interrupted_copy_name(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
+            let old_enough = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= min_age);
+            if old_enough && std::fs::remove_file(&path).is_ok() {
+                removed.push(path);
+            }
+        }
+    }
+    removed
+}
+
 fn cross_device_temp_path(dst: &Path) -> PathBuf {
     let file_name = dst
         .file_name()
@@ -563,6 +643,7 @@ mod tests {
     use super::*;
     use crate::services::library_storage::WalkFilter;
     use std::sync::Arc;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
     fn path_in(dir: &Path, name: &str) -> StoragePath {
@@ -576,6 +657,43 @@ mod tests {
         }
         stream.task.await.expect("walk task");
         out
+    }
+
+    #[test]
+    fn only_old_interrupted_copies_are_swept_and_media_is_never_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("Show/Season 01");
+        std::fs::create_dir_all(&nested).unwrap();
+        let media = nested.join("Show.S01E01.mkv");
+        std::fs::write(&media, b"media").unwrap();
+        let leftover = nested.join(format!("Show.S01E02.mkv.librarian-tmp-{}", Uuid::new_v4()));
+        std::fs::write(&leftover, b"partial").unwrap();
+        let lookalike = nested.join("notes.librarian-tmp-not-a-uuid");
+        std::fs::write(&lookalike, b"keep").unwrap();
+
+        // A copy in progress (younger than the minimum age) is left alone.
+        assert!(sweep_interrupted_copies(dir.path(), Duration::from_secs(3600)).is_empty());
+        assert!(leftover.exists());
+        let removed = sweep_interrupted_copies(dir.path(), Duration::ZERO);
+        assert_eq!(removed, vec![leftover.clone()]);
+        assert!(!leftover.exists());
+        assert!(media.exists() && lookalike.exists());
+        assert!(!is_interrupted_copy_name(
+            ".librarian-tmp-00000000-0000-0000-0000-000000000000"
+        ));
+    }
+
+    #[test]
+    fn a_staged_copy_of_the_wrong_length_is_never_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("a.mkv.librarian-tmp-x");
+        std::fs::write(&staged, b"short").unwrap();
+        let error = verify_staged_copy(&staged, 10, 5).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("expected 10 bytes"),
+            "{error:#}"
+        );
+        assert!(verify_staged_copy(&staged, 5, 5).is_ok());
     }
 
     #[tokio::test]

@@ -173,6 +173,9 @@ async fn async_main() -> anyhow::Result<()> {
     if let Some(command) = cli.backup_restore {
         return run_backup_restore(config.as_ref(), command).await;
     }
+    if let Some(database) = cli.backup_check {
+        return run_backup_check(&database).await;
+    }
     if let Some(command) = cli.schema_command {
         return run_schema_command(config.as_ref(), command).await;
     }
@@ -442,6 +445,59 @@ async fn run_backup_restore(config: &Config, command: BackupRestoreCommand) -> a
         command.snapshot_id,
         database_path.display(),
         object_root.display()
+    );
+    let report = restored_report(&database_path).await?;
+    println!("{}", report.render());
+    if !report.problems().is_empty() {
+        println!(
+            "Fix the above, then run `librarian backup check --database {}` again before publishing.",
+            database_path.display()
+        );
+    }
+    Ok(())
+}
+
+/// The recovery report for a restored staging database, checked against the credential key this
+/// machine is configured with (issue #67). Opened read-only: the check never changes it.
+async fn restored_report(
+    database_path: &std::path::Path,
+) -> anyhow::Result<crate::services::backup_recovery::RecoveryReport> {
+    use crate::services::sources::encryption::CredentialEncryption;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(database_path)
+        .read_only(true)
+        .create_if_missing(false);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .with_context(|| {
+            format!(
+                "Cannot open the restored database {}",
+                database_path.display()
+            )
+        })?;
+    let db = Database::new(pool);
+    // A malformed key is reported as an error; a missing one is part of the report.
+    let config = crate::services::SourcesServiceConfig::from_env()?;
+    let key = config
+        .credential_key()
+        .map(CredentialEncryption::from_base64_key)
+        .transpose()?;
+    crate::services::backup_recovery::recovery_report(&db, key.as_ref()).await
+}
+
+/// `librarian backup check --database <FILE>`: exits non-zero while the restore is not ready.
+async fn run_backup_check(database: &str) -> anyhow::Result<()> {
+    let path = PathBuf::from(database);
+    anyhow::ensure!(path.is_file(), "No restored database at {}", path.display());
+    let report = restored_report(&path).await?;
+    println!("{}", report.render());
+    let problems = report.problems();
+    anyhow::ensure!(
+        problems.is_empty(),
+        "The restored installation is not ready ({} problem(s) above)",
+        problems.len()
     );
     Ok(())
 }

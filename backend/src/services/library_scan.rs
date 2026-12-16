@@ -4960,6 +4960,31 @@ impl LibraryScanService {
             anyhow::bail!("Library root is unavailable");
         }
 
+        // Temporary copies an interrupted import left behind (a crash or power cut between copying
+        // and placing, issue #68). Only `<name>.librarian-tmp-<uuid>` files an hour old go, so a
+        // copy in progress is never touched; media files never match.
+        if !remote_library && scope.is_full() {
+            let sweep_root = root.clone();
+            let removed = tokio::task::spawn_blocking(move || {
+                crate::services::library_storage::sweep_interrupted_copies(
+                    &sweep_root,
+                    INTERRUPTED_COPY_MIN_AGE,
+                )
+            })
+            .await
+            .unwrap_or_default();
+            if !removed.is_empty() {
+                info!(
+                    library_id = %library_id,
+                    library_name = %library.name,
+                    removed = removed.len(),
+                    "Removed {} unfinished import copies from '{}' left by an interrupted import",
+                    removed.len(),
+                    library.name
+                );
+            }
+        }
+
         let allowed_ext = Self::walk_extensions_for_library(&normalized_library_type);
         let wants_sidecars = !matches!(normalized_library_type.as_str(), "music" | "audiobooks");
         let mut sidecar_paths: Vec<String> = Vec::new();
@@ -5435,12 +5460,31 @@ impl LibraryScanService {
         // them: keep every record.
         // A scan of changed paths finding nothing under a removed folder is the point of it, so
         // only a whole-library walk counts "found nothing" as a failed walk.
-        let keep_every_record = storage_unavailable
-            || (remote_library
-                && (discovery_errors > 0
-                    || (scope.is_full()
-                        && discovered_paths.is_empty()
-                        && !reconciliation_rows.is_empty())));
+        let walk_found_nothing =
+            scope.is_full() && discovered_paths.is_empty() && !reconciliation_rows.is_empty();
+        let keep_every_record = !walk_can_trim_catalogue(
+            storage_unavailable,
+            remote_library,
+            discovery_errors,
+            walk_found_nothing,
+        );
+        if keep_every_record && walk_found_nothing && !remote_library && !storage_unavailable {
+            // A local folder that is suddenly empty is far more often a NAS mount that dropped (the
+            // mount point is left behind, empty) than a library whose every file was deleted.
+            self.record_scan_issue(
+                scan_run_id,
+                &library,
+                None,
+                "RECONCILIATION",
+                "LIBRARY_ROOT_EMPTY",
+                "WARNING",
+                "The library folder is empty, but the catalogue has files in it. No records were removed.",
+                Some(
+                    "If the library lives on a network mount, check that it is mounted, then scan again. If you really removed every file, remove the records from the library page.",
+                ),
+            )
+            .await?;
+        }
         let removed_count = if keep_every_record {
             if !storage_unavailable {
                 warn!(
@@ -17384,6 +17428,67 @@ fn create_library_directory(root: &Path, directory: &Path) -> Result<PathBuf> {
     checked_library_path(root, directory)
 }
 
+/// How old an unfinished import copy must be before a scan removes it.
+const INTERRUPTED_COPY_MIN_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// Whether a library walk may trim the catalogue to what it found (issue #68). A walk that lost
+/// its storage, a walk of a share that hit errors, and a full walk that found nothing at all in a
+/// library that has records (a share answering empty, or a NAS mount point left empty when the
+/// mount dropped) say nothing about the files: every record is kept. A scan of changed paths that
+/// finds nothing under a removed folder is the point of it, so only a full walk counts.
+fn walk_can_trim_catalogue(
+    storage_unavailable: bool,
+    remote_library: bool,
+    discovery_errors: usize,
+    full_walk_found_nothing: bool,
+) -> bool {
+    !(storage_unavailable || (remote_library && discovery_errors > 0) || full_walk_found_nothing)
+}
+
+/// Space for the bytes a placement will write (Q157, issue #69). A hard link or a rename on one
+/// volume writes nothing new; a copy onto another volume, or a copy within a share, writes the
+/// whole file, so it is reserved against the target volume first and the volume keeps its
+/// reserve. A placement that does not fit fails with a reason a person can act on, and the
+/// import is retried by the next pass.
+async fn reserve_placement_space(
+    source: &Path,
+    target: &Path,
+    remove_source: bool,
+) -> Result<crate::services::space_reserve::Reservation> {
+    use crate::services::space_reserve::{
+        Reservation, SpaceLedger, VolumeRoom, WorkKind, reserve_floor, volume_room,
+    };
+    let storage = library_storage();
+    let target_dir = target.parent().unwrap_or(target);
+    let (target_volume, room) = volume_room(target_dir).await;
+    let source_volume = storage.volume_key(source).await.ok();
+    let writes_nothing_new = source_volume.as_deref() == Some(target_volume.as_str())
+        && (remove_source || !is_remote_path(target));
+    if writes_nothing_new {
+        return Ok(Reservation::none());
+    }
+    let size = storage
+        .stat(source)
+        .await
+        .with_context(|| format!("Cannot read the size of '{}'", source.display()))?
+        .size;
+    let ledger = SpaceLedger::global();
+    let floor = match room {
+        VolumeRoom::Known(capacity) => reserve_floor(&ledger.thresholds(), capacity.total_bytes),
+        _ => 0,
+    };
+    let label = format!(
+        "'{}'",
+        target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| target.display().to_string())
+    );
+    ledger
+        .try_reserve(&target_volume, room, floor, size, WorkKind::Import, &label)
+        .map_err(anyhow::Error::from)
+}
+
 /// All active library placement paths pass through this final containment boundary.
 /// The raw no-clobber primitive remains usable for its isolated filesystem tests.
 async fn place_in_library(
@@ -17405,6 +17510,8 @@ async fn place_in_library(
     if is_remote_path(&source) {
         return place_from_share_in_local_library(root, source, target, remove_source).await;
     }
+    checked_library_path(&root, &target)?;
+    let _space = reserve_placement_space(&source, &target, remove_source).await?;
     tokio::task::spawn_blocking(move || {
         if source_is_library {
             checked_library_path(&root, &source)?;
@@ -17462,6 +17569,8 @@ async fn place_from_share_in_local_library(
             source.display()
         );
     }
+    checked_library_path(&root, &target)?;
+    let _space = reserve_placement_space(&source, &target, remove_source).await?;
     let mut attempts = 0;
     loop {
         let (root_for_dir, target_for_dir) = (root.clone(), target.clone());
@@ -17512,6 +17621,7 @@ async fn place_in_remote_library(
         );
     }
     checked_library_path(&root, &target)?;
+    let _space = reserve_placement_space(&source, &target, remove_source).await?;
     let parent = target
         .parent()
         .context("Library destination has no parent")?;
@@ -20817,6 +20927,43 @@ mod remote_library_tests {
     use crate::services::library_storage::{
         SmbCredentials, SmbLocation, SmbStorage, StoragePath, WalkOptions,
     };
+
+    #[test]
+    fn only_a_complete_walk_trims_the_catalogue() {
+        // A complete walk of a local or remote library may trim.
+        assert!(walk_can_trim_catalogue(false, false, 0, false));
+        assert!(walk_can_trim_catalogue(false, true, 0, false));
+        // A local walk with unreadable entries still trims, file by file, only what is gone.
+        assert!(walk_can_trim_catalogue(false, false, 3, false));
+        // Storage lost mid-walk, a share with errors, or an empty full walk keep every record:
+        // the empty case is a NAS mount point left behind when the mount dropped.
+        assert!(!walk_can_trim_catalogue(true, false, 0, false));
+        assert!(!walk_can_trim_catalogue(false, true, 1, false));
+        assert!(!walk_can_trim_catalogue(false, false, 0, true));
+        assert!(!walk_can_trim_catalogue(false, true, 0, true));
+    }
+
+    #[tokio::test]
+    async fn a_placement_on_the_same_volume_reserves_nothing_and_a_copy_reserves_its_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("download.mkv");
+        std::fs::write(&source, vec![0u8; 4096]).unwrap();
+        let target = dir.path().join("Library").join("Film.mkv");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        // A hard link on one volume writes nothing new.
+        let linked = reserve_placement_space(&source, &target, false)
+            .await
+            .unwrap();
+        assert_eq!(linked.bytes(), 0);
+        // A source that cannot be read cannot be reserved for (and is not placed).
+        let missing = dir.path().join("missing.mkv");
+        let other_volume = Path::new("/proc/librarian-no-such-file");
+        assert!(
+            reserve_placement_space(&missing, other_volume, false)
+                .await
+                .is_err()
+        );
+    }
 
     #[test]
     fn a_share_path_is_contained_by_its_name_alone() {

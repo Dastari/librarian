@@ -48,6 +48,8 @@ pub struct CliOptions {
     pub schema_command: Option<SchemaCommand>,
     pub credential_command: Option<CredentialCommand>,
     pub backup_restore: Option<BackupRestoreCommand>,
+    /// `backup check --database <FILE>`: report on a restored staging database (issue #67).
+    pub backup_check: Option<String>,
     pub maintenance: Option<MaintenanceCommand>,
 }
 
@@ -91,6 +93,22 @@ impl CliOptions {
                 "backup" => {
                     match args.next().as_deref() {
                         Some("restore") => {}
+                        Some("check") => {
+                            let database = match args.next().as_deref() {
+                                Some("--database") => args.next(),
+                                Some(flag) if flag.starts_with("--database=") => {
+                                    flag.split_once('=').map(|(_, value)| value.to_string())
+                                }
+                                _ => None,
+                            }
+                            .filter(|value| !value.is_empty())
+                            .context("backup check requires --database <RESTORED_FILE>")?;
+                            if let Some(extra) = args.next() {
+                                anyhow::bail!("Unknown backup check argument `{extra}`");
+                            }
+                            options.backup_check = Some(database);
+                            continue;
+                        }
                         Some("create") => {
                             if let Some(extra) = args.next() {
                                 anyhow::bail!("Unknown backup create argument `{extra}`");
@@ -99,7 +117,7 @@ impl CliOptions {
                             continue;
                         }
                         _ => anyhow::bail!(
-                            "Expected `backup create` or `backup restore --snapshot <ID> --database <NEW_FILE> --objects <NEW_DIRECTORY>`"
+                            "Expected `backup create`, `backup restore --snapshot <ID> --database <NEW_FILE> --objects <NEW_DIRECTORY>` or `backup check --database <RESTORED_FILE>`"
                         ),
                     }
                     let mut snapshot_id = None;
@@ -244,6 +262,21 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<CliOptions> {
         CliOptions::from_iter(args.iter().map(|value| value.to_string()))
+    }
+
+    #[test]
+    fn backup_check_names_the_restored_database() -> anyhow::Result<()> {
+        assert_eq!(
+            parse(&["backup", "check", "--database", "/srv/restore/librarian.db"])?.backup_check,
+            Some("/srv/restore/librarian.db".to_string())
+        );
+        assert_eq!(
+            parse(&["backup", "check", "--database=/tmp/x.db"])?.backup_check,
+            Some("/tmp/x.db".to_string())
+        );
+        assert!(parse(&["backup", "check"]).is_err());
+        assert!(parse(&["backup", "check", "--database", "a.db", "--now"]).is_err());
+        Ok(())
     }
 
     #[test]

@@ -3300,3 +3300,44 @@ in the URL (Chrome on desktop and Android only); (2) "Play on" a Librarian app: 
 browser) holds a live connection to the server, so a phone anywhere can tell it what to play, as Plex and Spotify
 Connect do; (3) a small helper on the home network that relays discovery and control for DLNA, which browsers
 cannot speak.
+
+### Q157: How does Librarian survive a crash, a lost NAS or a full disk, and how is a server recovered?
+
+Issues #67–#69; operator guide in [`backup-and-recovery.md`](backup-and-recovery.md).
+
+- **Recovery is checked, not assumed.** `librarian backup restore` (verified snapshot into new
+  offline staging targets, unchanged) now ends with a recovery report
+  (`services::backup_recovery`): accounts and active administrators with a usable password hash,
+  libraries, settings, and every encrypted value (source credentials, feed addresses, file-server
+  and Usenet passwords, two-factor secrets) classified as readable, under another key, unreadable
+  or waiting for a key, using the credential key configured on the machine. `librarian backup
+  check --database <FILE>` repeats it read-only and exits non-zero until it is ready. Counts only:
+  no secret, envelope or key id is printed. The key is never in a backup.
+- **Space is promised before it is written** (`services::space_reserve`). One process-wide ledger
+  per volume key (the same keys as Q146). Extraction reserves the declared unpacked size on the
+  staging volume (keeping a fixed 1 GB margin; staging is temporary); a placement that copies
+  (another volume, or within a share) reserves the file's size on the target (keeping the critical
+  floor); hard links and same-volume renames reserve nothing. Check and reservation are one locked
+  step. A share that cannot report its size takes one job at a time; a volume that cannot be read
+  admits nothing. A shortfall says whether the work waits (fits once others finish, or the volume
+  returns) or needs space freed; waiting imports end `unmatched` and the retry sweep resumes them.
+  Reservations are not shrunk as bytes land, so a job's partial output is counted twice while it
+  runs (conservative).
+- **Grabs** (`download_refusal`, signature unchanged): refused when the download volume would not
+  keep its critical floor after the release, the bytes incomplete torrents still have to fetch and
+  the ledger's reservations there; a download volume whose last reading failed refuses every grab.
+- **Download guard.** Each capacity pass, if the download volume is critical or unreadable, active
+  downloads are paused and their hashes kept in the `storage_guard.paused_downloads` setting
+  (category `storage_guard`, written through the generated `AppSetting` entity); once it leaves
+  critical (alert hysteresis) and reads again, exactly those resume. Person-paused downloads are
+  never touched.
+- **Crash-safe placement.** Staged copies (`*.librarian-tmp-<uuid>`) are length-checked against the
+  size the source reported when opened (`library_storage::LengthChecked`, and the local
+  cross-device path compares and `fsync`s), then linked or renamed into place without replacing.
+  New names are made durable by syncing the folder. A full scan of a local library sweeps
+  `*.librarian-tmp-<uuid>` files over an hour old. Extraction syncs every file before writing its
+  completion marker (atomically), reuses a staging folder only when each listed file has its
+  recorded size, and discards a staging folder without a marker before unpacking again.
+- **Catalogue on outages.** A full walk that finds nothing in a library with records keeps every
+  record for local libraries too (a dropped NAS mount leaves an empty mount point) and records
+  `LIBRARY_ROOT_EMPTY`; shares already behaved so.

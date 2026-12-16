@@ -15,7 +15,7 @@
 //!   the level is left (with hysteresis), so a volume on the line does not raise it again and
 //!   again, and an escalation to critical resolves the warning and raises the critical one.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -28,16 +28,19 @@ use tracing::{debug, info, warn};
 
 use crate::db::Database;
 use crate::graphql::entities::{
-    AppSetting, AppSettingWhereInput, CreateNotificationInput, CreateStorageVolumeInput, Library,
-    Notification, NotificationWhereInput, StorageVolume, StorageVolumeWhereInput,
-    UpdateLibraryInput, UpdateNotificationInput, UpdateStorageVolumeInput, User, UserWhereInput,
+    AppSetting, AppSettingWhereInput, CreateAppSettingInput, CreateNotificationInput,
+    CreateStorageVolumeInput, Library, Notification, NotificationWhereInput, StorageVolume,
+    StorageVolumeWhereInput, Torrent, UpdateAppSettingInput, UpdateLibraryInput,
+    UpdateNotificationInput, UpdateStorageVolumeInput, User, UserWhereInput,
 };
 use crate::services::ServicesManager;
 use crate::services::library_storage::{VolumeCapacity, library_storage};
 use crate::services::redact::redact_text;
+use crate::services::space_reserve::SpaceLedger;
 use crate::services::storage_capacity::{
-    Level, Location, Resident, SETTINGS_CATEGORY, StoredReading, Thresholds, alert_text,
-    grab_refusal, group_by_volume, level_for, volume_label, worth_writing,
+    DownloadGuard, DownloadVolume, Level, Location, Resident, SETTINGS_CATEGORY, StoredReading,
+    Thresholds, alert_text, download_guard, grab_refusal, group_by_volume, level_for, volume_label,
+    worth_writing,
 };
 
 pub const CATEGORY: &str = "storage_space";
@@ -446,6 +449,9 @@ pub async fn run_loop(
         _ = tokio::time::sleep(startup_delay) => {}
     }
     loop {
+        if let Some(service) = manager.get_database().await {
+            SpaceLedger::global().set_thresholds(thresholds(service.pool()).await);
+        }
         match manager.get_database().await {
             Some(service) => match run_pass(service.pool()).await {
                 Ok(summary) => debug!(
@@ -462,6 +468,12 @@ pub async fn run_loop(
                 Err(error) => warn!(error = %error, "Storage capacity: the pass failed"),
             },
             None => debug!("Storage capacity: no database yet; skipping a pass"),
+        }
+        if let (Some(service), Some(torrents)) =
+            (manager.get_database().await, manager.get_torrent().await)
+            && let Err(error) = guard_downloads(service.pool(), torrents.as_ref()).await
+        {
+            warn!(error = %error, "Storage guard: the pass failed");
         }
         tokio::select! {
             _ = cancel.cancelled() => break,
@@ -480,10 +492,13 @@ pub async fn run_loop(
 // Grabs onto a full disk
 // ===========================================================================
 
-/// Why a release of `size` bytes may not be grabbed now, or `None`: the download folder's volume
-/// is critically low and the release would not fit (Q146). Reads the stored reading only.
+/// Why a release of `size` bytes may not be grabbed now, or `None` (Q146, Q157). The download
+/// folder's volume must keep its reserve after the release and everything already committed to
+/// it: what downloads in progress still have to fetch and what other work has reserved there
+/// (`services::space_reserve`). A download folder whose last reading failed refuses every grab.
+/// Reads stored rows only, so a grab never waits on a share. The signature is what the grab paths
+/// (`auto_download`) and the acquisition-readiness checks call; keep it stable.
 pub async fn download_refusal(db: &Database, size: Option<i64>) -> Option<String> {
-    size?;
     let volume = StorageVolume::query(db.pool())
         .filter(StorageVolumeWhereInput {
             holds_downloads: Some(BoolFilter {
@@ -496,12 +511,224 @@ pub async fn download_refusal(db: &Database, size: Option<i64>) -> Option<String
         .await
         .ok()?
         .into_iter()
-        .find(|row| row.status == STATUS_OK)?;
-    grab_refusal(
-        Level::parse(&volume.level),
-        volume.available_bytes?.max(0) as u64,
-        size,
-    )
+        .next()?;
+    let reading = if volume.status == STATUS_OK {
+        match (volume.available_bytes, volume.total_bytes) {
+            (Some(available), Some(total)) => DownloadVolume::Readable {
+                available: available.max(0) as u64,
+                total: total.max(0) as u64,
+            },
+            _ => return None,
+        }
+    } else {
+        DownloadVolume::Unreadable
+    };
+    if reading != DownloadVolume::Unreadable {
+        size?;
+    }
+    let committed = downloads_still_to_fetch(db)
+        .await
+        .saturating_add(SpaceLedger::global().promised(&volume.volume_key).bytes);
+    grab_refusal(reading, committed, size, &thresholds(db).await)
+}
+
+/// The bytes downloads in progress still have to fetch: every torrent not yet complete.
+async fn downloads_still_to_fetch(db: &Database) -> u64 {
+    Torrent::query(db.pool())
+        .fetch_all()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|torrent| torrent.completed_at.is_none() && torrent.state != "error")
+        .map(|torrent| {
+            torrent
+                .total_bytes
+                .saturating_sub(torrent.downloaded_bytes)
+                .max(0) as u64
+        })
+        .sum()
+}
+
+// ===========================================================================
+// Downloads on a full or lost disk (Q157)
+// ===========================================================================
+
+/// The info hashes the storage guard paused, kept so they are resumed (only they) after a
+/// restart. Its own category so it never shows among the storage settings.
+const GUARD_KEY: &str = "storage_guard.paused_downloads";
+const GUARD_CATEGORY: &str = "storage_guard";
+
+/// What the guard can do to downloads; the torrent service, or a stand-in under test.
+#[async_trait::async_trait]
+pub trait DownloadControl: Send + Sync {
+    /// Info hashes of downloads that are fetching or waiting to fetch (not paused by a person).
+    async fn active_downloads(&self) -> Result<Vec<String>>;
+    async fn pause(&self, info_hash: &str) -> Result<()>;
+    async fn resume(&self, info_hash: &str) -> Result<()>;
+}
+
+#[async_trait::async_trait]
+impl DownloadControl for crate::services::TorrentService {
+    async fn active_downloads(&self) -> Result<Vec<String>> {
+        use crate::services::torrent::TorrentState;
+        Ok(self
+            .list_torrents()
+            .await?
+            .into_iter()
+            .filter(|torrent| {
+                matches!(
+                    torrent.state,
+                    TorrentState::Downloading | TorrentState::Queued | TorrentState::Checking
+                ) && torrent.progress < 1.0
+            })
+            .map(|torrent| torrent.info_hash)
+            .collect())
+    }
+
+    async fn pause(&self, info_hash: &str) -> Result<()> {
+        self.pause_by_info_hash(info_hash).await
+    }
+
+    async fn resume(&self, info_hash: &str) -> Result<()> {
+        self.resume_by_info_hash(info_hash).await
+    }
+}
+
+async fn guard_record(db: &Database) -> (Option<AppSetting>, BTreeSet<String>) {
+    let row = AppSetting::query(db.pool())
+        .filter(AppSettingWhereInput {
+            key: Some(string_eq(GUARD_KEY)),
+            ..Default::default()
+        })
+        .fetch_all()
+        .await
+        .ok()
+        .and_then(|rows| rows.into_iter().next());
+    let held = row
+        .as_ref()
+        .and_then(|row| serde_json::from_str::<BTreeSet<String>>(&row.value).ok())
+        .unwrap_or_default();
+    (row, held)
+}
+
+async fn save_guard_record(
+    db: &Database,
+    row: Option<AppSetting>,
+    held: &BTreeSet<String>,
+) -> Result<()> {
+    let value = serde_json::to_string(held)?;
+    match row {
+        Some(row) => {
+            AppSetting::update_by_id(
+                db,
+                &row.id,
+                UpdateAppSettingInput {
+                    value: Some(value),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
+        None => {
+            AppSetting::insert(
+                db,
+                CreateAppSettingInput {
+                    key: GUARD_KEY.to_string(),
+                    value,
+                    description: Some(
+                        "Downloads paused because their disk was full or could not be read; resumed when it recovers".to_string(),
+                    ),
+                    category: GUARD_CATEGORY.to_string(),
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// What one guard step did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct GuardSummary {
+    pub paused: Vec<String>,
+    pub resumed: Vec<String>,
+}
+
+/// Pause downloads in progress while the download folder's volume is critical or cannot be read,
+/// and resume exactly the ones paused here once it recovers (Q157). Nothing is removed: a paused
+/// torrent keeps its data and picks up where it stopped. Uses the stored reading, so it follows
+/// the level hysteresis of the alerts.
+pub async fn guard_downloads(db: &Database, control: &dyn DownloadControl) -> Result<GuardSummary> {
+    let Some(volume) = StorageVolume::query(db.pool())
+        .filter(StorageVolumeWhereInput {
+            holds_downloads: Some(BoolFilter {
+                eq: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .fetch_all()
+        .await?
+        .into_iter()
+        .next()
+    else {
+        return Ok(GuardSummary::default());
+    };
+    let (row, mut held) = guard_record(db).await;
+    let level = Level::parse(&volume.level);
+    let reachable = volume.status == STATUS_OK;
+    let mut summary = GuardSummary::default();
+    match download_guard(level, reachable, !held.is_empty()) {
+        DownloadGuard::Pause => {
+            for hash in control.active_downloads().await? {
+                if held.contains(&hash) {
+                    continue;
+                }
+                match control.pause(&hash).await {
+                    Ok(()) => {
+                        held.insert(hash.clone());
+                        summary.paused.push(hash);
+                    }
+                    Err(error) => {
+                        warn!(info_hash = %hash, error = %error, "Storage guard: could not pause download {hash}")
+                    }
+                }
+            }
+            if !summary.paused.is_empty() {
+                save_guard_record(db, row, &held).await?;
+                warn!(
+                    volume = %volume.label,
+                    paused = summary.paused.len(),
+                    reachable,
+                    "Paused {} download(s): the download folder on {} is {}",
+                    summary.paused.len(),
+                    volume.label,
+                    if reachable { "critically low on space" } else { "unavailable" }
+                );
+            }
+        }
+        DownloadGuard::Resume => {
+            for hash in std::mem::take(&mut held) {
+                match control.resume(&hash).await {
+                    Ok(()) => summary.resumed.push(hash),
+                    // A download removed meanwhile has nothing to resume.
+                    Err(error) => {
+                        debug!(info_hash = %hash, error = %error, "Storage guard: could not resume download {hash}")
+                    }
+                }
+            }
+            save_guard_record(db, row, &held).await?;
+            info!(
+                volume = %volume.label,
+                resumed = summary.resumed.len(),
+                "Resumed {} download(s): the download folder on {} has room again",
+                summary.resumed.len(),
+                volume.label
+            );
+        }
+        DownloadGuard::Leave => {}
+    }
+    Ok(summary)
 }
 
 // ===========================================================================

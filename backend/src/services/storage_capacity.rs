@@ -333,7 +333,7 @@ pub fn alert_text(
     }
     message.push_str(match level {
         Level::Critical if members.iter().any(|m| m.resident == Resident::Downloads) => {
-            " Downloads that would not fit are refused until space is freed."
+            " Downloads in progress are paused, and downloads that would not fit are refused, until space is freed."
         }
         Level::Critical => " Free some space soon: imports and moves may fail.",
         _ => " Free some space or move a library to a bigger disk.",
@@ -341,18 +341,78 @@ pub fn alert_text(
     (title, message)
 }
 
-/// Why a release of `size` bytes may not be grabbed onto a download volume at `level` with
-/// `available` bytes, or `None` when it may. Only a critical volume refuses, and only what would
-/// not fit; a release of unknown size is let through.
-pub fn grab_refusal(level: Level, available: u64, size: Option<i64>) -> Option<String> {
+/// The download folder's volume as last read, for deciding a grab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadVolume {
+    /// Read: what may still be written and the volume's size.
+    Readable { available: u64, total: u64 },
+    /// The last reading failed: an unmounted disk or a share that is down.
+    Unreadable,
+}
+
+/// Why a release of `size` bytes may not be grabbed now, or `None` when it may (Q146, Q157).
+///
+/// A grab must leave the volume its reserve (the critical floor) after everything already
+/// `committed` to it: the bytes downloads in progress still have to fetch and the space other
+/// work has reserved (an extraction into the download folder, a copy onto that disk). A release of
+/// unknown size is let through. A download folder that cannot be read refuses every grab, since
+/// a torrent would otherwise write into an empty mount point on the system disk.
+pub fn grab_refusal(
+    volume: DownloadVolume,
+    committed: u64,
+    size: Option<i64>,
+    thresholds: &Thresholds,
+) -> Option<String> {
+    let (available, total) = match volume {
+        DownloadVolume::Unreadable => {
+            return Some(
+                "The download folder cannot be read right now (an unmounted disk or a share that is down). Nothing was grabbed; it will be tried again once the folder is back.".to_string(),
+            );
+        }
+        DownloadVolume::Readable { available, total } => (available, total),
+    };
     let size = u64::try_from(size?).ok()?;
-    (level == Level::Critical && size >= available).then(|| {
-        format!(
-            "Not enough disk space: the download folder has {} free and this release is {}. Free some space, then grab it again.",
-            human_bytes(available),
+    let reserve = thresholds.floor(Level::Critical, total);
+    let headroom = available.saturating_sub(reserve).saturating_sub(committed);
+    (size > headroom).then(|| {
+        let mut reason = format!(
+            "Not enough disk space: the download folder has {} free",
+            human_bytes(available)
+        );
+        if committed > 0 {
+            reason.push_str(&format!(
+                ", {} is still to come for downloads in progress",
+                human_bytes(committed)
+            ));
+        }
+        reason.push_str(&format!(
+            " and {} stays in reserve; this release is {}. Free some space, then grab it again.",
+            human_bytes(reserve),
             human_bytes(size)
-        )
+        ));
+        reason
     })
+}
+
+/// What the storage guard does with downloads in progress after a reading of the download
+/// folder's volume (Q157): pause them when the volume is critical or cannot be read, resume the
+/// ones it paused once the volume has left critical (with hysteresis, see [`level_for`]) and can
+/// be read again. Downloads a person paused are never touched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadGuard {
+    Pause,
+    Resume,
+    Leave,
+}
+
+pub fn download_guard(level: Level, reachable: bool, guard_holds_some: bool) -> DownloadGuard {
+    if !reachable || level == Level::Critical {
+        DownloadGuard::Pause
+    } else if guard_holds_some {
+        DownloadGuard::Resume
+    } else {
+        DownloadGuard::Leave
+    }
 }
 
 #[cfg(test)]
@@ -584,14 +644,48 @@ mod tests {
     }
 
     #[test]
-    fn a_critical_download_volume_refuses_only_what_would_not_fit() {
+    fn a_grab_must_leave_the_reserve_after_what_is_committed() {
+        let t = Thresholds::default();
+        let total = TB; // reserve: 5 % = 50 GB
+        let volume = |available| DownloadVolume::Readable { available, total };
         let size = Some((30 * GB) as i64);
-        assert!(grab_refusal(Level::Critical, 10 * GB, size).is_some());
-        assert!(grab_refusal(Level::Critical, 40 * GB, size).is_none());
-        assert!(grab_refusal(Level::Warning, 10 * GB, size).is_none());
-        assert!(grab_refusal(Level::Critical, 10 * GB, None).is_none());
-        let reason = grab_refusal(Level::Critical, 10 * GB, size).unwrap();
-        assert!(reason.contains("10 GB free"), "{reason}");
-        assert!(reason.contains("30 GB"), "{reason}");
+        assert!(grab_refusal(volume(100 * GB), 0, size, &t).is_none());
+        // 100 free - 50 reserve - 30 committed = 20 < 30.
+        let reason = grab_refusal(volume(100 * GB), 30 * GB, size, &t).unwrap();
+        assert!(reason.contains("100 GB free"), "{reason}");
+        assert!(reason.contains("30 GB is still to come"), "{reason}");
+        assert!(reason.contains("50 GB stays in reserve"), "{reason}");
+        // Already critical and it would not fit.
+        assert!(grab_refusal(volume(10 * GB), 0, size, &t).is_some());
+        // Unknown size is let through.
+        assert!(grab_refusal(volume(10 * GB), 0, None, &t).is_none());
+    }
+
+    #[test]
+    fn an_unreadable_download_folder_refuses_every_grab() {
+        let t = Thresholds::default();
+        let reason = grab_refusal(DownloadVolume::Unreadable, 0, None, &t).unwrap();
+        assert!(reason.contains("cannot be read"), "{reason}");
+        assert!(reason.contains("tried again"), "{reason}");
+    }
+
+    #[test]
+    fn downloads_pause_on_a_critical_or_lost_volume_and_resume_after() {
+        assert_eq!(
+            download_guard(Level::Critical, true, false),
+            DownloadGuard::Pause
+        );
+        assert_eq!(
+            download_guard(Level::Normal, false, true),
+            DownloadGuard::Pause
+        );
+        assert_eq!(
+            download_guard(Level::Warning, true, true),
+            DownloadGuard::Resume
+        );
+        assert_eq!(
+            download_guard(Level::Normal, true, false),
+            DownloadGuard::Leave
+        );
     }
 }

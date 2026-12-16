@@ -153,6 +153,11 @@ librarian-release run -- backup restore --snapshot <ID> \
 systemctl start librarian && librarian-smoke
 ```
 
+Before swapping, `librarian-release run -- backup check --database /var/lib/librarian/restore/librarian.db`
+confirms accounts, libraries and that the encrypted sign-ins decrypt with the installed key. The full
+recovery procedure (clean machine, key handling, retention, failed restores) is in
+[`backup-and-recovery.md`](backup-and-recovery.md).
+
 `librarian-release list` shows installed releases; delete old release directories by hand once
 they are no longer needed as a rollback target.
 
