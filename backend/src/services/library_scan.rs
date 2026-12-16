@@ -54,13 +54,21 @@ use crate::services::ollama::{OllamaClient, OllamaParsedHint, OllamaParserSettin
 use crate::services::quality::{profile, scoring};
 use crate::services::release_match;
 
+mod digest;
 mod identify;
 mod listen;
 mod move_library;
 mod music;
 #[cfg(test)]
 mod organize_tests;
+mod probe;
+mod progress;
+mod reconcile;
+#[cfg(test)]
+mod reliability_tests;
 mod watch;
+
+use progress::ScanProgress;
 
 pub use identify::{IdentifiedChoice, IdentifyCandidate, IdentifyTrigger};
 pub use move_library::{LibraryMoveOutcome, LibraryMovePlan};
@@ -602,6 +610,8 @@ struct DuplicateCandidate {
     media_file_id: String,
     path: String,
     size: i64,
+    /// With path and size, what a remembered digest is valid for.
+    modified_at: Option<String>,
     analysis_state: &'static str,
     quality_status: Option<String>,
 }
@@ -622,6 +632,10 @@ struct AnalyzeJob {
     path: String,
     scan_run_id: Option<String>,
     retry_issue_id: Option<String>,
+    /// 1 for the first try; retries after a slow or unreachable storage count up.
+    attempt: u32,
+    /// When the job entered the queue, to tell queue wait from probe time.
+    enqueued_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -834,7 +848,7 @@ struct MediaFileRow {
     quality_status: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ExistingMediaFileRow {
     id: String,
     path: String,
@@ -979,6 +993,8 @@ pub struct LibraryScanService {
     episode_candidate_cache: Arc<RwLock<HashMap<String, Vec<EpisodeCandidateRow>>>>,
     track_candidate_cache: Arc<RwLock<HashMap<String, Vec<TrackCandidateRow>>>>,
     chapter_candidate_cache: Arc<RwLock<HashMap<String, Vec<ChapterCandidateRow>>>>,
+    /// Files whose analysis waits out a retry delay (issue #71).
+    analysis_retries: probe::RetryBook,
 }
 
 /// Finds an unanswered action notification about this same thing: the same action on the same
@@ -1068,6 +1084,7 @@ impl LibraryScanService {
             episode_candidate_cache: Arc::new(RwLock::new(HashMap::new())),
             track_candidate_cache: Arc::new(RwLock::new(HashMap::new())),
             chapter_candidate_cache: Arc::new(RwLock::new(HashMap::new())),
+            analysis_retries: probe::RetryBook::default(),
         }
     }
 
@@ -2625,31 +2642,47 @@ impl LibraryScanService {
         }
     }
 
+    async fn fresh_full_digest(path: &str) -> Result<String> {
+        let mut file = library_storage()
+            .open_read(path)
+            .await
+            .with_context(|| "Unable to open duplicate candidate")?
+            .reader;
+        digest::full_digest(&mut file, &CancellationToken::new()).await
+    }
+
+    /// The sample or full digest of a candidate, from the cache when its path, size and time are
+    /// unchanged. Returns the storage reads it made (0 for a cache hit).
     async fn hash_duplicate_candidate(
         candidate: DuplicateCandidate,
+        kind: digest::DigestKind,
         cancel: CancellationToken,
-    ) -> Result<(DuplicateCandidate, String)> {
+    ) -> Result<(DuplicateCandidate, String, usize)> {
+        let key = digest::DigestKey::new(
+            &candidate.path,
+            candidate.size,
+            candidate.modified_at.as_deref(),
+            kind,
+        );
+        let cache = digest::digest_cache();
+        if let Some(found) = cache.get(&key) {
+            return Ok((candidate, found, 0));
+        }
         let mut file = library_storage()
             .open_read(&candidate.path)
             .await
             .with_context(|| "Unable to open duplicate candidate")?
             .reader;
-        let mut digest = Sha256::new();
-        let mut buffer = vec![0_u8; 1024 * 1024];
-        loop {
-            if cancel.is_cancelled() {
-                anyhow::bail!("SCAN_CANCELLED");
+        let found = match kind {
+            digest::DigestKind::Sample => {
+                digest::sample_digest(&mut file, candidate.size.max(0) as u64)
+                    .await
+                    .with_context(|| "Unable to read duplicate candidate")?
             }
-            let read = file
-                .read(&mut buffer)
-                .await
-                .with_context(|| "Unable to read duplicate candidate")?;
-            if read == 0 {
-                break;
-            }
-            digest.update(&buffer[..read]);
-        }
-        Ok((candidate, hex::encode(digest.finalize())))
+            digest::DigestKind::Full => digest::full_digest(&mut file, &cancel).await?,
+        };
+        cache.put(key, found.clone());
+        Ok((candidate, found, 1))
     }
 
     /// Whether a title plays this file: it's the file a movie, episode, track or chapter points at,
@@ -2709,13 +2742,65 @@ impl LibraryScanService {
         });
     }
 
-    /// Confirm same-size candidates with a full SHA-256 before reporting.
-    /// This is deliberately review-only: scans never delete either path.
+    /// One candidate's digest for duplicate review. A file that cannot be read is an issue on the
+    /// scan and `None`; cancellation stops the scan.
+    async fn digest_duplicate_candidate(
+        &self,
+        scan_run_id: &str,
+        library: &LibraryRow,
+        candidate: DuplicateCandidate,
+        kind: digest::DigestKind,
+        progress: &mut ScanProgress,
+        cancel: &CancellationToken,
+    ) -> Result<Option<(DuplicateCandidate, String)>> {
+        if cancel.is_cancelled() {
+            anyhow::bail!("SCAN_CANCELLED");
+        }
+        let media_file_id = candidate.media_file_id.clone();
+        let outcome = Self::hash_duplicate_candidate(candidate, kind, cancel.child_token()).await;
+        match outcome {
+            Ok((candidate, digest, reads)) => {
+                progress.add_reads(reads);
+                if kind == digest::DigestKind::Full {
+                    let input = progress.advance(1);
+                    self.maybe_persist_scan_progress(scan_run_id, input).await;
+                }
+                Ok(Some((candidate, digest)))
+            }
+            Err(error) if error.to_string().contains("SCAN_CANCELLED") => {
+                anyhow::bail!("SCAN_CANCELLED");
+            }
+            Err(error) => {
+                warn!(
+                    library_id = %library.id,
+                    media_file_id = %media_file_id,
+                    error = %error,
+                    "Unable to verify a same-size duplicate candidate"
+                );
+                self.record_scan_issue(
+                    scan_run_id,
+                    library,
+                    Some(&media_file_id),
+                    "DUPLICATE_REVIEW",
+                    "DUPLICATE_HASH_FAILED",
+                    "WARNING",
+                    "A same-size duplicate candidate could not be content-verified.",
+                    Some("Check file permissions and retry the scan."),
+                )
+                .await?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Confirm same-size candidates with a full SHA-256 before reporting; a sampled digest rules
+    /// out most pairs first. This is deliberately review-only: scans never delete either path.
     async fn detect_duplicate_files(
         &self,
         scan_run_id: &str,
         library: &LibraryRow,
         candidates: Vec<DuplicateCandidate>,
+        progress: &mut ScanProgress,
         cancel: CancellationToken,
     ) -> Result<usize> {
         let mut by_size: HashMap<i64, Vec<DuplicateCandidate>> = HashMap::new();
@@ -2726,40 +2811,57 @@ impl LibraryScanService {
             by_size.entry(candidate.size).or_default().push(candidate);
         }
 
+        let groups: Vec<Vec<DuplicateCandidate>> = by_size
+            .into_values()
+            .filter(|group| group.len() > 1)
+            .collect();
+        let input = progress.enter("DUPLICATE_REVIEW", Some(groups.iter().map(Vec::len).sum()));
+        self.persist_scan_progress(scan_run_id, input).await;
+
         let mut duplicate_count = 0_usize;
-        for same_size in by_size.into_values().filter(|group| group.len() > 1) {
-            let mut by_hash: HashMap<String, Vec<DuplicateCandidate>> = HashMap::new();
-            for candidate in same_size {
-                if cancel.is_cancelled() {
-                    anyhow::bail!("SCAN_CANCELLED");
-                }
-                match Self::hash_duplicate_candidate(candidate.clone(), cancel.child_token()).await
-                {
-                    Ok((candidate, digest)) => {
-                        by_hash.entry(digest).or_default().push(candidate);
-                    }
-                    Err(error) if error.to_string().contains("SCAN_CANCELLED") => {
-                        anyhow::bail!("SCAN_CANCELLED");
-                    }
-                    Err(error) => {
-                        warn!(
-                            library_id = %library.id,
-                            media_file_id = %candidate.media_file_id,
-                            error = %error,
-                            "Unable to verify a same-size duplicate candidate"
-                        );
-                        self.record_scan_issue(
+        for same_size in groups {
+            // A sample first: same-size files that differ at either end never need a full read.
+            let same_sample = if same_size
+                .first()
+                .is_some_and(|first| digest::sample_covers_file(first.size))
+            {
+                vec![same_size]
+            } else {
+                let mut by_sample: HashMap<String, Vec<DuplicateCandidate>> = HashMap::new();
+                for candidate in same_size {
+                    if let Some((candidate, sample)) = self
+                        .digest_duplicate_candidate(
                             scan_run_id,
                             library,
-                            Some(&candidate.media_file_id),
-                            "DUPLICATE_REVIEW",
-                            "DUPLICATE_HASH_FAILED",
-                            "WARNING",
-                            "A same-size duplicate candidate could not be content-verified.",
-                            Some("Check file permissions and retry the scan."),
+                            candidate,
+                            digest::DigestKind::Sample,
+                            progress,
+                            &cancel,
                         )
-                        .await?;
+                        .await?
+                    {
+                        by_sample.entry(sample).or_default().push(candidate);
                     }
+                }
+                by_sample
+                    .into_values()
+                    .filter(|group| group.len() > 1)
+                    .collect()
+            };
+            let mut by_hash: HashMap<String, Vec<DuplicateCandidate>> = HashMap::new();
+            for candidate in same_sample.into_iter().flatten() {
+                if let Some((candidate, digest)) = self
+                    .digest_duplicate_candidate(
+                        scan_run_id,
+                        library,
+                        candidate,
+                        digest::DigestKind::Full,
+                        progress,
+                        &cancel,
+                    )
+                    .await?
+                {
+                    by_hash.entry(digest).or_default().push(candidate);
                 }
             }
 
@@ -3439,9 +3541,13 @@ impl LibraryScanService {
         let expected = media_file_ids.iter().collect::<HashSet<_>>();
         let started = tokio::time::Instant::now();
         loop {
+            // A file waiting out a retry delay is not holding the scan: its outcome arrives
+            // later, and its retry state is on its issue.
             let pending = {
                 let queued = self.queued_analysis.lock().await;
-                queued.iter().any(|id| expected.contains(id))
+                queued
+                    .iter()
+                    .any(|id| expected.contains(id) && !self.analysis_retries.is_waiting(id))
             };
             if !pending {
                 return true;
@@ -3657,6 +3763,8 @@ impl LibraryScanService {
                 path: path.to_string(),
                 scan_run_id: scan_run_id.map(str::to_string),
                 retry_issue_id: retry_issue_id.map(str::to_string),
+                attempt: 1,
+                enqueued_at: Instant::now(),
             })
             .await
         {
@@ -4275,30 +4383,10 @@ impl LibraryScanService {
             anyhow::bail!("Duplicate paths must remain inside the library root");
         }
 
-        let duplicate_hash = Self::hash_duplicate_candidate(
-            DuplicateCandidate {
-                media_file_id: media_file_id.to_string(),
-                path: duplicate_path.to_string_lossy().to_string(),
-                size: details.size,
-                analysis_state: "UNKNOWN",
-                quality_status: None,
-            },
-            CancellationToken::new(),
-        )
-        .await?
-        .1;
-        let keeper_hash = Self::hash_duplicate_candidate(
-            DuplicateCandidate {
-                media_file_id: media_file_id.to_string(),
-                path: keeper_path.to_string_lossy().to_string(),
-                size: details.size,
-                analysis_state: "UNKNOWN",
-                quality_status: None,
-            },
-            CancellationToken::new(),
-        )
-        .await?
-        .1;
+        // Read afresh, never from the digest cache: this decides a removal.
+        let duplicate_hash = Self::fresh_full_digest(&duplicate_path.to_string_lossy()).await?;
+        // Read afresh, never from the digest cache: this decides a removal.
+        let keeper_hash = Self::fresh_full_digest(&keeper_path.to_string_lossy()).await?;
         if duplicate_hash != details.sha256
             || keeper_hash != details.sha256
             || duplicate_hash != keeper_hash
@@ -4559,6 +4647,10 @@ impl LibraryScanService {
                 ),
             }),
             error_code: None,
+            stage_processed: None,
+            stage_total: None,
+            last_activity_at: Some(Utc::now().to_rfc3339()),
+            stage_timings: None,
         };
         self.owned_scan_write(library.id.clone(), library.user_id.clone(), move |tx| {
             Box::pin(async move { tx.insert::<LibraryScanRun>(input).await.map_err(Into::into) })
@@ -4857,6 +4949,7 @@ impl LibraryScanService {
         }
 
         let auth_user = self.system_auth_user(Some(&library.user_id)).await?;
+        let mut progress = ScanProgress::new("QUEUE");
         self.update_scan_run(
             scan_run_id,
             UpdateLibraryScanRunInput {
@@ -4871,7 +4964,7 @@ impl LibraryScanService {
                         describe_change_targets(&library.path, targets)
                     ),
                 })),
-                ..Default::default()
+                ..progress.enter("DISCOVERY", None)
             },
         )
         .await?;
@@ -5013,6 +5106,11 @@ impl LibraryScanService {
             let Some(discovered) = discovered else {
                 break;
             };
+            let input = progress.advance(1).map(|input| UpdateLibraryScanRunInput {
+                discovered_count: Some(Self::usize_count(scanned_count)),
+                ..input
+            });
+            self.maybe_persist_scan_progress(scan_run_id, input).await;
             let discovered = match discovered {
                 Ok(discovered) => discovered,
                 Err(failure) => {
@@ -5164,6 +5262,7 @@ impl LibraryScanService {
                 media_file_id: media_file_id.clone(),
                 path: abs_path.clone(),
                 size,
+                modified_at: modified_at.clone(),
                 analysis_state,
                 quality_status,
             });
@@ -5354,6 +5453,8 @@ impl LibraryScanService {
         }
         // Only a complete walk says a sidecar is gone.
         if wants_sidecars && !storage_unavailable && discovery_errors == 0 {
+            let input = progress.enter("SIDECARS", Some(sidecar_paths.len()));
+            self.persist_scan_progress(scan_run_id, input).await;
             self.sync_scan_sidecars(&library, &scanned_videos, &sidecar_paths)
                 .await;
         }
@@ -5362,6 +5463,7 @@ impl LibraryScanService {
                 scan_run_id,
                 &library,
                 duplicate_candidates,
+                &mut progress,
                 cancel.child_token(),
             )
             .await?;
@@ -5374,7 +5476,7 @@ impl LibraryScanService {
                 existing_count: Some(Self::usize_count(existing_count)),
                 matched_count: Some(Self::usize_count(matched_count)),
                 analysis_queued_count: Some(Self::usize_count(analysis_queued_count)),
-                ..Default::default()
+                ..progress.enter("PROVIDER_MATCH", Some(pending_provider_fallback.len()))
             },
         )
         .await?;
@@ -5426,7 +5528,7 @@ impl LibraryScanService {
                 } else {
                     0
                 }),
-                ..Default::default()
+                ..progress.enter("RECONCILIATION", None)
             },
         )
         .await?;
@@ -5467,6 +5569,9 @@ impl LibraryScanService {
                     &library,
                     &discovered_paths,
                     &reconciliation_rows,
+                    scan_run_id,
+                    &mut progress,
+                    &cancel,
                 )
                 .await?;
             info!(
@@ -5490,6 +5595,8 @@ impl LibraryScanService {
             summary.removed()
         };
 
+        let input = progress.enter("ORGANIZATION", None);
+        self.persist_scan_progress(scan_run_id, input).await;
         let organized_misplaced_count = if library.auto_organize {
             self.organize_unchanged_matched_files(&library, &auth_user, organize_candidates)
                 .await
@@ -5513,7 +5620,7 @@ impl LibraryScanService {
             scan_run_id,
             UpdateLibraryScanRunInput {
                 current_stage: Some("ANALYSIS_SETTLE".to_string()),
-                ..Default::default()
+                ..progress.enter("ANALYSIS_SETTLE", Some(run_analysis_ids.len()))
             },
         )
         .await?;
@@ -5619,7 +5726,7 @@ impl LibraryScanService {
                         scanned_count, matched_count
                     )
                 })),
-                ..Default::default()
+                ..progress.enter("COMPLETE", None)
             },
         )
         .await?;
@@ -5685,6 +5792,13 @@ impl LibraryScanService {
             );
         }
 
+        info!(
+            library_id = %library_id,
+            scan_run_id,
+            stage_costs = %progress.timings_json(),
+            "Library scan stage costs for '{}'",
+            library.name
+        );
         self.clear_candidate_caches_for_library(library_id).await;
 
         self.close_stale_duplicates(&library).await;
@@ -5854,7 +5968,12 @@ impl LibraryScanService {
         }
     }
 
-    async fn analyze_media_file_inner(&self, media_file_id: &str, path: &str) -> Result<()> {
+    async fn analyze_media_file_inner(
+        &self,
+        media_file_id: &str,
+        path: &str,
+        timing: &mut probe::ProbeTiming,
+    ) -> Result<()> {
         info!(
             media_file_id = %media_file_id,
             media_file_path = %path,
@@ -5869,10 +5988,23 @@ impl LibraryScanService {
             .as_deref()
             .context("Cannot analyze a file with unknown ownership")?;
         let library = self.get_library(library_id).await?;
-        let target = AnalysisTarget::capture(&file, &library, path)?;
-        let analysis = ffprobe_analyze(path).await?;
+        let target = AnalysisTarget::capture(&file, &library, path)
+            .map_err(|error| error.context(MediaAnalysisError::TargetChanged))?;
+        let (analysis, probe_timing) = probe::ffprobe_analyze_timed(path).await;
+        timing.slot_wait = probe_timing.slot_wait;
+        timing.probe = probe_timing.probe;
+        let analysis = analysis?;
         let database = self.database().await?;
-        replace_media_analysis(database.pool(), &actor, target, analysis.clone()).await?;
+        replace_media_analysis(database.pool(), &actor, target, analysis.clone())
+            .await
+            .map_err(|error| {
+                // The record moved on while ffprobe ran: a late outcome, not a failed file.
+                if format!("{error:#}").contains("Analysis target changed") {
+                    anyhow::Error::new(MediaAnalysisError::TargetChanged)
+                } else {
+                    error
+                }
+            })?;
         if analysis.video_codec.is_some()
             && crate::services::subtitles::store::is_video_extension(
                 path.rsplit_once('.')
@@ -5955,127 +6087,7 @@ impl LibraryScanService {
                 continue;
             };
 
-            if !*self.ffprobe_available.read().await {
-                warn!(
-                    worker = worker_idx,
-                    media_file_id = %job.media_file_id,
-                    media_file_path = %job.path,
-                    "Analyze worker skipped job because ffprobe is unavailable: worker={}, media_file_id={}, path={}",
-                    worker_idx,
-                    job.media_file_id,
-                    job.path
-                );
-                let mut queued = self.queued_analysis.lock().await;
-                queued.remove(&job.media_file_id);
-                drop(queued);
-                if let Some(scan_run_id) = job.scan_run_id.as_deref() {
-                    let _ = self.record_analysis_outcome(scan_run_id, false).await;
-                    let _ = self
-                        .record_analysis_issue(
-                            scan_run_id,
-                            &job.media_file_id,
-                            "FFPROBE_UNAVAILABLE",
-                            "ffprobe is unavailable on the server.",
-                            "Install or configure ffprobe, then retry analysis.",
-                            None,
-                        )
-                        .await;
-                }
-                if let Some(issue_id) = job.retry_issue_id.as_deref() {
-                    let error = anyhow::Error::new(MediaAnalysisError::ExecutableUnavailable);
-                    let _ = self
-                        .record_analysis_retry_outcome(issue_id, Some(&error))
-                        .await;
-                }
-                continue;
-            }
-
-            info!(
-                worker = worker_idx,
-                media_file_id = %job.media_file_id,
-                path = %job.path,
-                "Analyze worker received queued job: worker={}, media_file_id={}, path={}",
-                worker_idx,
-                job.media_file_id,
-                job.path
-            );
-
-            let analysis_result = self
-                .analyze_media_file_inner(&job.media_file_id, &job.path)
-                .await;
-            if let Err(e) = &analysis_result {
-                warn!(
-                    worker = worker_idx,
-                    media_file_id = %job.media_file_id,
-                    media_file_path = %job.path,
-                    error = %e,
-                    "Analyze worker failed for media file: worker={}, media_file_id={}, path={}, error={}",
-                    worker_idx,
-                    job.media_file_id,
-                    job.path,
-                    e
-                );
-            } else {
-                // design.md Q124: black bars and the storyboard follow analysis, on their own queue.
-                if let Some(previews) = crate::services::video_preview::video_previews() {
-                    previews.queue_after_analysis(&job.media_file_id).await;
-                }
-                info!(
-                    worker = worker_idx,
-                    media_file_id = %job.media_file_id,
-                    media_file_path = %job.path,
-                    "Analyze worker completed job successfully: worker={}, media_file_id={}, path={}",
-                    worker_idx,
-                    job.media_file_id,
-                    job.path
-                );
-            }
-
-            let mut queued = self.queued_analysis.lock().await;
-            queued.remove(&job.media_file_id);
-            drop(queued);
-            if let Some(scan_run_id) = job.scan_run_id.as_deref() {
-                let succeeded = analysis_result.is_ok();
-                if let Err(error) = self.record_analysis_outcome(scan_run_id, succeeded).await {
-                    warn!(
-                        scan_run_id,
-                        media_file_id = %job.media_file_id,
-                        error = %error,
-                        "Failed to persist scan analysis outcome"
-                    );
-                }
-                if let Err(error) = &analysis_result {
-                    let (code, message, remediation) = classify_analysis_error(error);
-                    let _ = self
-                        .record_analysis_issue(
-                            scan_run_id,
-                            &job.media_file_id,
-                            code,
-                            message,
-                            remediation,
-                            Some(
-                                serde_json::json!({
-                                    "diagnostic": Self::bounded_issue_text(&error.to_string(), 4_000),
-                                    "attemptCount": 1,
-                                })
-                                .to_string(),
-                            ),
-                        )
-                        .await;
-                }
-            }
-            if let Some(issue_id) = job.retry_issue_id.as_deref()
-                && let Err(error) = self
-                    .record_analysis_retry_outcome(issue_id, analysis_result.as_ref().err())
-                    .await
-            {
-                warn!(
-                    scan_issue_id = issue_id,
-                    media_file_id = %job.media_file_id,
-                    error = %error,
-                    "Failed to persist analysis retry outcome"
-                );
-            }
+            self.process_analyze_job(job, worker_idx, &cancel).await;
         }
     }
 
@@ -15018,75 +15030,6 @@ impl LibraryScanService {
         )
     }
 
-    /// Remove the records of files that are gone: any record the walk did not find whose file the
-    /// storage says is not there. That covers a record the walk can never find again, one in the
-    /// library's own trash or one outside the library's folder (left behind by a move), as well as
-    /// a file deleted from inside the library. A record whose file cannot be checked stays, so a
-    /// share or mount that is down never costs a record. Nothing on disk is touched, and each
-    /// removal is the entity delete, so links to tracks and other items cascade as they always do.
-    async fn reconcile_missing_media_files(
-        &self,
-        auth_user: &AuthUser,
-        library: &LibraryRow,
-        discovered_paths: &HashSet<String>,
-        rows: &[ExistingMediaFileRow],
-    ) -> Result<MissingRecordSummary> {
-        let root = PathBuf::from(&library.path).into_storage_path();
-        let mut summary = MissingRecordSummary::default();
-        for row in rows {
-            if discovered_paths.contains(&row.path) {
-                continue;
-            }
-            // A file that cannot be checked is kept: only a storage that answers "not there" counts.
-            match library_storage().exists(&row.path).await {
-                Ok(false) => {}
-                Ok(true) => continue,
-                Err(error) => {
-                    summary.kept_unchecked += 1;
-                    debug!(
-                        library_id = %library.id,
-                        path = %row.path,
-                        error = %error,
-                        "Kept the record of '{}': its file could not be checked",
-                        row.path
-                    );
-                    continue;
-                }
-            }
-            let place = RecordPlace::of(&row.path, &root);
-            let deleted = self
-                .execute_mutation(
-                    auth_user,
-                    r#"mutation DeleteMissingMediaFile($id: String!) {
-                        DeleteMediaFile: deleteMediaFile(id: $id) { Success: success Error: error }
-                    }"#,
-                    serde_json::json!({ "id": row.id }),
-                )
-                .await
-                .ok()
-                .and_then(|data| data.get("DeleteMediaFile")?.get("Success")?.as_bool())
-                .unwrap_or(false);
-            if !deleted {
-                summary.delete_failed += 1;
-                warn!(
-                    library_id = %library.id,
-                    media_file_id = %row.id,
-                    path = %row.path,
-                    "Could not remove the record of '{}' (its file is gone)",
-                    row.path
-                );
-                continue;
-            }
-            match place {
-                RecordPlace::Library => summary.removed_in_library += 1,
-                RecordPlace::Trash => summary.removed_in_trash += 1,
-                RecordPlace::OutsideRoot => summary.removed_outside_root += 1,
-            }
-        }
-
-        Ok(summary)
-    }
-
     /// What every library item's path is made from, for the whole library in a few paged reads, so
     /// a scan can tell which files are out of place without asking about each one.
     async fn load_target_facts(
@@ -15892,6 +15835,14 @@ impl Service for LibraryScanService {
             .ok_or_else(|| anyhow::anyhow!("library_scan service handle not registered"))?;
 
         this.clear_interrupted_chapter_checks().await;
+        probe::configure_probe_slots(self.config.analyze_workers);
+        let catch_up = match this.recover_interrupted_scan_runs().await {
+            Ok(libraries) => libraries,
+            Err(error) => {
+                warn!(error = %error, "Could not recover interrupted scan runs");
+                Vec::new()
+            }
+        };
 
         // Also before any scan: earlier versions could add a new record for a file on every scan.
         if let Err(error) = this.collapse_duplicate_media_files().await {
@@ -15945,6 +15896,11 @@ impl Service for LibraryScanService {
             watch_handle,
             analyze_worker_handles,
         });
+
+        if !catch_up.is_empty() {
+            let catch_up_scanner = this.clone();
+            tokio::spawn(async move { catch_up_scanner.queue_catch_up_scans(catch_up).await });
+        }
 
         info!(
             service = "library_scan",
@@ -16412,6 +16368,14 @@ enum MediaAnalysisError {
     MalformedJson(serde_json::Error),
     #[error("ffprobe process failed")]
     Process,
+    /// The storage could not hand ffprobe the file: a share that is down.
+    #[error("the storage holding the file is unavailable: {0}")]
+    StorageUnavailable(String),
+    #[error("the file is no longer there")]
+    SourceMissing,
+    /// The record changed (moved, replaced, re-owned) while the probe ran.
+    #[error("the file changed while it was analysed")]
+    TargetChanged,
 }
 
 fn classify_analysis_error(error: &anyhow::Error) -> (&'static str, &'static str, &'static str) {
@@ -16450,6 +16414,21 @@ fn classify_analysis_error(error: &anyhow::Error) -> (&'static str, &'static str
             "ffprobe could not analyze this media file.",
             "Verify that the file is complete and playable, then retry analysis.",
         ),
+        Some(MediaAnalysisError::StorageUnavailable(_)) => (
+            "STORAGE_UNAVAILABLE",
+            "The storage holding this file could not be reached during analysis.",
+            "Check that the share is reachable and its sign-in still works, then retry analysis.",
+        ),
+        Some(MediaAnalysisError::SourceMissing) => (
+            "MEDIA_FILE_MISSING",
+            "The file was not there when it was analysed.",
+            "Rescan the library; a file that was moved is found at its new place.",
+        ),
+        Some(MediaAnalysisError::TargetChanged) => (
+            "ANALYSIS_TARGET_CHANGED",
+            "The file changed while it was analysed.",
+            "Retry analysis once the file has finished changing.",
+        ),
         Some(MediaAnalysisError::Process) | None => (
             "ANALYSIS_INTERNAL_ERROR",
             "Media analysis failed unexpectedly.",
@@ -16471,76 +16450,7 @@ where
 }
 
 async fn ffprobe_analyze(path: &str) -> Result<ProbeAnalysis> {
-    // A file on a share is read by ffprobe through a loopback URL; a local file by its path.
-    let input = tool_argument(path)
-        .await
-        .with_context(|| format!("Cannot give ffprobe access to '{path}'"))?;
-    let mut command = Command::new("ffprobe");
-    command.arg("-v").arg("error");
-    if is_tool_url(&input) {
-        command
-            .arg("-protocol_whitelist")
-            .arg(TOOL_PROTOCOL_WHITELIST);
-    }
-    let mut child = command
-        .arg("-show_streams")
-        .arg("-show_chapters")
-        .arg("-show_format")
-        .arg("-print_format")
-        .arg("json")
-        .arg(&input)
-        .kill_on_drop(true)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                MediaAnalysisError::ExecutableUnavailable
-            } else {
-                MediaAnalysisError::Process
-            }
-        })?;
-    let stdout = child.stdout.take().ok_or(MediaAnalysisError::Process)?;
-    let stderr = child.stderr.take().ok_or(MediaAnalysisError::Process)?;
-    let completed = tokio::time::timeout(FFPROBE_TIMEOUT, async {
-        let (stdout, stderr, status) = tokio::join!(
-            read_limited(stdout, FFPROBE_STDOUT_LIMIT),
-            read_limited(stderr, FFPROBE_STDERR_LIMIT),
-            child.wait()
-        );
-        Ok::<_, MediaAnalysisError>((
-            stdout.map_err(|_| MediaAnalysisError::Process)?,
-            stderr.map_err(|_| MediaAnalysisError::Process)?,
-            status.map_err(|_| MediaAnalysisError::Process)?,
-        ))
-    })
-    .await;
-    let (stdout, stderr, status) = match completed {
-        Ok(result) => result?,
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            return Err(MediaAnalysisError::Timeout(FFPROBE_TIMEOUT.as_secs()).into());
-        }
-    };
-    if stdout.len() > FFPROBE_STDOUT_LIMIT as usize || stderr.len() > FFPROBE_STDERR_LIMIT as usize
-    {
-        return Err(MediaAnalysisError::OutputTooLarge.into());
-    }
-
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr)
-            .chars()
-            .take(4_000)
-            .collect();
-        return Err(MediaAnalysisError::ProbeFailed {
-            exit_code: status.code(),
-            stderr,
-        }
-        .into());
-    }
-
-    parse_ffprobe_output(&stdout)
+    probe::ffprobe_analyze_timed(path).await.0
 }
 
 fn parse_ffprobe_output(stdout: &[u8]) -> Result<ProbeAnalysis> {

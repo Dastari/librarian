@@ -22,6 +22,10 @@ fragment LibraryScanRunFields on LibraryScanRun {
   reconciledCount
   summary
   errorCode
+  stageProcessed
+  stageTotal
+  lastActivityAt
+  stageTimings
   createdAt
   updatedAt
 }

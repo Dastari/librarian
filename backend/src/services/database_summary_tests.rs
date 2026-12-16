@@ -437,6 +437,10 @@ pub(super) async fn library_scan_run(db: &Database, library: &Library) -> Librar
             reconciled_count: 0,
             summary: None,
             error_code: None,
+            stage_processed: None,
+            stage_total: None,
+            last_activity_at: None,
+            stage_timings: None,
         },
     )
     .await

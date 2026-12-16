@@ -5338,6 +5338,10 @@ type LibraryScanRun {
 	reconciledCount: Int!
 	summary: String
 	errorCode: String
+	stageProcessed: Int
+	stageTotal: Int
+	lastActivityAt: String
+	stageTimings: String
 	createdAt: String!
 	updatedAt: String!
 	"""
@@ -5411,6 +5415,7 @@ input LibraryScanRunWhereInput {
 	startedAt: DateFilter
 	finishedAt: DateFilter
 	errorCode: StringFilter
+	lastActivityAt: DateFilter
 	createdAt: DateFilter
 	updatedAt: DateFilter
 	"""

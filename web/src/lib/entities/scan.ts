@@ -17,7 +17,7 @@ export const SCAN_SEVERITIES = Object.keys(SEVERITY);
 
 /** Pipeline stages an issue can come from (library_scan.rs), in pipeline order. */
 export const SCAN_STAGES = ["CONFIGURATION", "DISCOVERY", "QUEUE", "ANALYSIS", "ANALYSIS_SETTLE", "PROVIDER_MATCH", "MATCH", "ORGANIZATION", "DUPLICATE_REVIEW", "RECONCILIATION"] as const;
-const STAGE_LABEL: Record<string, string> = { ANALYSIS_SETTLE: "Analysis settle", PROVIDER_MATCH: "Provider match", DUPLICATE_REVIEW: "Duplicates" };
+const STAGE_LABEL: Record<string, string> = { ANALYSIS_SETTLE: "Analysis settle", PROVIDER_MATCH: "Provider match", DUPLICATE_REVIEW: "Duplicates", SIDECARS: "Subtitle files" };
 export const scanStage = (stage: string) => STAGE_LABEL[stage] ?? humanize(stage);
 
 const ISSUE_LABEL: Record<string, string> = {
@@ -31,6 +31,12 @@ const ISSUE_LABEL: Record<string, string> = {
   TMDB_NOT_CONFIGURED: "TMDB not configured",
   LIBRARY_ROOT_UNAVAILABLE: "Library folder unavailable",
   PROVIDER_REQUEST_FAILED: "Provider request failed",
+  ANALYSIS_RETRY_SCHEDULED: "Analysis retry scheduled",
+  STORAGE_SLOW: "Storage too slow",
+  STORAGE_UNAVAILABLE: "Storage unreachable",
+  STORAGE_IO_ERROR: "Storage read error",
+  MEDIA_FILE_MISSING: "File missing",
+  ANALYSIS_TARGET_CHANGED: "File changed during analysis",
 };
 export const issueLabel = (code: string) => ISSUE_LABEL[code] ?? humanize(code);
 
@@ -65,5 +71,45 @@ export function issueDetails(json: string | null | undefined): Record<string, st
     return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string | number | boolean] => ["string", "number", "boolean"].includes(typeof entry[1])));
   } catch {
     return null;
+  }
+}
+
+/** Where a running scan is within its current stage, and how long since it last did anything. */
+export interface ScanStageProgress {
+  stage: string;
+  processed: number;
+  total: number | null;
+  /** 0..1 when the stage knows its size. */
+  fraction: number | null;
+  /** Seconds since the scan last made progress; null when unknown. */
+  idleSeconds: number | null;
+}
+
+export function scanStageProgress(
+  run: { currentStage: string; stageProcessed?: number | null; stageTotal?: number | null; lastActivityAt?: string | null },
+  now: number = Date.now(),
+): ScanStageProgress {
+  const processed = Math.max(0, run.stageProcessed ?? 0);
+  const total = run.stageTotal ?? null;
+  const fraction = total && total > 0 ? Math.min(1, processed / total) : null;
+  const last = run.lastActivityAt ? Date.parse(run.lastActivityAt) : Number.NaN;
+  const idleSeconds = Number.isNaN(last) ? null : Math.max(0, Math.round((now - last) / 1000));
+  return { stage: scanStage(run.currentStage), processed, total, fraction, idleSeconds };
+}
+
+export interface ScanStageCost { stage: string; label: string; ms: number; items: number; reads: number }
+
+/** The per-stage costs a run records in `stageTimings` (library_scan/progress.rs), slowest first. */
+export function scanStageCosts(json: string | null | undefined): ScanStageCost[] {
+  if (!json) return [];
+  try {
+    const value = JSON.parse(json) as unknown;
+    if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+    const count = (raw: unknown) => (typeof raw === "number" && Number.isFinite(raw) ? raw : 0);
+    return Object.entries(value as Record<string, Record<string, unknown> | null>)
+      .map(([stage, cost]) => ({ stage, label: scanStage(stage), ms: count(cost?.ms), items: count(cost?.items), reads: count(cost?.reads) }))
+      .sort((a, b) => b.ms - a.ms);
+  } catch {
+    return [];
   }
 }
