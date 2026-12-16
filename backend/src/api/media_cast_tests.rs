@@ -1019,26 +1019,25 @@ async fn dlna_direct_stream_serves_head_range_dlna_headers_and_enforces_grants()
         .header("transferMode.dlna.org", "Streaming")
         .body(Body::empty())
         .unwrap();
-    let res = f.send(req, RECEIVER_IP).await;
-    assert_eq!(res.status(), StatusCode::OK);
+    let (parts, body) = f.send(req).await;
+    assert_eq!(parts.status, StatusCode::OK);
     assert_eq!(
-        res.headers().get(header::CONTENT_LENGTH).unwrap(),
+        parts.headers.get(header::CONTENT_LENGTH).unwrap(),
         &MEDIA_LEN.to_string()
     );
-    assert_eq!(res.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+    assert_eq!(parts.headers.get(header::ACCEPT_RANGES).unwrap(), "bytes");
     assert_eq!(
-        res.headers().get("transfermode.dlna.org").unwrap(),
+        parts.headers.get("transfermode.dlna.org").unwrap(),
         "Streaming"
     );
-    let features = res
-        .headers()
+    let features = parts
+        .headers
         .get("contentfeatures.dlna.org")
         .unwrap()
         .to_str()
         .unwrap();
     assert!(features.contains("DLNA.ORG_OP=01"), "{features}");
     assert!(features.contains("DLNA.ORG_CI=0"), "{features}");
-    let body = to_bytes(res.into_body(), 1024).await.unwrap();
     assert!(body.is_empty());
 
     // HEAD with Range returns 206 + Content-Range + empty body
@@ -1049,14 +1048,14 @@ async fn dlna_direct_stream_serves_head_range_dlna_headers_and_enforces_grants()
         .header("getcontentFeatures.dlna.org", "1")
         .body(Body::empty())
         .unwrap();
-    let res = f.send(req, RECEIVER_IP).await;
-    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(res.headers().get(header::CONTENT_LENGTH).unwrap(), "1024");
+    let (parts, body) = f.send(req).await;
+    assert_eq!(parts.status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(parts.headers.get(header::CONTENT_LENGTH).unwrap(), "1024");
     assert_eq!(
-        res.headers().get(header::CONTENT_RANGE).unwrap(),
+        parts.headers.get(header::CONTENT_RANGE).unwrap(),
         &format!("bytes 0-1023/{MEDIA_LEN}")
     );
-    assert!(to_bytes(res.into_body(), 1024).await.unwrap().is_empty());
+    assert!(body.is_empty());
 
     // GET with Range serves exact slice and DLNA headers
     let req = Request::builder()
@@ -1066,13 +1065,12 @@ async fn dlna_direct_stream_serves_head_range_dlna_headers_and_enforces_grants()
         .header("transferMode.dlna.org", "Background")
         .body(Body::empty())
         .unwrap();
-    let res = f.send(req, RECEIVER_IP).await;
-    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+    let (parts, slice) = f.send(req).await;
+    assert_eq!(parts.status, StatusCode::PARTIAL_CONTENT);
     assert_eq!(
-        res.headers().get("transfermode.dlna.org").unwrap(),
+        parts.headers.get("transfermode.dlna.org").unwrap(),
         "Background"
     );
-    let slice = to_bytes(res.into_body(), 4096).await.unwrap();
     assert_eq!(&slice[..], &f.media[1024..2048]);
 
     // Invalid DLNA request headers are rejected cleanly.
@@ -1082,10 +1080,7 @@ async fn dlna_direct_stream_serves_head_range_dlna_headers_and_enforces_grants()
         .header("getcontentFeatures.dlna.org", "0")
         .body(Body::empty())
         .unwrap();
-    assert_eq!(
-        f.send(bad_features, RECEIVER_IP).await.status(),
-        StatusCode::BAD_REQUEST
-    );
+    assert_eq!(f.send(bad_features).await.0.status, StatusCode::BAD_REQUEST);
 
     let bad_mode = Request::builder()
         .method(Method::HEAD)
@@ -1093,10 +1088,7 @@ async fn dlna_direct_stream_serves_head_range_dlna_headers_and_enforces_grants()
         .header("transferMode.dlna.org", "Interactive")
         .body(Body::empty())
         .unwrap();
-    assert_eq!(
-        f.send(bad_mode, RECEIVER_IP).await.status(),
-        StatusCode::NOT_ACCEPTABLE
-    );
+    assert_eq!(f.send(bad_mode).await.0.status, StatusCode::NOT_ACCEPTABLE);
 
     // Wrong peer IP is refused on HEAD with 401 and no DLNA headers.
     let wrong_peer = Request::builder()
@@ -1105,9 +1097,9 @@ async fn dlna_direct_stream_serves_head_range_dlna_headers_and_enforces_grants()
         .header("getcontentFeatures.dlna.org", "1")
         .body(Body::empty())
         .unwrap();
-    let res = f.send(wrong_peer, "192.168.1.99").await;
-    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-    assert!(res.headers().get("contentfeatures.dlna.org").is_none());
+    let (parts, _) = f.send_from("192.168.1.99", wrong_peer).await;
+    assert_eq!(parts.status, StatusCode::UNAUTHORIZED);
+    assert!(parts.headers.get("contentfeatures.dlna.org").is_none());
 
     f.services.stop_all().await.unwrap();
 }
@@ -1259,14 +1251,12 @@ async fn dlna_progressive_stream_enforces_grants_headers_streaming_and_slot_limi
         .mint_grant(&claims)
         .unwrap();
     let db = services.get_database().await.unwrap().pool().clone();
-    let app = build_app(
-        AppState {
-            db,
-            services: Arc::clone(&services),
-            config: Arc::new(test_config(temp.path())),
-        },
+    let app = build_app(AppState {
+        db,
         schema,
-    )
+        services: Arc::clone(&services),
+        config: Arc::new(test_config(temp.path())),
+    })
     .await;
     let send = |mut req: Request<Body>, ip: &str| {
         let peer: SocketAddr = format!("{ip}:50000").parse().unwrap();

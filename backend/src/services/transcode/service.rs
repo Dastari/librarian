@@ -670,3 +670,74 @@ async fn reaper_loop(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn progressive_stream_enforces_slots_and_releases_on_drop() {
+        let temp = tempfile::tempdir().unwrap();
+        let fake_ffmpeg = temp.path().join("fake-ffmpeg-slot.sh");
+        std::fs::write(
+            &fake_ffmpeg,
+            "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo 'ok'; exit 0; fi\nsleep 10\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_ffmpeg).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_ffmpeg, perms).unwrap();
+
+        let input = temp.path().join("clip.mkv");
+        std::fs::write(&input, b"synthetic").unwrap();
+
+        let services = ServicesManager::builder()
+            .add_service(crate::services::DatabaseServiceConfig {
+                database_url: format!("sqlite://{}", temp.path().join("t.db").display()),
+                connect_timeout: Duration::from_secs(5),
+            })
+            .start()
+            .await
+            .unwrap();
+
+        let mut transcode = TranscodeService::new(
+            Arc::clone(&services),
+            TranscodeServiceConfig {
+                cache_path: temp.path().join("cache"),
+                ffmpeg_path: fake_ffmpeg.display().to_string(),
+                ..Default::default()
+            },
+        );
+        transcode.set_progressive_limits_for_test(1, 0);
+        transcode.start().await.unwrap();
+
+        let first = transcode
+            .start_progressive_stream("f1", &input, TranscodeKind::Remux, false, None, None)
+            .await
+            .expect("first slot should succeed");
+        assert_eq!(transcode.active_progressive_count(), 1);
+
+        let second = transcode
+            .start_progressive_stream("f2", &input, TranscodeKind::Remux, false, None, None)
+            .await;
+        assert!(matches!(
+            second,
+            Err(ProgressiveStreamError::Busy {
+                retry_after_secs: PROGRESSIVE_RETRY_AFTER_SECS
+            })
+        ));
+
+        drop(first);
+        assert_eq!(transcode.active_progressive_count(), 0);
+
+        let third = transcode
+            .start_progressive_stream("f3", &input, TranscodeKind::Remux, false, None, None)
+            .await
+            .expect("slot must be available after drop");
+        drop(third);
+
+        transcode.stop().await.unwrap();
+        services.stop_all().await.unwrap();
+    }
+}
