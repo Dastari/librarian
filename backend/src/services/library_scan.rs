@@ -61,6 +61,7 @@ mod move_library;
 mod music;
 #[cfg(test)]
 mod organize_tests;
+pub mod preview;
 mod probe;
 mod progress;
 mod reconcile;
@@ -1794,28 +1795,13 @@ impl LibraryScanService {
             return Ok(None);
         };
 
-        let parsed = Self::parse_movie_hint(media_path);
-        let Some(parsed_title) = parsed.title.as_deref() else {
-            return Ok(None);
-        };
-        let Some(parsed_year) = parsed.year else {
-            return Ok(None);
-        };
-        let Some(matched_year) = matched_year else {
-            return Ok(None);
-        };
-
-        if parsed_year == matched_year {
-            return Ok(None);
-        }
-
-        let similarity = jaro_winkler(
-            &Self::normalize_for_match(parsed_title),
-            &Self::normalize_for_match(&matched_title),
-        );
-
-        if similarity >= Self::AUTO_ORGANIZE_MOVIE_TITLE_SIMILARITY_GUARD
-            && match_result.confidence < Self::AUTO_ORGANIZE_MOVIE_CONFIDENCE_GUARD
+        if let Some((parsed_title, parsed_year, matched_year, similarity)) =
+            Self::movie_year_conflict(
+                media_path,
+                &matched_title,
+                matched_year,
+                match_result.confidence,
+            )
         {
             let reason = format!(
                 "Skipped auto-organize due to potential year-conflict match: media_file_id={}, library_id={}, path={}, parsed_title='{}', parsed_year={}, matched_movie_id={}, matched_title='{}', matched_year={}, confidence={:.3}, title_similarity={:.3}",
@@ -1834,6 +1820,39 @@ impl LibraryScanService {
         }
 
         Ok(None)
+    }
+
+    /// The year guard placement applies before moving a movie: the filename names a similar title
+    /// with a different year and the match is not confident. Shared with the organisation preview
+    /// (Q157) so both refuse the same moves. Returns the parsed title and year, the matched year
+    /// and the title similarity.
+    fn movie_year_conflict(
+        media_path: &str,
+        matched_title: &str,
+        matched_year: Option<i32>,
+        confidence: f64,
+    ) -> Option<(String, i32, i32, f64)> {
+        let parsed = Self::parse_movie_hint(media_path);
+        let parsed_title = parsed.title.as_deref()?;
+        let parsed_year = parsed.year?;
+        let matched_year = matched_year?;
+        if parsed_year == matched_year {
+            return None;
+        }
+        let similarity = jaro_winkler(
+            &Self::normalize_for_match(parsed_title),
+            &Self::normalize_for_match(matched_title),
+        );
+        (similarity >= Self::AUTO_ORGANIZE_MOVIE_TITLE_SIMILARITY_GUARD
+            && confidence < Self::AUTO_ORGANIZE_MOVIE_CONFIDENCE_GUARD)
+            .then(|| {
+                (
+                    parsed_title.to_owned(),
+                    parsed_year,
+                    matched_year,
+                    similarity,
+                )
+            })
     }
 
     /// Worker authority never depends on the first account in the database. A supplied
@@ -1953,7 +1972,7 @@ impl LibraryScanService {
             )
             .await?;
 
-        let mut patterns: Vec<(String, bool, String)> = data
+        let patterns: Vec<(String, bool, String)> = data
             .get("NamingPatterns")
             .and_then(|v| v.get("Edges"))
             .and_then(|v| v.as_array())
@@ -1975,13 +1994,21 @@ impl LibraryScanService {
                 Some((pattern, is_system, created_at))
             })
             .collect();
-        patterns.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+        Self::default_pattern(&normalized_type, patterns)
+    }
 
+    /// Which default pattern (pattern, is system, created at) a library without its own uses:
+    /// system first, then oldest. Shared with the organisation preview (Q157).
+    fn default_pattern(
+        normalized_type: &str,
+        mut patterns: Vec<(String, bool, String)>,
+    ) -> Result<String> {
+        patterns.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
         let pattern = patterns
             .first()
             .map(|(pattern, _, _)| pattern.clone())
             .filter(|pattern| !pattern.trim().is_empty())
-            .unwrap_or_else(|| Self::fallback_naming_pattern(&normalized_type).to_string());
+            .unwrap_or_else(|| Self::fallback_naming_pattern(normalized_type).to_string());
         validate_relative_library_path(Path::new(&pattern))?;
         Ok(pattern)
     }
@@ -3360,11 +3387,19 @@ impl LibraryScanService {
 
     async fn load_episodes_for_show_ids(&self, show_ids: &[String]) -> Result<Vec<Episode>> {
         let database = self.database().await?;
+        Self::episodes_for_shows(database.pool(), show_ids).await
+    }
+
+    /// Every episode of these shows, paged. Also used by the read-only organisation preview.
+    async fn episodes_for_shows(
+        db: &crate::db::Database,
+        show_ids: &[String],
+    ) -> Result<Vec<Episode>> {
         let mut rows = Vec::new();
         for ids in show_ids.chunks(500) {
             let mut offset = 0_i64;
             loop {
-                let page = Episode::query(database.pool().pool())
+                let page = Episode::query(db.pool())
                     .filter(EpisodeWhereInput {
                         show_id: Some(StringFilter {
                             in_list: Some(ids.to_vec()),
@@ -6420,12 +6455,24 @@ impl LibraryScanService {
         hint_year: Option<i32>,
         show_year: Option<i32>,
     ) -> f64 {
-        let show_norm = Self::normalize_for_match(show_name);
-        let mut score = if normalized_query.contains(&show_norm) {
-            0.95
-        } else {
-            jaro_winkler(normalized_query, &show_norm) * 0.9
-        };
+        // A stored show name is a title, not a filename: "Mr. Robot" has no extension to drop.
+        let show_norm = Self::normalize_show_title(show_name);
+        let show_forms = Self::show_title_forms(&show_norm);
+        let mut score = Self::show_title_forms(normalized_query)
+            .iter()
+            .enumerate()
+            .flat_map(|(query_form, query)| {
+                show_forms.iter().enumerate().map(move |(show_form, show)| {
+                    // Dropping a year from either side only ever ties below the title as written.
+                    let discount = if query_form + show_form == 0 {
+                        1.0
+                    } else {
+                        0.98
+                    };
+                    Self::show_title_similarity(query, show) * discount
+                })
+            })
+            .fold(0.0, f64::max);
         if let Some(parsed_year) = hint_year
             && let Some(y) = show_year
             && y == parsed_year
@@ -6433,6 +6480,44 @@ impl LibraryScanService {
             score += 0.05;
         }
         score
+    }
+
+    /// A show title in the form filenames are compared in. Unlike [`normalize_for_match`] nothing
+    /// after the last dot is taken for an extension, and `&` reads as `and`.
+    ///
+    /// [`normalize_for_match`]: Self::normalize_for_match
+    fn normalize_show_title(title: &str) -> String {
+        Self::normalize_for_match(&format!("{}.title", title.replace('&', " and ")))
+    }
+
+    /// The title as written and, when it ends in a year ("Doctor Who 2005"), without it. The
+    /// year still counts through the separate year bonus.
+    fn show_title_forms(normalized: &str) -> Vec<String> {
+        let mut forms = vec![normalized.to_string()];
+        if let Some((base, last)) = normalized.rsplit_once(' ')
+            && last.len() == 4
+            && Self::parse_year_hint(last).is_some()
+            && !base.is_empty()
+        {
+            forms.push(base.to_string());
+        }
+        forms
+    }
+
+    /// An exact title wins over a title that only appears inside the filename's name, so
+    /// "Fallout Special S01E03" prefers "Fallout Special" to "Fallout". Containment counts only
+    /// on whole words and scores higher the more of the query the title covers.
+    fn show_title_similarity(query: &str, show: &str) -> f64 {
+        if show.is_empty() || query.is_empty() {
+            return 0.0;
+        }
+        if query == show {
+            return 1.0;
+        }
+        if format!(" {query} ").contains(&format!(" {show} ")) {
+            return 0.85 + 0.10 * (show.len() as f64 / query.len() as f64);
+        }
+        jaro_winkler(query, show) * 0.9
     }
 
     /// Manual-match protection guard (design.md Q9b): automatic matching/rematch
@@ -6596,6 +6681,10 @@ impl LibraryScanService {
                     .and_then(|m| m.as_str().parse::<i32>().ok());
                 let idx = c.get(0).map(|m| m.start()).unwrap_or(cleaned.len());
                 (season, episode, cleaned[..idx].trim().to_string())
+            } else if let Some((season, episode)) = Self::episode_in_season_folder(path, &cleaned) {
+                // "Show/Season 02/05 - Title.mkv": the name before the number is the episode
+                // title, not the show, so the show comes from the folders.
+                (Some(season), Some(episode), String::new())
             } else {
                 (None, None, cleaned)
             }
@@ -6604,8 +6693,19 @@ impl LibraryScanService {
         };
 
         let mut show_name = Self::strip_release_tokens(&title_part);
+        let mut year = Self::parse_year_hint(file_name);
         if show_name.is_empty() {
             show_name = Self::episode_show_name_from_path(path);
+            // A show folder named the way placement names it, "Fallout (2024)", gives the year.
+            if year.is_none()
+                && let Some((base, last)) = show_name.rsplit_once(' ')
+                && last.len() == 4
+                && let Some(folder_year) = Self::parse_year_hint(last)
+                && !base.is_empty()
+            {
+                year = Some(folder_year);
+                show_name = base.to_string();
+            }
         }
         ParsedEpisodeHint {
             show_name: if show_name.is_empty() {
@@ -6615,8 +6715,46 @@ impl LibraryScanService {
             },
             season,
             episode,
-            year: Self::parse_year_hint(file_name),
+            year,
         }
+    }
+
+    /// The season a folder holds: "Season 2", "Series 02", "S2", or 0 for "Specials".
+    fn season_folder_number(name: &str) -> Option<i32> {
+        static SEASON: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"(?i)^(?:season|series|s)\s*0*(\d{1,3})$").expect("valid season folder")
+        });
+        static SPECIALS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"(?i)^specials?$").expect("valid specials folder")
+        });
+        let name = name.trim();
+        if SPECIALS.is_match(name) {
+            return Some(0);
+        }
+        SEASON
+            .captures(name)
+            .and_then(|c| c.get(1))
+            .and_then(|m| m.as_str().parse().ok())
+    }
+
+    /// An episode named only by its number inside a season folder: "05 - Title", "E05",
+    /// "Episode 5". `cleaned_name` is the filename with separators turned into spaces. A year or
+    /// resolution ("2001", "1080p") is never read as an episode number.
+    fn episode_in_season_folder(path: &str, cleaned_name: &str) -> Option<(i32, i32)> {
+        static EPISODE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"(?i)^\s*(?:e|ep|episode)?\s*0*(\d{1,3})(?:\s|$)")
+                .expect("valid episode number")
+        });
+        let folder = Path::new(path).parent()?.file_name()?.to_str()?;
+        let season = Self::season_folder_number(folder)?;
+        let episode = EPISODE
+            .captures(cleaned_name)?
+            .get(1)?
+            .as_str()
+            .parse::<i32>()
+            .ok()
+            .filter(|episode| *episode > 0)?;
+        Some((season, episode))
     }
 
     fn episode_show_name_from_path(path: &str) -> String {
@@ -6626,12 +6764,7 @@ impl LibraryScanService {
         };
 
         let parent_name = parent.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let season_dir_re = Regex::new(r"(?i)^(season|series|s)\s*0*\d{1,2}$|^s0*\d{1,2}$").ok();
-        let show_dir = if season_dir_re
-            .as_ref()
-            .map(|re| re.is_match(parent_name.trim()))
-            .unwrap_or(false)
-        {
+        let show_dir = if Self::season_folder_number(parent_name).is_some() {
             parent.parent().and_then(|p| p.file_name())
         } else {
             parent.file_name()
@@ -6751,9 +6884,12 @@ impl LibraryScanService {
         }
     }
 
+    /// The episode of one show that `path` names. Scoped to the show a provider import just made,
+    /// so a similarly named show in the library can never take the file.
     async fn find_episode_match(
         &self,
         library_id: &str,
+        show_id: &str,
         path: &str,
     ) -> Result<Option<(String, f64)>> {
         let auth_user = self.system_auth_user(None).await?;
@@ -6773,9 +6909,9 @@ impl LibraryScanService {
         let data = self
             .execute_graphql_paged(
                 &auth_user,
-                r#"query FindEpisodeMatch($libraryId: String!, $season: Int!, $episode: Int!, $page: PageInput) {
+                r#"query FindEpisodeMatch($libraryId: String!, $showId: String!, $season: Int!, $episode: Int!, $page: PageInput) {
                     Shows: shows(
-                        where: { libraryId: { eq: $libraryId } }
+                        where: { libraryId: { eq: $libraryId }, id: { eq: $showId } }
                         page: $page
                     ) {
                         Edges: edges {
@@ -6797,6 +6933,7 @@ impl LibraryScanService {
                 }"#,
                 serde_json::json!({
                     "libraryId": library_id,
+                    "showId": show_id,
                     "season": season,
                     "episode": episode,
                 }),
@@ -7321,6 +7458,10 @@ impl LibraryScanService {
                 let outcomes = stream::iter(groups)
                     .map(|group| async move {
                         let mut outcome = ProviderFallbackSummary::default();
+                        // One title/year fingerprint per group: the first successful import
+                        // has synchronised the show's episodes, so the rest reuse it rather than
+                        // searching and importing once per file.
+                        let mut synced_show = None;
                         for item in group {
                             match self
                                 .try_provider_create_and_match_episode(
@@ -7329,6 +7470,7 @@ impl LibraryScanService {
                                     &item.media_file_id,
                                     &item.media_path,
                                     &item.match_source,
+                                    &mut synced_show,
                                 )
                                 .await
                             {
@@ -7632,6 +7774,8 @@ impl LibraryScanService {
                 monitored: true,
             })
             .await?;
+        // Later files in this scan must see the new movie as a local candidate.
+        self.movie_candidate_cache.write().await.remove(&library.id);
         self.link_movie(
             auth_user,
             media_file_id,
@@ -7679,6 +7823,7 @@ impl LibraryScanService {
         media_file_id: &str,
         media_path: &str,
         match_source: &str,
+        synced_show: &mut Option<crate::graphql::entities::Show>,
     ) -> Result<Option<MatchResult>> {
         let hint = Self::parse_episode_hint(match_source);
         let Some(show_name) = hint.show_name.as_ref().filter(|s| s.len() >= 2) else {
@@ -7689,86 +7834,101 @@ impl LibraryScanService {
             _ => return Ok(None),
         };
 
-        let metadata = self.metadata_service().await?;
-        let candidates = match metadata.search_tv_shows(show_name).await {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(
+        if synced_show.is_none() {
+            let metadata = self.metadata_service().await?;
+            let candidates = match metadata.search_tv_shows(show_name).await {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(
+                        media_file_id = %media_file_id,
+                        library_id = %library.id,
+                        media_path = %media_path,
+                        show_name = %show_name,
+                        error = %e,
+                        "Provider TV search failed during scan fallback: media_file_id={}, library_id={}, path={}, parsed_show={}, error={}",
+                        media_file_id,
+                        library.id,
+                        media_path,
+                        show_name,
+                        e
+                    );
+                    return Ok(None);
+                }
+            };
+
+            let wanted_norm = Self::normalize_for_match(show_name);
+            let score_candidate = |name: &str, year: Option<i32>| -> f64 {
+                let mut s = jaro_winkler(&wanted_norm, &Self::normalize_for_match(name));
+                if hint.year.is_some() && year == hint.year {
+                    s += 0.1;
+                }
+                s
+            };
+            let best = candidates
+                .into_iter()
+                .map(|candidate| {
+                    let score = score_candidate(&candidate.name, candidate.year);
+                    (candidate, score)
+                })
+                .max_by(|(_, a_score), (_, b_score)| {
+                    a_score
+                        .partial_cmp(b_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+
+            let Some((candidate, candidate_score)) = best else {
+                return Ok(None);
+            };
+
+            if candidate_score < 0.78 {
+                debug!(
                     media_file_id = %media_file_id,
                     library_id = %library.id,
                     media_path = %media_path,
                     show_name = %show_name,
-                    error = %e,
-                    "Provider TV search failed during scan fallback: media_file_id={}, library_id={}, path={}, parsed_show={}, error={}",
+                    provider_id = candidate.provider_id,
+                    provider_name = %candidate.name,
+                    candidate_score = candidate_score,
+                    "TV provider candidate rejected due to low confidence: media_file_id={}, library_id={}, path={}, parsed_show={}, provider_id={}, provider_name={}, candidate_score={:.3}",
                     media_file_id,
                     library.id,
                     media_path,
                     show_name,
-                    e
+                    candidate.provider_id,
+                    candidate.name,
+                    candidate_score
                 );
                 return Ok(None);
             }
-        };
 
-        let wanted_norm = Self::normalize_for_match(show_name);
-        let score_candidate = |name: &str, year: Option<i32>| -> f64 {
-            let mut s = jaro_winkler(&wanted_norm, &Self::normalize_for_match(name));
-            if hint.year.is_some() && year == hint.year {
-                s += 0.1;
-            }
-            s
-        };
-        let best = candidates
-            .into_iter()
-            .map(|candidate| {
-                let score = score_candidate(&candidate.name, candidate.year);
-                (candidate, score)
-            })
-            .max_by(|(_, a_score), (_, b_score)| {
-                a_score
-                    .partial_cmp(b_score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
+            let library_uuid = Uuid::parse_str(&library.id)?;
+            let user_uuid = Uuid::parse_str(&library.user_id)?;
+            let show = metadata
+                .add_tv_show_from_provider(AddTvShowOptions {
+                    provider: MetadataProvider::Tvmaze,
+                    provider_id: candidate.provider_id,
+                    library_id: library_uuid,
+                    user_id: user_uuid,
+                    monitor_type: AutoDownloadMode::Wanted,
+                    path: None,
+                })
+                .await?;
 
-        let Some((candidate, candidate_score)) = best else {
-            return Ok(None);
-        };
-
-        if candidate_score < 0.78 {
-            debug!(
-                media_file_id = %media_file_id,
-                library_id = %library.id,
-                media_path = %media_path,
-                show_name = %show_name,
-                provider_id = candidate.provider_id,
-                provider_name = %candidate.name,
-                candidate_score = candidate_score,
-                "TV provider candidate rejected due to low confidence: media_file_id={}, library_id={}, path={}, parsed_show={}, provider_id={}, provider_name={}, candidate_score={:.3}",
-                media_file_id,
-                library.id,
-                media_path,
-                show_name,
-                candidate.provider_id,
-                candidate.name,
-                candidate_score
-            );
-            return Ok(None);
+            // Candidate rows are cached per library; the new show's episodes must be visible.
+            self.episode_candidate_cache
+                .write()
+                .await
+                .remove(&library.id);
+            *synced_show = Some(show);
         }
+        let Some(show) = synced_show.as_ref() else {
+            return Ok(None);
+        };
 
-        let library_uuid = Uuid::parse_str(&library.id)?;
-        let user_uuid = Uuid::parse_str(&library.user_id)?;
-        let show = metadata
-            .add_tv_show_from_provider(AddTvShowOptions {
-                provider: MetadataProvider::Tvmaze,
-                provider_id: candidate.provider_id,
-                library_id: library_uuid,
-                user_id: user_uuid,
-                monitor_type: AutoDownloadMode::Wanted,
-                path: None,
-            })
-            .await?;
-
-        if let Some((episode_id, score)) = self.find_episode_match(&library.id, media_path).await? {
+        if let Some((episode_id, score)) = self
+            .find_episode_match(&library.id, &show.id, media_path)
+            .await?
+        {
             self.link_episode(
                 auth_user,
                 media_file_id,
@@ -9818,6 +9978,16 @@ impl LibraryScanService {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&media_file.path);
+        // "Show/Season 02/05 - Title.mkv" and "Show/Specials/01.mkv" name the show, season and
+        // special only through their folders, which a bare original name has lost.
+        let match_source = if normalized_library_type == "tv"
+            && Self::parse_episode_hint(match_source).episode.is_none()
+            && Self::parse_episode_hint(&media_file.path).episode.is_some()
+        {
+            media_file.path.as_str()
+        } else {
+            match_source
+        };
 
         let is_explicit_target = request.movie_id.is_some()
             || request.episode_id.is_some()
@@ -10111,6 +10281,7 @@ impl LibraryScanService {
                         &request.media_file_id,
                         &media_file.path,
                         match_source,
+                        &mut None,
                     )
                     .await?
                 }
@@ -18174,6 +18345,104 @@ mod tests {
         // Sanity-check the audit's claim that a correct match scores well above the
         // 0.70 threshold (jaro_winkler ~0.95+ * 0.9 ~= 0.85+, or 0.95 via substring match).
         assert!(score >= 0.85, "expected a strong match score, got {score}");
+    }
+
+    fn show_score(path: &str, show: &str, year: Option<i32>) -> f64 {
+        let hint = LibraryScanService::parse_episode_hint(path);
+        let normalized = LibraryScanService::normalize_for_match(
+            hint.show_name.as_deref().expect("a show name"),
+        );
+        LibraryScanService::score_episode_show_candidate(&normalized, show, hint.year, year)
+    }
+
+    #[test]
+    fn episode_show_score_prefers_the_exact_series_over_one_named_inside_it() {
+        let path = "/data/TV/Fallout.Special.S01E03.mkv";
+        let exact = show_score(path, "Fallout Special", None);
+        let inside = show_score(path, "Fallout", Some(2024));
+        assert!(exact > inside, "{exact} <= {inside}");
+        assert!(
+            inside >= 0.70,
+            "a contained title still qualifies: {inside}"
+        );
+        // And the other way round: "Fallout" files never prefer the longer title.
+        let path = "/data/TV/Fallout.S01E03.mkv";
+        assert!(show_score(path, "Fallout", None) > show_score(path, "Fallout Special", None));
+    }
+
+    #[test]
+    fn episode_show_score_reads_titles_with_dots_ampersands_and_years() {
+        assert_eq!(
+            show_score("/data/TV/Mr.Robot.S01E01.mkv", "Mr. Robot", None),
+            1.0
+        );
+        assert!(show_score("/data/TV/Mr.Robot.S01E01.mkv", "Mr. Bean", None) < 0.95);
+        assert_eq!(
+            show_score("/data/TV/Law.and.Order.S01E01.mkv", "Law & Order", None),
+            1.0
+        );
+        let titled = show_score(
+            "/data/TV/Doctor.Who.S01E01.mkv",
+            "Doctor Who (2005)",
+            Some(2005),
+        );
+        assert!(titled >= 0.95, "{titled}");
+        // A title without a year in its name still wins over the same title with one.
+        assert!(show_score("/data/TV/Doctor.Who.S01E01.mkv", "Doctor Who", None) > titled);
+        // A year in the filename picks the matching remake.
+        let path = "/data/TV/Doctor.Who.2005.S01E01.mkv";
+        assert!(
+            show_score(path, "Doctor Who (2005)", Some(2005))
+                > show_score(path, "Doctor Who (1963)", Some(1963))
+        );
+    }
+
+    #[test]
+    fn parse_episode_hint_reads_specials_and_numbered_files_in_season_folders() {
+        let special = LibraryScanService::parse_episode_hint(
+            "/tv/Fallout (2024)/Specials/01 - Vault-Tec.mkv",
+        );
+        assert_eq!(special.season, Some(0));
+        assert_eq!(special.episode, Some(1));
+        assert_eq!(special.show_name.as_deref(), Some("Fallout"));
+        assert_eq!(special.year, Some(2024));
+        let numbered =
+            LibraryScanService::parse_episode_hint("/tv/Severance/Season 2/E05 Trojan's Horse.mkv");
+        assert_eq!((numbered.season, numbered.episode), (Some(2), Some(5)));
+        assert_eq!(numbered.show_name.as_deref(), Some("Severance"));
+        let s00 =
+            LibraryScanService::parse_episode_hint("/tv/Fallout/Season 00/Fallout - S00E02.mkv");
+        assert_eq!((s00.season, s00.episode), (Some(0), Some(2)));
+        let series =
+            LibraryScanService::parse_episode_hint("/tv/Taskmaster/Series 12/Episode 3.mkv");
+        assert_eq!((series.season, series.episode), (Some(12), Some(3)));
+        // Numbers that are not episode numbers, or a number outside a season folder.
+        for path in [
+            "/tv/Show/Season 1/2001 Highlights.mkv",
+            "/tv/Show/Season 1/1080p.mkv",
+            "/tv/Show/Season 1/00 - Intro.mkv",
+            "/tv/Show/05 - Title.mkv",
+        ] {
+            assert_eq!(
+                LibraryScanService::parse_episode_hint(path).episode,
+                None,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_episode_hint_takes_the_first_episode_of_a_multi_episode_file() {
+        for path in [
+            "/tv/Show/Season 01/Show - S01E04E05.mkv",
+            "/tv/Show/Season 01/Show - S01E04-E05.mkv",
+            "/tv/Show/Season 01/Show.S01E04-05.mkv",
+            "/tv/Show/Season 01/Show 1x04-1x05.mkv",
+        ] {
+            let hint = LibraryScanService::parse_episode_hint(path);
+            assert_eq!((hint.season, hint.episode), (Some(1), Some(4)), "{path}");
+            assert_eq!(hint.show_name.as_deref(), Some("Show"), "{path}");
+        }
     }
 
     #[test]

@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Organisation review · Librarian</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:clamp(14px,4vw,64px);max-width:1540px;background:#10171e;color:#edf3f8;font:16px/1.5 system-ui}
+header,nav,footer{display:flex;align-items:center;flex-wrap:wrap;gap:12px}header,footer{justify-content:space-between}
+h1{font-size:clamp(24px,4vw,46px);letter-spacing:-.04em;margin:.35em 0}
+header strong,.Move{color:#83e8cb}header strong{letter-spacing:.13em;font-size:13px}
+time,p,small,th{color:#b0c1cf}p{max-width:85ch;margin:.6em 0 1.4em}
+nav{margin:24px 0 12px}input,select,button{font:inherit;color:inherit;background:#1c2a37;border:1px solid #50606d;border-radius:8px;padding:9px 12px;max-width:100%}
+input{flex:1;min-width:min(240px,100%)}button:enabled{cursor:pointer}button:disabled{opacity:.45}
+table{border-collapse:collapse;width:100%;table-layout:fixed;margin:18px 0}th,td{text-align:left;vertical-align:top;padding:14px 10px;overflow-wrap:anywhere;border-bottom:1px solid #324252}
+td{font:14px/1.55 ui-monospace,monospace}td:first-child,small{font:14px/1.45 system-ui}small{display:block;margin-top:6px}
+th:first-child{width:19%}em,.Conflict,.Blocked,.Missing,.Changed{font:600 14px system-ui;color:#ffbf80}
+summary{cursor:pointer;color:#a8d9ff}details{margin-top:14px}code{overflow-wrap:anywhere}
+@media(max-width:700px){thead{display:none}td,tr{display:block}td{border:0;padding:6px 0}tr{border-bottom:1px solid #324252;padding:12px 0}td:nth-child(2):before{content:"Current · ";color:#b0c1cf}td:nth-child(3):before{content:"Destination · ";color:#b0c1cf}}
+</style>
+<header><strong>LIBRARIAN / READ ONLY</strong><time>{{time}}</time></header>
+<h1>Organisation review</h1>
+<p id="summary"></p>
+<p>Only <b>Move</b> indicates a proposed move. Filename estimates show possible layouts while matching is incomplete. They cannot move files. Conflicts include occupied paths and case differences. Review again after scans finish.</p>
+<details><summary>Library patterns and scan progress</summary><div id="patterns"></div></details>
+<nav><select id="library" aria-label="Library"><option value="">All libraries</option></select>
+<select id="status" aria-label="Outcome"><option value="">All outcomes</option><option value="notes">Flagged for review</option></select>
+<input type="search" id="search" placeholder="Search paths and notes" aria-label="Search paths and notes"></nav>
+<div id="count" role="status"></div>
+<table><thead><tr><th>Outcome</th><th>Current path</th><th>Destination or estimate</th></tr></thead><tbody id="rows"></tbody></table>
+<footer><button id="prev">Previous</button><span id="page"></span><button id="next">Next</button></footer>
+<script type="application/json" id="data">{{reports}}</script>
+<script>
+const byId = id => document.getElementById(id);
+const reports = JSON.parse(byId('data').textContent);
+const all = reports.flatMap(r => r.rows.map(row => ({...row, library:r.library})));
+function add(parent,tag,text,cls) {
+  const el=document.createElement(tag);
+  el.textContent=text;
+  if(cls) el.className=cls;
+  parent.append(el);
+  return el;
+}
+for(const r of reports) {
+  byId('library').add(new Option(r.library+' ('+r.rows.length+')',r.library));
+  const line=add(byId('patterns'),'p',r.library+' · '+(r.scanning?'Scan in progress':r.last_scan?'Last scan '+r.last_scan:'No completed scan'));
+  add(line,'small',r.pattern);
+}
+for(const status of [...new Set(all.map(x=>x.status))].sort()){
+  byId('status').add(new Option(status+' ('+all.filter(r=>r.status===status).length+')',status));
+}
+const total = status => all.filter(r=>r.status===status).length;
+byId('summary').textContent = [
+  all.length+' videos reviewed',total('Move')+' proposed moves',total('Unchanged')+' in place',
+  (total('Conflict')+total('Blocked'))+' conflicts or blocks',
+  (total('Unindexed')+total('Unmatched'))+' awaiting indexing or matching',
+  (total('Missing')+total('Missing match')+total('Changed')+total('Stale'))+' missing, changed or stale'
+].join('  ·  ');
+let page=0;
+function draw() {
+  const query=byId('search').value.trim().toLowerCase(),library=byId('library').value,status=byId('status').value;
+  const rows=all.filter(r=>(!library||r.library===library)&&(!status||(status==='notes'?r.notes.length:r.status===status))&&
+    (!query||[r.source,r.target,r.estimate,...r.notes,...r.subtitles.flat()].join(' ').toLowerCase().includes(query)));
+  const pages=Math.max(1,Math.ceil(rows.length/100));
+  byId('count').textContent=rows.length+' results';
+  byId('rows').replaceChildren();
+  for(const r of rows.slice(page*100,page*100+100)){
+    const tr=add(byId('rows'),'tr','');
+    const state=add(tr,'td',r.status,r.status);
+    add(state,'small',r.library);
+    const before=add(tr,'td',r.source);
+    const after=add(tr,'td',r.target||r.estimate||'No proposed move');
+    if(r.estimate)add(after,'small','Filename estimate only');
+    for(const [from,to] of r.subtitles){add(before,'small',from);add(after,'small',to)}
+    for(const note of r.notes)add(after,'small',note,'Blocked');
+  }
+  byId('page').textContent='Page '+(page+1)+' of '+pages;
+  byId('prev').disabled=page===0;
+  byId('next').disabled=page+1>=pages;
+}
+for(const id of ['search','library','status'])byId(id).oninput=()=>{page=0;draw()};
+for(const [id,delta] of [['prev',-1],['next',1]])byId(id).onclick=()=>{page+=delta;draw();byId('library').scrollIntoView()};
+draw();
+</script>
+</html>

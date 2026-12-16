@@ -3300,3 +3300,33 @@ in the URL (Chrome on desktop and Android only); (2) "Play on" a Librarian app: 
 browser) holds a live connection to the server, so a phone anywhere can tell it what to play, as Plex and Spotify
 Connect do; (3) a small helper on the home network that relays discovery and control for DLNA, which browsers
 cannot speak.
+
+### Q157: What does an organisation dry run predict?
+
+The local administrator can review named movie and TV libraries without changing their settings.
+List the library through storage (local or SMB) and read its catalogue through the entity layer
+over a read-only database connection. Use the same pattern selection, target formatting, trash
+pruning and movie year guard as the unchanged-file pass (Q78). Only a current linked item can
+propose a move. A filename estimate is illustrative and never a match or a reserved destination.
+Distinguish unindexed files, missing files, records outside the library (stale), files changed
+since they were recorded, unchanged paths, blocked targets and possible collisions, including
+subtitle companions (Q118) and names that differ only by case. An unavailable directory makes the
+inventory incomplete, so fail the report. Do not probe, match, create folders, clean up, write
+records or issue moves. Results describe the inventory at review time. Scanning, metadata edits
+and external changes can invalidate them. There is no apply step, and automatic organisation stays
+an explicit per-library opt-in.
+
+### Q160: How is an episode identified from its path?
+
+The filename names the show, season and episode where it can (`S01E02`, `1x02`; a multi-episode
+file links to its first episode). A file numbered only inside a season folder ("Season 02/05 -
+Title", "Series 2/Episode 5", "Specials/01" for season 0) takes the season from the folder and the
+show, and its year, from the show folder above ("Fallout (2024)"), so a scan matches it by its path
+when its name alone has no numbers. Show titles are compared as titles: a dot is not an extension
+("Mr. Robot"), `&` reads as `and`, and a trailing year may be dropped for a slightly lower score.
+An exact title outranks a title merely contained in the parsed name, so "Fallout Special" files
+never go to "Fallout". After a provider import, a file only matches episodes of the imported show,
+files of one show reuse that import instead of searching once per file, and the local candidate
+caches are refreshed. Below the auto-link threshold a file stays unmatched with its candidates for
+review; a retried import of an existing provider show reuses it rather than adding a second title.
+
