@@ -13,6 +13,7 @@
 
 pub mod mock_indexer;
 pub mod playback;
+pub mod sim_share;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
