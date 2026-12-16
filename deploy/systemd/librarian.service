@@ -1,0 +1,92 @@
+# Librarian, run as a least-privilege systemd service.
+#
+# Install layout (docs/deployment-systemd.md):
+#   /opt/librarian/releases/<version>/librarian   root:root 0755, one directory per release
+#   /opt/librarian/current -> releases/<version>   switched by deploy/scripts/librarian-release
+#   /etc/librarian/librarian.env                   root:root 0600, settings and the JWT secret
+#   /etc/librarian/credentials/source-credential-key  root:root 0600, passed in with LoadCredential
+#   /var/lib/librarian                             StateDirectory: database, sessions, backups, downloads
+#   /var/cache/librarian                           CacheDirectory: thumbnails, transcode output
+#
+# The binary is owned by root and the service cannot write beside it, so Settings > Updates reports
+# that it cannot replace itself: upgrade and roll back with librarian-release instead.
+#
+# Media outside /var/lib/librarian (local disks or NAS mounts) is granted per host with a drop-in;
+# see deploy/systemd/librarian.service.d.examples/.
+
+[Unit]
+Description=Librarian media server
+Documentation=https://github.com/Dastari/librarian/blob/main/docs/deployment-systemd.md
+Wants=network-online.target
+After=network-online.target
+# Five failed starts within ten minutes stop the restart loop so the failure stays visible.
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=librarian
+Group=librarian
+ExecStart=/opt/librarian/current/librarian --server
+WorkingDirectory=/var/lib/librarian
+
+EnvironmentFile=/etc/librarian/librarian.env
+Environment=LIBRARIAN_HEADLESS=1
+LoadCredential=source-credential-key:/etc/librarian/credentials/source-credential-key
+# $CREDENTIALS_DIRECTORY; spelled out because the %d specifier needs systemd 250 or later.
+Environment=LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE=/run/credentials/%n/source-credential-key
+
+# Recovery: restart after a crash, a non-zero exit (75 is the server asking to be started again) or a
+# watchdog kill, but not after a clean stop.
+Restart=on-failure
+RestartSec=5s
+# Graceful shutdown: SIGTERM goes to the server, which drains HTTP requests and stops its workers;
+# whatever is still running (ffmpeg children included) is killed after the timeout.
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStartSec=5min
+TimeoutStopSec=90s
+LimitNOFILE=65536
+
+# Writable state, owned by the service user and created by systemd.
+StateDirectory=librarian
+StateDirectoryMode=0750
+CacheDirectory=librarian
+CacheDirectoryMode=0750
+UMask=0027
+
+# Identity and privileges.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SecureBits=noroot-locked
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RemoveIPC=yes
+
+# Filesystem: everything read-only except the directories above and drop-in ReadWritePaths.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+
+# Network: IP (HTTP, torrents, metadata, SMB), Unix sockets and netlink (interface discovery for
+# the LAN announcement and cast receivers).
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+# System calls: the ordinary service set; anything else fails with EPERM instead of killing the process.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

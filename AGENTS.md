@@ -6,6 +6,7 @@
 - `web/`: the frontend, a full-screen SPA/PWA (Vite + TanStack Router + Apollo). Glass UX is the target UI library; existing HeroUI 3/custom screens migrate according to `docs/glass-ux-migration-plan.md`. GraphQL documents are generated per entity by `web/scripts/generate-entity-documents.mjs`; see `web/README.md` and `web/STYLE_GUIDE.md`. Serves the live site on :3000 (`web/live.sh start|stop|restart|status`, or `make live-web`). `DEV_SERVER_PUBLIC_URL` in `web/.env.local` sets the public origin for HMR and allowed hosts. Release binaries embed `web/dist` (`cargo build --release --features embed-frontend`), so `make build-web` must run first. The previous `frontend/` app was retired in September 2026 and exists only in git history.
 - `macros/`: internal Rust proc-macro crate used by the backend.
 - `docs/`: architecture, design, and workflow notes.
+- `deploy/`: production systemd service packaging (unit, drop-in examples, release and smoke scripts); tests run with `make test-deploy`. See `docs/deployment-systemd.md`.
 
 ## Rule Hierarchy (All Agents)
 

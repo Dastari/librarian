@@ -1,0 +1,261 @@
+#!/usr/bin/env bash
+# Install, upgrade and roll back Librarian releases for the systemd unit in deploy/systemd/.
+#
+# Layout under LIBRARIAN_PREFIX (default /opt/librarian):
+#   releases/<version>/librarian   one root-owned directory per release, never changed after install
+#   current  -> releases/<version>  what librarian.service runs
+#   previous -> releases/<version>  what `rollback` returns to
+#
+# Configuration (/etc/librarian) and state (/var/lib/librarian) are never touched here, so every
+# release, upgrade and rollback runs with the same settings and data.
+#
+#   librarian-release install <librarian binary | release .tar.gz> <version> [--sha256 <hex>]
+#   librarian-release activate <version>       point `current` at an installed release (no restart)
+#   librarian-release upgrade <version>        backup, switch, restart, health-check; switch back on failure
+#   librarian-release rollback                 switch back to `previous` and restart
+#   librarian-release list                     installed releases, current and previous
+#   librarian-release run -- <librarian args>  run the current binary once as the service user with the
+#                                              unit's settings (e.g. `run -- schema plan`); stop the
+#                                              service first for anything that writes
+#
+# Environment: LIBRARIAN_PREFIX, LIBRARIAN_UNIT (librarian.service), LIBRARIAN_BACKUP_UNIT
+# (librarian-backup.service; empty skips the backup), LIBRARIAN_HEALTH_URL
+# (http://127.0.0.1:3000/healthz), LIBRARIAN_HEALTH_TIMEOUT (seconds, 120), SYSTEMCTL, SYSTEMD_RUN.
+set -euo pipefail
+
+prefix=${LIBRARIAN_PREFIX:-/opt/librarian}
+unit=${LIBRARIAN_UNIT:-librarian.service}
+backup_unit=${LIBRARIAN_BACKUP_UNIT-librarian-backup.service}
+health_url=${LIBRARIAN_HEALTH_URL:-http://127.0.0.1:3000/healthz}
+health_timeout=${LIBRARIAN_HEALTH_TIMEOUT:-120}
+systemctl_cmd=${SYSTEMCTL:-systemctl}
+systemd_run_cmd=${SYSTEMD_RUN:-systemd-run}
+
+die() {
+  echo "librarian-release: $*" >&2
+  exit 1
+}
+say() { echo "librarian-release: $*"; }
+
+usage() {
+  cat >&2 <<'USAGE'
+usage: librarian-release install <librarian binary | release .tar.gz> <version> [--sha256 <hex>]
+       librarian-release activate <version>
+       librarian-release upgrade <version>
+       librarian-release rollback
+       librarian-release list
+       librarian-release run -- <librarian arguments>
+USAGE
+  exit 2
+}
+
+valid_version() {
+  [[ "$1" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]
+}
+
+require_root_for_default_prefix() {
+  if [[ "$prefix" == /opt/librarian && $EUID -ne 0 ]]; then
+    die "run as root (releases under /opt/librarian are root-owned)"
+  fi
+}
+
+release_dir() { echo "$prefix/releases/$1"; }
+
+link_target_version() {
+  local link="$prefix/$1"
+  [[ -L "$link" ]] || return 1
+  basename "$(readlink "$link")"
+}
+
+# Atomically repoint a symlink: create it beside the target, then rename over it.
+set_link() {
+  local name=$1 version=$2
+  local temporary="$prefix/.$name.$$"
+  ln -sfn "releases/$version" "$temporary"
+  mv -Tf "$temporary" "$prefix/$name"
+}
+
+cmd_install() {
+  local source=${1:-} version=${2:-}
+  [[ -n "$source" && -n "$version" ]] || usage
+  shift 2
+  local expected_sha=""
+  while (($#)); do
+    case $1 in
+      --sha256) expected_sha=${2:-}; shift 2 || usage ;;
+      *) usage ;;
+    esac
+  done
+  valid_version "$version" || die "'$version' is not a release version (expected 1.2.3 or v1.2.3-rc.1)"
+  [[ -f "$source" ]] || die "$source is not a file"
+  require_root_for_default_prefix
+
+  if [[ -n "$expected_sha" ]]; then
+    local actual
+    actual=$(sha256sum "$source" | cut -d' ' -f1)
+    [[ "$actual" == "${expected_sha,,}" ]] || die "checksum mismatch for $source: expected $expected_sha, got $actual"
+  fi
+
+  local target
+  target=$(release_dir "$version")
+  [[ ! -e "$target" ]] || die "release $version is already installed at $target; releases are never overwritten"
+  mkdir -p "$prefix/releases"
+
+  local staging
+  staging=$(mktemp -d "$prefix/releases/.install-$version.XXXXXX")
+  trap 'rm -rf "$staging"' EXIT
+  case $source in
+    *.tar.gz | *.tgz)
+      # Only the binary is taken from the archive, never paths it names.
+      tar -xzf "$source" -C "$staging" --no-same-owner --no-same-permissions librarian ||
+        die "$source has no top-level 'librarian' binary"
+      ;;
+    *) cp -- "$source" "$staging/librarian" ;;
+  esac
+  [[ -f "$staging/librarian" && ! -L "$staging/librarian" ]] || die "the release binary is not a regular file"
+  chmod 0755 "$staging" "$staging/librarian"
+  mv -T "$staging" "$target"
+  trap - EXIT
+  say "installed $version at $target"
+}
+
+cmd_activate() {
+  local version=${1:-}
+  [[ -n "$version" ]] || usage
+  valid_version "$version" || die "'$version' is not a release version"
+  require_root_for_default_prefix
+  [[ -x "$(release_dir "$version")/librarian" ]] || die "release $version is not installed"
+  local current=""
+  current=$(link_target_version current) || current=""
+  if [[ "$current" == "$version" ]]; then
+    say "$version is already current"
+    return 0
+  fi
+  if [[ -n "$current" ]]; then
+    set_link previous "$current"
+  fi
+  set_link current "$version"
+  say "current -> $version${current:+ (previous -> $current)}"
+}
+
+wait_healthy() {
+  local deadline=$((SECONDS + health_timeout))
+  while ((SECONDS < deadline)); do
+    if "$systemctl_cmd" is-active --quiet "$unit" &&
+      curl -fsS --max-time 5 "$health_url" 2>/dev/null | grep -q '"status":"healthy"'; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+cmd_upgrade() {
+  local version=${1:-}
+  [[ -n "$version" ]] || usage
+  valid_version "$version" || die "'$version' is not a release version"
+  require_root_for_default_prefix
+  [[ -x "$(release_dir "$version")/librarian" ]] || die "release $version is not installed; run install first"
+  local from=""
+  from=$(link_target_version current) || from=""
+  [[ "$from" != "$version" ]] || die "$version is already current"
+
+  if [[ -n "$backup_unit" && -n "$from" ]]; then
+    say "stopping $unit and taking an offline backup with $from ($backup_unit)"
+    "$systemctl_cmd" stop "$unit"
+    "$systemctl_cmd" start "$backup_unit" ||
+      die "the backup failed; nothing was switched. Start the service again with: systemctl start $unit"
+  else
+    "$systemctl_cmd" stop "$unit"
+  fi
+
+  cmd_activate "$version"
+  "$systemctl_cmd" start "$unit" || true
+  if wait_healthy; then
+    say "upgraded ${from:-nothing} -> $version; $health_url is healthy"
+    return 0
+  fi
+
+  echo "librarian-release: $version did not become healthy within ${health_timeout}s" >&2
+  "$systemctl_cmd" stop "$unit" || true
+  if [[ -z "$from" ]]; then
+    die "no previous release to return to; see: journalctl -u $unit"
+  fi
+  set_link current "$from"
+  set_link previous "$version"
+  "$systemctl_cmd" reset-failed "$unit" 2>/dev/null || true
+  "$systemctl_cmd" start "$unit" || true
+  if wait_healthy; then
+    die "rolled back to $from, which is healthy. Find out why $version failed: journalctl -u $unit"
+  fi
+  die "rolled back to $from, but it is not healthy either. If $version changed the database schema, restore the pre-upgrade backup (docs/deployment-systemd.md, Rollback)."
+}
+
+cmd_rollback() {
+  require_root_for_default_prefix
+  local current="" previous=""
+  previous=$(link_target_version previous) || die "there is no previous release to roll back to"
+  current=$(link_target_version current) || current=""
+  [[ -x "$(release_dir "$previous")/librarian" ]] || die "previous release $previous is no longer installed"
+  "$systemctl_cmd" stop "$unit"
+  set_link current "$previous"
+  if [[ -n "$current" ]]; then
+    set_link previous "$current"
+  fi
+  "$systemctl_cmd" reset-failed "$unit" 2>/dev/null || true
+  "$systemctl_cmd" start "$unit"
+  if wait_healthy; then
+    say "rolled back ${current:-?} -> $previous; $health_url is healthy"
+    return 0
+  fi
+  die "rolled back to $previous, but it is not healthy. If the newer release changed the database schema, restore the pre-upgrade backup (docs/deployment-systemd.md, Rollback)."
+}
+
+cmd_list() {
+  local current="" previous=""
+  current=$(link_target_version current) || current=""
+  previous=$(link_target_version previous) || previous=""
+  [[ -d "$prefix/releases" ]] || { say "no releases installed under $prefix"; return 0; }
+  local dir name mark
+  for dir in "$prefix"/releases/*/; do
+    [[ -d "$dir" ]] || continue
+    name=$(basename "$dir")
+    [[ "$name" == .* ]] && continue
+    mark=""
+    [[ "$name" == "$current" ]] && mark=" (current)"
+    [[ "$name" == "$previous" ]] && mark=" (previous)"
+    echo "$name$mark"
+  done
+}
+
+cmd_run() {
+  [[ "${1:-}" == -- ]] && shift
+  (($#)) || usage
+  require_root_for_default_prefix
+  # The same identity, settings, credential and sandbox basics as the unit; output on this terminal.
+  exec "$systemd_run_cmd" --wait --pipe --collect --quiet \
+    --property=User=librarian --property=Group=librarian \
+    --property=WorkingDirectory=/var/lib/librarian \
+    --property=EnvironmentFile=/etc/librarian/librarian.env \
+    --property=LoadCredential=source-credential-key:/etc/librarian/credentials/source-credential-key \
+    --setenv=LIBRARIAN_HEADLESS=1 \
+    --property=NoNewPrivileges=yes --property=ProtectSystem=strict --property=ProtectHome=yes \
+    --property=PrivateTmp=yes --property=PrivateDevices=yes \
+    --property=ReadWritePaths=/var/lib/librarian --property=ReadWritePaths=/var/cache/librarian \
+    /bin/sh -c 'LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE="$CREDENTIALS_DIRECTORY/source-credential-key" exec "$0" "$@"' \
+    "$prefix/current/librarian" "$@"
+}
+
+command=${1:-}
+[[ -n "$command" ]] || usage
+shift
+case $command in
+  install) cmd_install "$@" ;;
+  activate) cmd_activate "$@" ;;
+  upgrade) cmd_upgrade "$@" ;;
+  rollback) cmd_rollback "$@" ;;
+  list) cmd_list "$@" ;;
+  run) cmd_run "$@" ;;
+  -h | --help | help) usage ;;
+  *) usage ;;
+esac
