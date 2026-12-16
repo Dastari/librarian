@@ -3,6 +3,313 @@
 Upgrade steps between releases. Each section lists the changes that need code edits first,
 then behaviour changes to review. The [changelog](../CHANGELOG.md) lists everything else.
 
+## 0.20.0 → 0.20.1
+
+No code edits are needed. Review:
+
+- `AppShell` accepts `drawerSurface?: "surface" | "canvas"` (default `"surface"`) and
+  `SectionDrawer.Root` accepts `surface?: "surface" | "canvas"` (inheriting from `AppShell` when
+  omitted) to render the docked desktop drawer directly on the canvas with a soft leading divider
+  and no trailing border (#68).
+
+## 0.19.29 → 0.20.0
+
+No code edits are needed. Review:
+
+- New `glass-ux/messaging` entry providing `MessengerLayout`, `ConversationList`,
+  `ConversationListSkeleton`, `MessageHeader`, `MessageList`, `MessageListSkeleton`,
+  `MessageBubble`, `MessageComposer`, `MessageDetails`, `TypingIndicator`, and burst clustering
+  helpers (`clusterMessages`, `isEmojiOnly`), with full 11-language i18n and a new `Messaging`
+  page template.
+
+## 0.19.28 → 0.19.29
+
+No code edits are needed. Review:
+
+- `DateTimeInput` with `width="short"` now sizes to its date, time, optional time-zone
+  abbreviation and trigger button so paired start/end range pickers fit on one line without
+  clipping or dead space (#67).
+
+## 0.19.27 → 0.19.28
+
+No code edits are needed. Review:
+
+- New standalone entries `glass-ux/milestone-track` (`MilestoneTrack`, `MilestoneTrackSkeleton`)
+  and `glass-ux/action-tile` (`ActionTile`, `ActionTileSkeleton`).
+- Additive extensions on existing entries: `ActivityFeed` `variant="strip"` + `heading`,
+  `HeroMetric` / `HeroMetricSkeleton` from `glass-ux/metric`, `DetailTile` `layout="value-first"`,
+  `Tabs.List` / `TabNav` `variant="pill"`, and `FreshnessChip` from `glass-ux/badge`.
+
+## 0.19.26 → 0.19.27
+
+No code edits are needed. Review:
+
+- `ComposerModelOption` accepts `disabledReason?: string` and `ComposerModelEffort` accepts
+  `disabled?: boolean` and `disabledReason?: string`, rendering standard Glass UX disabled
+  tooltips on hover/focus (#66).
+- `Composer` adds `modelDisabledReason?: string | null` (defaulting to `disabledReason` when
+  omitted, or pass `null` / `""` to keep the model picker interactive while `disabledReason` is
+  set).
+
+## 0.19.25 → 0.19.26
+
+No code edits are needed. Review:
+
+- `EntitySettingsDialog` tabs now default to `defaultTabLayout="wide"` (filling the pane width
+  while keeping `.fa-form-stack` row rhythm and section spacing) so `SettingRow` and `SwitchRow`
+  controls align with the trailing edge of `size="xl"` dialogs (#65). Pass
+  `defaultTabLayout="form"` on the dialog or `layout: "form"` on a tab to keep the `40rem`
+  `--form-measure` cap. `SettingsDialog` adds a matching `defaultSectionLayout` prop.
+- `Composer` now renders image attachments with `previewUrl` as square thumbnail cards by
+  default (`attachmentLayout="auto"`; pass `attachmentLayout="chip"` to keep compact chips),
+  supports clipboard paste and drag-and-drop when `onAttach` is supplied, upgrades the Context
+  popover to `ComposerContextPicker`, and adds optional interactive model/effort/access-mode
+  picking via `models` + `onModelChange` (`ComposerModelPicker`).
+
+## 0.19.24 → 0.19.25
+
+No code edits are needed. Review:
+
+- Flat Light mode now uses an achromatic Neutral Recessed surface ladder across every palette:
+  recessed neutral sidebar/chrome (`oklch(0.962 0 0)`), neutral off-white canvas (`oklch(0.986 0 0)`,
+  still overridable via `--canvas-flat-light`), neutral inset wells (`oklch(0.965 0 0)`), and pure
+  white panels, drawers, cards and overlays (`oklch(1 0 0)`).
+- Achromatic `canvasTint` values (such as `#ffffff` or greys) now resolve to `--neutral-h: 0` and
+  `--neutral-c: 0`, and surface/canvas neutral tokens scale their chroma from `--neutral-c` so Dark
+  mode stays neutral charcoal instead of tinting brown.
+
+## 0.19.23 → 0.19.24
+
+No code edits are needed. Review:
+
+- `Scheduler` timeline `slotAffordance` now defaults to `"corner"` (showing a compact floating `+`
+  button on occupied cells without adding row height); pass `slotAffordance="overlay"` or
+  `slotAffordance="strip"` to force either alternative. Continuous month timelines add a sticky
+  month super-header above the day row.
+- Public APIs added for #58 (`CountBadge` `label`/`icon`/`success`/`warning`, `IconPicker`
+  `disabled`, `Meter` `thresholds`, `EntityIdentity` `avatar`, `ImageInput` `aspectRatio`,
+  `EntitySettingsTab` / `SettingsSection` / `VerticalTabs.Panel` `layout`, `TopologyCanvas` &
+  `RelationshipCanvas` edge `style` + `controlsInset`, `SparklineCell` `collapseSparkline` &
+  `MeterCell` `collapseTrack`, `ConversationLog` `actionsRef` / `scrollAnchorKey`, and `Surface`
+  `interactive` / `selected`) replace consumer `.fa-*` overrides.
+
+## 0.19.22 → 0.19.23
+
+No code edits are needed. Review:
+
+- Rotated `DataTable` headers now use an angled parallelogram hover/hit lane and group their drag
+  grip and menu trigger into a compact `.fa-dt-th-tools` pill shown only on the hovered or focused
+  column; browser tests clicking a rotated header button should target the angled lane (e.g. near
+  the column's base) rather than the un-skewed bounding-box centre.
+- `DataColumnSpec` adds optional `resizable?: boolean` and `reorderable?: boolean` (default `true`).
+
+## 0.19.21 → 0.19.22
+
+No code edits are needed. Review:
+
+- `Workspace` adds optional `dockPosition` / `defaultDockPosition` / `onDockPositionChange`
+  (`"bottom" | "top" | "left" | "right" | "floating"`), `dockReserveSpace`, and `maxColumns`, and
+  adds `window.tile` (`Ctrl+Alt+T`), `window.next` (`Ctrl+Alt+]`) and `window.previous`
+  (`Ctrl+Alt+[`) to `WORKSPACE_SHORTCUT_IDS`. Existing `Workspace` usage keeps a bottom dock that
+  hides when empty; unmanaged docks now include a move handle and context menu for repositioning.
+- `ManagedWindow` now includes a Tile / Float control button in `WindowFrame.Controls` (after Full
+  screen, before Minimise) and a `Snap` submenu in the title-bar context menu; dock items without a
+  custom `renderDockItem` wrapper gain a built-in window context menu.
+- `DataTable` adds opt-in `headerRotate`, `columnGroups`, `hiddenColumns` /
+  `onHiddenColumnsChange`, `footerRows`, and column `group`, `footer`, `headerIcon`,
+  `headerDescription`, `renderHeader` and `onHeaderClick` options.
+
+## 0.19.20 → 0.19.21
+
+No code edits are needed. Review:
+
+- `Workspace` now registers its four built-in window shortcuts (`WORKSPACE_SHORTCUT_IDS`: `window.snapLeft`, `window.snapRight`, `window.maximise`, `window.restoreOrMinimise`) with an enclosing `KeymapProvider`, so they appear in `ShortcutHelpDialog` and follow user rebindings. Pass `shortcuts={false}` on `Workspace` if your application binds those keys itself.
+- `PaletteProvider` accepts `keymapId` and `shortcut` (`false` to disable its built-in `mod+k` listener), and `DataTable` `search` accepts `keymapId` and `shortcut` (`false` to disable `/` and hide the keycap).
+- `EntitySettingsDialog` renders `EntityIdentity.Skeleton` in its header while `loading` is true and none of `identity`, `title`, `media` or `subtitle` are passed; it also adds `dialogs` and `"aria-label"`.
+
+## 0.19.19 → 0.19.20
+
+No code edits are needed. Existing applications keep `glassVariant: "classic"` and `cornerShape: "round"` by default. Review:
+
+- To enable Liquid Glass optics or squircle corners site-wide, pass `glassVariant` (`"optical"`, `"bezel"`, `"hybrid"` or `"snell"`) and/or `cornerShape: "squircle"` in `configureAppearance({ defaults })`.
+- `AppearanceSettings` adds a `Glass optics` row to the `style` section (overridden in Flat alongside `Blur`) and a `Corner shape` row to the `shape` section. Tests counting `"Not used in Flat."` notes in a panel that includes `style` now see one additional row.
+
+## 0.19.18 → 0.19.19
+
+No code edits are needed. Review:
+
+- The Scheduler's slot highlight now clears when an event is added or removed, as well as when the
+  shown days change; in the timeline it sits under the row's events. A popover anchored to
+  `details.element` while your events change (a live feed) loses its highlight then: call
+  `details.clearSelection()` when it closes, and keep the slot's dates in your own state.
+- A host that removed `data-show` from `.fa-sch-tl-selection` by hand can call
+  `details.clearSelection()` instead.
+- Hosts that recoloured events by re-pointing chart tokens or selecting on `[data-tone]` can pass
+  `color` and `fill: "solid"`; hosts that read timeline cells from `.fa-sch-tl-day`,
+  `.fa-sch-tl-lanes` or `--_first` can use `cellActions`.
+- An application frame built from `TopBar` and `SidebarProvider` by hand can use `AppFrame`.
+
+## 0.19.17 → 0.19.18
+
+No code edits are needed. A host that read the palette's query from `input` events bubbling out of
+`PaletteProvider` can use `usePaletteQuery()` instead and drop its wrapper elements.
+
+## 0.19.16 → 0.19.17
+
+No code edits are needed in applications. Review:
+
+- A Meter (and MeterCell) past its warning or danger threshold adds the level to its spoken
+  reading: `aria-valuetext` "212 GB of 256 GB" becomes "212 GB of 256 GB, high" ("very high" past
+  danger). Tests that match it need the new text.
+- Buttons, Links and ButtonLinks inside DataTable cells now take the row's tab index (0 in the
+  focused row, -1 in the others). If you set `tabIndex={-1}` on cell controls to keep them out of
+  the Tab order, remove it: without it keyboard users reach them by Tab from the row.
+- Badge text in the accent and status tones is slightly darker in light mode and lighter in dark.
+
+## 0.19.15 → 0.19.16
+
+No code edits are needed.
+
+## 0.19.14 → 0.19.15
+
+No code edits are needed in applications. Tests that find these controls by role and name need the
+new names (WCAG 2.5.3):
+
+| Control | Was named | Now named | Moved to the description |
+| --- | --- | --- | --- |
+| DataTable group header | "Endpoints, 117 devices" | "Endpoints 117 Dell ×40 · HP ×39" (label, count, detail) | "Endpoints, 117 devices" |
+| SessionNav row drawn by `renderSession` | the session's title | the content you draw | as before |
+| TimerChip | "Timer on ticket #4821, running for 0:42" | "0:42 · #4821" | the sentence |
+
+ContextAvatar initials have no text any more; read `data-initials` on `.fa-context-avatar-initials`.
+A `renderSession` row must show the session's title as text. A column `cell` returning a string now
+renders inside `.fa-dt-text`; an empty string still renders nothing.
+
+## 0.19.13 → 0.19.14
+
+No code edits are needed. In light mode with the Flat style the canvas is a neutral off-white
+(`oklch(0.98 0 0)`) rather than the palette's tinted near-white, so `canvasTint` no longer tints it;
+check screenshots or colour assertions taken against it. To keep another colour, set
+`--canvas-flat-light` (and `--canvas-flat-dark` for dark mode) on `:root` or on your palette.
+
+## 0.19.12 → 0.19.13
+
+No code edits are needed. A test that finds a TopologyCanvas node by `describeNode`'s sentence
+("Computer 10.13.4.77, Offline") finds it by its label and detail line instead; the sentence is the
+node's description.
+
+## 0.19.11 → 0.19.12
+
+No code edits are needed in applications. Tests that find these controls by role and name need the
+new names (WCAG 2.5.3: a name holds the text the control shows):
+
+| Control | Was named | Now named | Moved to the description |
+| --- | --- | --- | --- |
+| AccountButton | "Account: Avery Quinn, 3 unread notifications" | "Avery Quinn avery.quinn@orbit.example" (name, then email when shown) | "Account: Avery Quinn, 3 unread notifications" |
+| Scheduler event (week, day, month, agenda) | "Pump check, Wednesday 28 October, 9:00 am to 10:30 am, Pump house" | its visible title and time, in the order shown ("Pump check 9:00 – 10:30 am") | the full sentence, then the edit hint |
+| Scheduler day column head, day strip, timeline day head | "Monday 23 November" | "Mon 23" (what it shows) | "Monday 23 November" |
+| SessionNav row | "Title, Northstar Studio, waiting for you" | title, organisation code, state, time | organisation's full name, "unread" |
+| Tool activity row | "List printers, done" / "Ran 4 tools, 1 failed" | "List printers" / "Ran 4 tools · 1 failed" | the status |
+| EntityIdentity row that opens | "Organisation Northstar Studio, Active" | its name and second line | "Organisation, Active" |
+| EntityChip | "Endpoint NST-C106, online, 2.1" | "Endpoint NST-C106, 2.1, online" (status last) | – |
+| JsonTree branch | "config: object, 4 keys" | "config: 4 keys, object" | – |
+| JsonTree "Show more" row | "Show more of config" | its button's text ("Show 40 more of 1,284") | – |
+| RelationshipCanvas card | the whole card was the option, "Post" | the header is the option, "Post 5" | the rows and links, as before |
+
+Behaviour to review:
+
+- Avatar initials and overlay CountBadges (`overlay`) have no text content any more: CSS draws them from
+  `data-initials` and `data-count`. A test that reads their text reads those attributes instead.
+- RelationshipCanvas: `[role="option"]` is the card's header inside `[data-card-id]`; move a card or read
+  its position on the `[data-card-id]` element.
+- If you name a StatusBar item (or any control) with an `aria-label` that drops its visible text, say what
+  it does with `aria-description` instead, so speech input still reaches it by what it shows.
+- A Kbd hint inside your own control that says its shortcut with `aria-keyshortcuts` can take `drawn`.
+
+## 0.19.10 → 0.19.11
+
+No code edits are needed.
+
+Behaviour to review:
+
+- If you put a number in a label to show a count (a Segmented option's `label: "Open 12"`, a menu
+  row's text, an option's `detail`, an Accordion item's `meta`), move it to the new `count` prop. It
+  is drawn as a badge or as trailing figures to suit the component, in locale digits, and stays in
+  the accessible name.
+- Menu rows with both a shortcut and a trailing note now keep them together at the trailing edge.
+- A collapsed Segmented menu reserves the check's slot on every row, so its rows' labels move to
+  line up with the chosen one.
+
+## 0.19.9 → 0.19.10
+
+No code edits are needed.
+
+Behaviour to review:
+
+- TanStack Virtual 3.14.26 sizes a virtualised scroller from its `clientWidth` and `clientHeight`
+  instead of its offset sizes. jsdom tests of DataTable, Tree, TreeSelect, TransferList, FileDialog or
+  VirtualList that stub `offsetHeight` and `offsetWidth` render no rows until they stub `clientHeight`
+  and `clientWidth` too. Browsers are unaffected.
+- With react-hook-form 7.92 or later, a form that calls `reset()` inside `onSubmit` never sets
+  `isSubmitSuccessful`. Reset in an effect once the submission succeeds, with
+  `keepIsSubmitSuccessful: true`, as the [React Hook Form guide](components/form-rhf.md) shows.
+
+## 0.19.8 → 0.19.9
+
+No code edits are needed.
+
+Behaviour to review:
+
+- The icon rail's list has `--focus-reach` of padding at its sides. In a rail with a width of its own
+  (the shell's) nothing moves; a rail with none is now 8 px wider than its items.
+- The primary (bare) window's scroll body has `--focus-reach` of padding at its sides, taken back with a
+  negative margin, so its content stays where it was. If you added inline padding or room for rings
+  there yourself, remove it.
+- The section drawer's title, a compact Notice's text, a DetailTile's value and detail, and
+  StatusBar's end values clip with `overflow: clip` instead of `hidden`.
+
+## 0.19.7 → 0.19.8
+
+No code edits are needed.
+
+Behaviour to review:
+
+- ImageInput and ImageField draw a rectangular thumbnail with `object-fit: contain`: an image that is
+  not the tile's shape shows whole, on the tile's fill, instead of filling the tile cropped. If you
+  covered the tile yourself, remove that override; a round thumbnail is unchanged.
+- MoneyInput holds its amount internally when uncontrolled, as before, and now also when `currencies`
+  changes the currency. A controlled MoneyInput with `currencies` needs `currency` and
+  `onCurrencyChange` to follow a person's choice.
+
+## 0.19.6 → 0.19.7
+
+No code edits are needed.
+
+Behaviour to review:
+
+- A DataTable inside your own DragDropProvider now joins it instead of starting its own, so a Draggable
+  in a cell reaches your zones. The table's column drags then pass through your provider too: their ids
+  are `<table zone>:<column id>`, their types `column:<table zone>` (or `pinned-column:…`), and their
+  `data` is the column id. A monitor or zone that takes any type should ignore those types.
+- Bound text fields (TextField, TextareaField, EmailField and the other text fields) show a `null` or
+  `undefined` value as empty without a warning, and clearing such a field hands back the same `null` or
+  `undefined` rather than `""`. If you replaced `null` with `""` before passing values in, you can stop.
+- Rail: an entry in More is placed out of the flow with `!important`, so your own `position` or
+  `visibility` on `.fa-shell-rail-entry` no longer keeps it in the column. Separators drawn with
+  margins or a `::before` on entries can move to `Rail.Separator`.
+- A touch long press that lifts something to drag it no longer also opens a context menu around it.
+
+## 0.19.5 → 0.19.6
+
+No code edits are needed.
+
+Behaviour to review:
+
+- A dialog header with `identity` now aligns its items to the top and moves the close button down to the
+  identity's action line. If you nudged `.fa-dialog-close` into place yourself, remove that override.
+- The settings pane no longer extends 4 px below its box. Remove any override that hid content running
+  over the footer.
+
 ## 0.19.4 → 0.19.5
 
 No code edits are needed.

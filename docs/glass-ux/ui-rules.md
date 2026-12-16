@@ -112,6 +112,8 @@ screenshot or accessibility check does not establish layout stability.
 - **R3.9** A level (Meter, MeterCell, Gauge) is neutral while healthy, so a calm page stays
   calm. Pass `tone="data"` to Meter or MeterCell only where the healthy level is the data
   being compared, such as a disk column; warning and danger still apply past the thresholds.
+  Where less is worse (battery charge, signal strength, runtime left), pass
+  `direction="low-bad"` so warning and danger sit at the bottom; never drop the thresholds.
 
 ## R4 · Materials
 
@@ -233,6 +235,13 @@ follows a fine pointer and a glint on the rim nearest it.
 - **R8.3** Do not silently clip content: truncate with access to the full value, wrap, or
   scroll.
 - **R8.4** Identifiers, measurements and columns of numbers use tabular figures.
+- **R8.5** A count beside a label goes in the component's `count` prop, never in the label
+  text ("Open 12", not `label: "Open (12)"`). The component draws it in the right form for
+  where it sits: a count badge after a label inside a control (segments, tabs, accordion
+  heads, sidebar groups), quiet trailing figures at the end of a list row (menus, options,
+  sidebar items), and the solid overlay on an icon-only control's corner. Badges cap at
+  999+; trailing figures show the exact number. The count stays in the accessible name, after
+  the label, in locale digits.
 
 ## R9 · Stability
 
@@ -433,6 +442,10 @@ follows a fine pointer and a glint on the rim nearest it.
   carried by colour alone (a ToneDot, a chart series) keeps a shape or a label. Components
   get this from `src/styles/forced-colors.css`; a host's own controls follow the same
   pattern and are checked with forced colours emulated.
+- **R20.11** A control's accessible name holds the text it shows, in the order shown (WCAG 2.5.3,
+  Label in Name), so speech input reaches it by what it says. Name a rich row by its content and
+  put what it does not show (a kind, a full date, a status said only by a dot) in
+  `aria-description`; never name it with an `aria-label` that drops its visible text.
 
 ## R21 · Phones and touch
 
