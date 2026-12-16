@@ -106,7 +106,7 @@ pub(super) fn marker_filter() -> AppSettingWhereInput {
 pub(super) fn marker_input() -> CreateAppSettingInput {
     CreateAppSettingInput {
         key: SETUP_MARKER_KEY.to_string(),
-        value: format_time(OffsetDateTime::now_utc()),
+        value: serde_json::Value::String(format_time(OffsetDateTime::now_utc())).to_string(),
         description: Some(SETUP_MARKER_DESCRIPTION.to_string()),
         category: SETUP_MARKER_CATEGORY.to_string(),
     }

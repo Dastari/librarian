@@ -92,6 +92,11 @@ fn string_settings_are_json_quoted_in_storage_and_unquoted_when_decoded() {
         let mut admin = app.admin_client().await;
         let settings = all_settings(&mut admin).await;
 
+        // First registration writes a timestamp through the same settings contract.
+        let marker = &settings[librarian::services::auth::SETUP_MARKER_KEY]["value"];
+        let timestamp: String = serde_json::from_str(marker.as_str().unwrap()).unwrap();
+        chrono::DateTime::parse_from_rfc3339(&timestamp).expect("setup completion timestamp");
+
         // Every value in the column is JSON text. Path-like settings are
         // therefore stored *with* their quotes.
         for key in ["torrent.download_dir", "torrent.session_dir"] {
