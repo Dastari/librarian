@@ -1,0 +1,18 @@
+# What is wrong with the server and where to fix it (design.md "System health"). Admin-only.
+query SystemHealth($refresh: Boolean) {
+  systemHealth(refresh: $refresh) {
+    overall
+    generatedAt
+    fromCache
+    refreshAfterSeconds
+    checks {
+      area
+      state
+      title
+      detail
+      observedAt
+      fixPath
+      fixLabel
+    }
+  }
+}

@@ -71,6 +71,7 @@ pub mod space_reserve;
 pub mod storage;
 pub mod storage_capacity;
 pub mod subtitles;
+pub mod system_health;
 pub mod tool_url;
 pub mod torrent;
 pub mod transcode;

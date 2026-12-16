@@ -107,6 +107,9 @@ pub struct TestAppOptions {
     pub torrent_remove_after_import: bool,
     /// Optional controllable UTC clock for `AutoDownloadService` (defaults to system clock).
     pub auto_download_clock: Option<librarian::jobs::auto_recovery::Clock>,
+    /// The sources credential key (base64). A fresh random key when `None`; a test that seals
+    /// something with the server's key (restore verification) passes a known synthetic one.
+    pub credential_key: Option<String>,
 }
 
 impl Default for TestAppOptions {
@@ -126,6 +129,7 @@ impl Default for TestAppOptions {
             torrent_seed_time_minutes: 0,
             torrent_remove_after_import: false,
             auto_download_clock: None,
+            credential_key: None,
         }
     }
 }
@@ -155,7 +159,7 @@ impl TestApp {
 
     pub async fn start_with(options: TestAppOptions) -> Self {
         let temp = tempfile::tempdir().expect("test temp dir");
-        let credential_key = CredentialEncryption::generate_key();
+        let credential_key = options.credential_key.clone().unwrap_or_else(CredentialEncryption::generate_key);
         Self::start_in_temp(temp, credential_key, options).await
     }
 

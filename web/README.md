@@ -32,6 +32,7 @@ HeroUI token cascade without that migration.
 ```bash
 pnpm install
 pnpm schema:pull   # refresh schema.graphql from a running backend (SCHEMA_URL, default :3001)
+pnpm schema:check <exported.graphql> [--write]  # compare (or refresh) schema.graphql against SDL exported offline, see below
 pnpm codegen       # regenerate entity documents + TypeScript types
 pnpm codegen:watch # watch SDL/config/handwritten documents; serialize regeneration
 pnpm codegen:check # reject stale generated entity documents without rewriting them
@@ -84,7 +85,11 @@ pnpm exec playwright show-trace e2e/.results/<test>/trace.zip
 
 ## How the GraphQL layer works
 
-1. `schema.graphql` is a committed snapshot of the backend schema (`pnpm schema:pull`).
+1. `schema.graphql` is a committed snapshot of the backend schema (`pnpm schema:pull`). Without a
+   running backend, export the SDL from the schema builder and compare it:
+   `cd backend && EXPORT_GRAPHQL_SCHEMA=/tmp/backend.graphql cargo test --lib schema_builds_without_recursing`
+   (or `scripts/export-schema-low-memory.sh` on a small machine), then `cd web && pnpm schema:check /tmp/backend.graphql` (exits 1 and lists the differing lines on
+   drift; `--write` rewrites the snapshot as `schema:pull` would).
 2. `scripts/generate-entity-documents.mjs` reads the schema and writes one document per
    macro-generated entity into `src/graphql/entities/` with a `<Entity>Fields` fragment and the
    standard list / get / create / update / delete / changed operations. Nothing in that folder is
