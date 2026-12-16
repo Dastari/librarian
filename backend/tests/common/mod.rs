@@ -141,7 +141,7 @@ pub struct TestApp {
     pub db: Database,
     pub config: Arc<Config>,
     pub root: PathBuf,
-    credential_key: [u8; 32],
+    credential_key: String,
     _temp: tempfile::TempDir,
     shutdown: Option<oneshot::Sender<()>>,
     server: Option<tokio::task::JoinHandle<()>>,
@@ -162,7 +162,7 @@ impl TestApp {
     /// downloads, session folder, and credential encryption key — modelling a real restart.
     pub async fn restart(mut self, options: TestAppOptions) -> Self {
         self.stop().await;
-        let credential_key = self.credential_key;
+        let credential_key = self.credential_key.clone();
         // Take ownership of the TempDir out of `self` by replacing it with a dummy one.
         let temp = std::mem::replace(
             &mut self._temp,
@@ -174,7 +174,7 @@ impl TestApp {
 
     async fn start_in_temp(
         temp: tempfile::TempDir,
-        credential_key: [u8; 32],
+        credential_key: String,
         options: TestAppOptions,
     ) -> Self {
         init_tracing();
@@ -274,7 +274,7 @@ impl TestApp {
             .add_service(BackupServiceConfig {
                 repository_path: root.join("backups"),
             })
-            .add_service(SourcesServiceConfig::with_key(credential_key))
+            .add_service(SourcesServiceConfig::with_key(credential_key.clone()))
             .add_service(LibraryScanServiceConfig::default());
 
         // The auto-download service declares a hard dependency on the torrent
@@ -439,6 +439,9 @@ impl TestApp {
             "admin login after restart failed: {:?}",
             response.body
         );
+        client.user_id = response.data()["login"]["user"]["id"]
+            .as_str()
+            .map(str::to_string);
         client
     }
 

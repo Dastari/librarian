@@ -213,7 +213,7 @@ struct SelectedImportMatch {
 
 #[derive(Debug, Clone)]
 enum ImportMatchSelection {
-    Matched(SelectedImportMatch),
+    Matched(Box<SelectedImportMatch>),
     Ambiguous { reason: String },
     Unmatched,
 }
@@ -11979,7 +11979,7 @@ impl LibraryScanService {
                     )
                     .await?
                 {
-                    ImportMatchSelection::Matched(found) => Some(found),
+                    ImportMatchSelection::Matched(found) => Some(*found),
                     ImportMatchSelection::Ambiguous { reason } => {
                         ambiguous_reasons.push(reason.clone());
                         diagnostics.unmatched.push(UnmatchedImportFile {
@@ -14762,7 +14762,7 @@ impl LibraryScanService {
                 best.candidate.target_id,
                 best.candidate.score
             );
-            Ok(ImportMatchSelection::Matched(best))
+            Ok(ImportMatchSelection::Matched(Box::new(best)))
         } else {
             Ok(ImportMatchSelection::Unmatched)
         }

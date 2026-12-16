@@ -23,6 +23,8 @@
 //!     and real restart asserting zero duplicate grabs or imports — for both Torrent and NZB.
 
 mod common;
+#[path = "../src/services/usenet/mock_server.rs"]
+mod mock_news;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -42,8 +44,8 @@ use librarian::jobs::auto_download::{self, HuntScope};
 use librarian::jobs::auto_recovery::{Clock, RetryStateMap};
 use librarian::jobs::auto_trail::Trigger;
 use librarian::jobs::download_monitor;
-use librarian::services::usenet::mock_server::MockNewsServer;
 use librarian::services::usenet::yenc;
+use mock_news::MockNewsServer;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -165,7 +167,6 @@ struct NewznabState {
 
 struct MockNewznab {
     base_url: String,
-    api_url: String,
     state: Arc<Mutex<NewznabState>>,
     shutdown: Option<oneshot::Sender<()>>,
 }
@@ -190,7 +191,6 @@ impl MockNewznab {
         });
         Self {
             base_url: format!("http://127.0.0.1:{}", addr.port()),
-            api_url: format!("http://127.0.0.1:{}/api", addr.port()),
             state,
             shutdown: Some(tx),
         }
@@ -202,10 +202,6 @@ impl MockNewznab {
             .expect("newznab lock")
             .releases
             .push(release);
-    }
-
-    fn clear(&self) {
-        self.state.lock().expect("newznab lock").releases.clear();
     }
 
     fn searches_matching(&self, needle: &str) -> usize {
@@ -308,17 +304,6 @@ async fn newznab_api(
         if !ok {
             continue;
         }
-        let link = format!(
-            "http://{host}/api?t=get&amp;id={id}&amp;apikey={NEWZNAB_API_KEY}",
-            host = params
-                .get("_host")
-                .map(String::as_str)
-                .unwrap_or("127.0.0.1"),
-            id = xml_escape(&release.id)
-        );
-        // Note: `link` is overwritten with the actual mock base URL by the caller via `guid`/`id`
-        // below; use relative-free full URL stored in the release's `nzb` endpoint.
-        let _ = link;
         items.push_str(&format!(
             r#"<item>
   <title>{title}</title>
@@ -363,18 +348,13 @@ async fn post_nzb_file(server: &MockNewsServer, tag: &str, name: &str, data: &[u
     let total = data.len() as u64;
     let mut segments = String::new();
     let chunks: Vec<&[u8]> = data.chunks(part_size).collect();
-    let count = chunks.len();
+    let count = chunks.len() as u32;
     for (index, chunk) in chunks.into_iter().enumerate() {
-        let number = index + 1;
-        let begin = (index * part_size) as u64 + 1;
-        let end = begin + chunk.len() as u64 - 1;
+        let number = index as u32 + 1;
+        let offset = (index * part_size) as u64;
         let id = format!("{tag}.{number}@fixture.invalid");
-        let article = if count == 1 {
-            yenc::encode_single(name, chunk)
-        } else {
-            yenc::encode_part(name, chunk, number as u32, count as u32, begin, end, total)
-        };
-        server.put(id.clone(), article).await;
+        let article = yenc::encode_article(name, total, Some((number, count, offset)), chunk);
+        server.add_article(&id, article).await;
         segments.push_str(&format!(
             r#"<segment bytes="{}" number="{number}">{id}</segment>"#,
             chunk.len()
@@ -469,27 +449,24 @@ async fn create_tv_library(
 async fn create_profile(admin: &mut GqlClient, name: &str, overrides: Value) -> String {
     let mut input = json!({
         "name": name,
-        "isDefault": false,
-        "isBuiltin": false,
-        "allowSeasonPacks": false,
+        "mediaKind": "VIDEO",
         "allowedResolutions": ["1080p"],
-        "preferredResolutions": ["1080p"],
-        "allowedSources": [],
-        "preferredSources": [],
-        "allowedCodecs": [],
-        "preferredCodecs": [],
-        "allowedAudio": [],
-        "preferredAudio": [],
-        "allowedHdr": [],
-        "preferredHdr": [],
+        "allowedVideoCodecs": [],
         "allowedAudioFormats": [],
-        "preferredAudioFormats": [],
-        "requiredKeywords": [],
-        "forbiddenKeywords": [],
-        "preferredKeywords": [],
-        "allowUpgrades": false,
-        "requireSeeds": false,
-        "preferFreeleech": false,
+        "allowedHdrTypes": [],
+        "allowedSources": [],
+        "releaseGroupBlacklist": [],
+        "releaseGroupWhitelist": [],
+        "preferredLanguages": [],
+        "preferredReleaseGroups": [],
+        "resolutionPreference": [],
+        "requireHdr": false,
+        "requireLanguageMatch": false,
+        "upgradeUntilCutoff": true,
+        "minSeeders": 0,
+        "allowSeasonPacks": false,
+        "preferProperRepack": true,
+        "isDefault": false,
     });
     for (k, v) in overrides.as_object().expect("overrides object") {
         input[k] = v.clone();
@@ -517,29 +494,36 @@ async fn add_torznab_source(admin: &mut GqlClient, indexer: &MockIndexer) -> Str
             json!({ "input": {
                 "name": "Synthetic Torznab",
                 "definitionId": "torznab",
-                "sourceType": "TORRENT_INDEXER",
+                "sourceType": "torrent_indexer",
                 "enabled": true,
                 "priority": 1,
+                "mediaTypes": "tv,movies",
                 "siteUrl": indexer.base_url,
-                "apiUrl": indexer.api_url,
                 "supportsSearch": true,
                 "supportsTvSearch": true,
                 "supportsMovieSearch": true,
                 "supportsMusicSearch": false,
                 "supportsBookSearch": false,
-                "supportsRss": false,
-                "credentials": [
-                    { "key": "ApiKey", "value": indexer.api_key },
-                    { "key": "ApiUrl", "value": indexer.api_url }
-                ]
+                "credentials": format!("{{\"ApiKey\":\"{}\"}}", indexer.api_key),
+                "errorCount": 0,
             }}),
         )
         .await;
     assert_eq!(created["createSource"]["success"], true, "{created}");
-    created["createSource"]["source"]["id"]
+    let source_id = created["createSource"]["source"]["id"]
         .as_str()
         .expect("source id")
-        .to_string()
+        .to_string();
+    admin
+        .wait_until(
+            SETTLE,
+            "the Torznab source to load",
+            "mutation T($id: String!) { testSource(id: $id) { success error } }",
+            json!({ "id": source_id }),
+            |data| data["testSource"]["success"] == json!(true),
+        )
+        .await;
+    source_id
 }
 
 async fn add_newznab_source(admin: &mut GqlClient, indexer: &MockNewznab) -> String {
@@ -549,36 +533,45 @@ async fn add_newznab_source(admin: &mut GqlClient, indexer: &MockNewznab) -> Str
             json!({ "input": {
                 "name": "Synthetic Newznab",
                 "definitionId": "newznab",
-                "sourceType": "USENET_INDEXER",
+                "sourceType": "usenet_indexer",
                 "enabled": true,
                 "priority": 1,
+                "mediaTypes": "tv,movies",
                 "siteUrl": indexer.base_url,
-                "apiUrl": indexer.api_url,
                 "supportsSearch": true,
                 "supportsTvSearch": true,
                 "supportsMovieSearch": false,
                 "supportsMusicSearch": false,
                 "supportsBookSearch": false,
-                "supportsRss": false,
-                "credentials": [
-                    { "key": "ApiKey", "value": NEWZNAB_API_KEY },
-                    { "key": "ApiUrl", "value": indexer.api_url }
-                ]
+                "credentials": format!("{{\"ApiKey\":\"{NEWZNAB_API_KEY}\"}}"),
+                "errorCount": 0,
             }}),
         )
         .await;
     assert_eq!(created["createSource"]["success"], true, "{created}");
-    created["createSource"]["source"]["id"]
+    let source_id = created["createSource"]["source"]["id"]
         .as_str()
         .expect("source id")
-        .to_string()
+        .to_string();
+    admin
+        .wait_until(
+            SETTLE,
+            "the Newznab source to load",
+            "mutation T($id: String!) { testSource(id: $id) { success error } }",
+            json!({ "id": source_id }),
+            |data| data["testSource"]["success"] == json!(true),
+        )
+        .await;
+    source_id
 }
 
 async fn add_news_server(admin: &mut GqlClient, port: u16) -> String {
+    let owner = admin.user_id.clone().expect("admin user id");
     let created = admin
         .query(
             "mutation U($input: CreateUsenetServerInput!) { createUsenetServer(input: $input) { success error usenetServer { id } } }",
             json!({ "input": {
+                "userId": owner,
                 "name": "Synthetic NNTP",
                 "host": "127.0.0.1",
                 "port": port,
@@ -925,7 +918,7 @@ fn torrent_recovery_unavailable_filtered_corrupt_alternatives_and_bounded_retrie
         indexer.add_broken_torrent_release(
             "Phoenix Saga S01E01 1080p WEB-DL x264-BROKENMETA",
             broken_torrent_hash,
-            Some(b"not-valid-bencode".to_vec()),
+            Some(b"d8:announce99:corrupt-truncated".to_vec()),
             90,
         );
         let corrupt_zip = indexer
@@ -959,7 +952,8 @@ fn torrent_recovery_unavailable_filtered_corrupt_alternatives_and_bounded_retrie
         let bl = blocklist_entries(&mut admin).await;
         assert!(
             bl.iter().any(|row| row["infoHash"] == broken_torrent_hash),
-            "broken .torrent must be blocklisted: {bl:?}"
+            "broken .torrent must be blocklisted (errors={:?}): {bl:?}",
+            fallback_pass.errors
         );
 
         // Wait for the corrupt ZIP torrent to download and fail extraction.
@@ -1018,13 +1012,13 @@ fn torrent_recovery_unavailable_filtered_corrupt_alternatives_and_bounded_retrie
         indexer.add_broken_torrent_release(
             "Phoenix Saga S01E02 1080p WEB-DL x264-BROKEN1",
             "2222222222222222222222222222222222222222",
-            Some(b"bad1".to_vec()),
+            Some(b"d8:announce99:bad1".to_vec()),
             80,
         );
         indexer.add_broken_torrent_release(
             "Phoenix Saga S01E02 1080p WEB-DL x264-BROKEN2",
             "3333333333333333333333333333333333333333",
-            Some(b"bad2".to_vec()),
+            Some(b"d8:announce99:bad2".to_vec()),
             70,
         );
         let ep2_pass = auto_download::run_pass_at(
@@ -1857,6 +1851,7 @@ fn scheduled_two_episode_premiere_torrent_from_enrolment_through_playback_and_re
         .await;
 
         // T0 = 2026-11-08T23:30:00Z: neither E01 (02:00Z) nor E02 (00:00Z) has aired yet!
+        let baseline_searches = indexer.total_searches();
         let before_air = auto_download::run_pass_at(
             &app.services,
             &HuntScope::default(),
@@ -1868,7 +1863,7 @@ fn scheduled_two_episode_premiere_torrent_from_enrolment_through_playback_and_re
         .await
         .expect("before air pass");
         assert_eq!(before_air.candidates_considered, 0);
-        assert_eq!(indexer.total_searches(), 0);
+        assert_eq!(indexer.total_searches(), baseline_searches);
 
         // Manual searchMissing before air reports WAITING_FOR_RELEASE with upcoming = 3.
         let waiting = admin
@@ -2087,7 +2082,6 @@ fn scheduled_two_episode_premiere_nzb_from_enrolment_through_playback_and_restar
 
         let app = TestApp::start_with(TestAppOptions {
             with_auto_download: true,
-            fast_auto_download: true,
             auto_download_clock: Some(clock.as_clock()),
             ..Default::default()
         })
@@ -2178,6 +2172,7 @@ fn scheduled_two_episode_premiere_nzb_from_enrolment_through_playback_and_restar
         .await;
 
         // T0 = 2026-11-08T13:00:00Z: before E01 airs.
+        let baseline_searches = indexer.total_searches();
         let before = auto_download::run_pass_at(
             &app.services,
             &HuntScope::default(),
@@ -2189,7 +2184,7 @@ fn scheduled_two_episode_premiere_nzb_from_enrolment_through_playback_and_restar
         .await
         .expect("nzb before air");
         assert_eq!(before.candidates_considered, 0);
-        assert_eq!(indexer.total_searches(), 0);
+        assert_eq!(indexer.total_searches(), baseline_searches);
 
         // T1 = 2026-11-08T14:00:00Z: E01 aired at 13:30Z, still inside 60m grace.
         clock.set("2026-11-08T14:00:00Z");

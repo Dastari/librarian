@@ -325,6 +325,7 @@ impl Trail {
         .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn waiting_at(
         &mut self,
         library_id: &str,

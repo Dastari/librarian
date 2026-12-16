@@ -591,8 +591,8 @@ async fn has_active_job_for_linkage(
     linkage: &CandidateLinkage,
     blocklist: &Blocklist,
 ) -> Result<bool> {
-    if let Some(episode_id) = &linkage.episode_id {
-        if has_unresolved_torrent(
+    if let Some(episode_id) = &linkage.episode_id
+        && has_unresolved_torrent(
             db,
             TorrentWhereInput {
                 episode_id: Some(string_eq(episode_id)),
@@ -601,12 +601,11 @@ async fn has_active_job_for_linkage(
             blocklist,
         )
         .await?
-        {
-            return Ok(true);
-        }
+    {
+        return Ok(true);
     }
-    if let (Some(show_id), Some(season)) = (&linkage.show_id, linkage.season) {
-        if has_unresolved_torrent(
+    if let (Some(show_id), Some(season)) = (&linkage.show_id, linkage.season)
+        && has_unresolved_torrent(
             db,
             TorrentWhereInput {
                 show_id: Some(string_eq(show_id)),
@@ -619,9 +618,8 @@ async fn has_active_job_for_linkage(
             blocklist,
         )
         .await?
-        {
-            return Ok(true);
-        }
+    {
+        return Ok(true);
     }
     if let Some(movie_id) = &linkage.movie_id {
         return has_unresolved_torrent(
@@ -1835,8 +1833,19 @@ pub struct Collected {
 /// Run every query variant for a candidate and merge the results,
 /// de-duplicating on info hash (falling back to guid) and dropping
 /// blocklisted releases.
+///
+/// Hunt passes already enforce per-target search backoff and the hourly search budget, so they
+/// bypass `SourcesManager`'s short wall-clock cache — ensuring retries after a failed release and
+/// due scheduled passes always see newly posted alternatives.
 async fn collect_releases(ctx: &HuntContext, candidate: &WantedCandidate) -> Collected {
-    collect_releases_with_usenet(&ctx.sources, &ctx.blocklist, candidate, ctx.usenet_ready).await
+    collect_releases_with_usenet(
+        &ctx.sources,
+        &ctx.blocklist,
+        candidate,
+        ctx.usenet_ready,
+        true,
+    )
+    .await
 }
 
 /// [`collect_releases`] without a hunt around it: the recommender searches the same way.
@@ -1845,7 +1854,7 @@ pub async fn collect_releases_from(
     blocklist: &Blocklist,
     candidate: &WantedCandidate,
 ) -> Collected {
-    collect_releases_with_usenet(sources, blocklist, candidate, true).await
+    collect_releases_with_usenet(sources, blocklist, candidate, true, false).await
 }
 
 async fn collect_releases_with_usenet(
@@ -1853,11 +1862,16 @@ async fn collect_releases_with_usenet(
     blocklist: &Blocklist,
     candidate: &WantedCandidate,
     usenet_ready: bool,
+    bypass_cache: bool,
 ) -> Collected {
     let mut seen: HashSet<String> = HashSet::new();
     let mut collected = Collected::default();
     for query in &candidate.queries {
-        let results = sources.search_all(query).await;
+        let mut query = query.clone();
+        if bypass_cache {
+            query.cache = false;
+        }
+        let results = sources.search_all(&query).await;
         let mut usable_sources = 0usize;
         for result in results {
             if !usenet_ready

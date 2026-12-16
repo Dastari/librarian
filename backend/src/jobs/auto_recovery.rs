@@ -355,7 +355,12 @@ pub fn is_permanent_grab_error(error: &str) -> bool {
         || lower.contains("has no nzb link")
         || lower.contains("neither a magnet uri nor a download link")
         || lower.contains("invalid torrent")
+        || lower.contains("error decoding torrent")
+        || lower.contains("decoding torrent")
         || lower.contains("bencode")
+        || lower.contains("deserializ")
+        || lower.contains("torrentmeta")
+        || lower.contains("unexpected eof")
         || lower.contains("corrupt")
         || lower.contains("404")
         || lower.contains("410")
@@ -516,6 +521,7 @@ mod tests {
             "this NZB already failed: unrepairable"
         ));
         assert!(is_permanent_grab_error("HTTP status 404 Not Found"));
+        assert!(is_permanent_grab_error("error decoding torrent: eof"));
         assert!(is_permanent_grab_error("failed to parse bencode payload"));
         assert!(!is_permanent_grab_error("connection timed out"));
         assert!(!is_permanent_grab_error(

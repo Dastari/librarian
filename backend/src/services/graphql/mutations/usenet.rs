@@ -49,7 +49,7 @@ impl UsenetMutations {
         #[graphql(name = "id")] id: String,
         #[graphql(name = "blocklist")] blocklist: Option<bool>,
     ) -> Result<CancelUsenetDownloadResult> {
-        let auth = ctx.require_auth()?;
+        let auth = ctx.require_member()?;
         let db = ctx.data::<Database>()?;
         let Some(row) = UsenetDownload::get(db.pool(), &id).await? else {
             return Ok(CancelUsenetDownloadResult {
