@@ -1161,3 +1161,300 @@ async fn trusted_repository_writes_keep_the_scheduled_setting() {
     .unwrap();
     assert_eq!(settling_on(&f, &f.library.id).await, Some(true));
 }
+
+#[tokio::test]
+async fn bulk_library_update_refuses_mixed_enable_and_retains_existing_and_disable() {
+    let f = fixture().await;
+    let opted_in = Library::insert(
+        &f.db,
+        CreateLibraryInput {
+            user_id: f.admin.id.clone(),
+            name: "Already opted in".into(),
+            path: "/fixture/opted".into(),
+            library_type: "movies".into(),
+            icon: None,
+            color: None,
+            auto_scan: false,
+            auto_organize: false,
+            auto_resolve_duplicates: Some(true),
+            naming_pattern: String::new(),
+            scan_interval_minutes: 60,
+            watch_for_changes: false,
+            watch_status: None,
+            watch_detail: None,
+            watch_status_since: None,
+            scanning: false,
+            last_scanned_at: None,
+            quality_profile_id: None,
+            storage_volume_id: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    const UPDATE_LIBRARIES_IN: &str = "mutation($ids:[String!]!,$input:UpdateLibraryInput!){updateLibraries(where:{id:{inList:$ids}},input:$input){success error affectedCount}}";
+
+    // One opted-in and one off: bulk enabling fails closed and changes neither row.
+    let mixed = run(
+        &f,
+        &f.admin_session,
+        UPDATE_LIBRARIES_IN,
+        json!({
+            "ids": [opted_in.id, f.library.id],
+            "input": { "name": "Bulk renamed", "autoResolveDuplicates": true }
+        }),
+    )
+    .await;
+    assert!(mixed.errors.is_empty(), "{mixed:?}");
+    let mixed_result = &data(&mixed)["updateLibraries"];
+    assert_eq!(mixed_result["success"], false, "{mixed:?}");
+    assert!(
+        mixed_result["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("enableLibraryAutoResolveDuplicates")),
+        "expected guard refusal message, got {mixed:?}"
+    );
+    assert_eq!(settling_on(&f, &f.library.id).await, None);
+    assert_eq!(settling_on(&f, &opted_in.id).await, Some(true));
+    assert_eq!(
+        Library::get(f.db.pool(), &opted_in.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .name,
+        "Already opted in"
+    );
+
+    // Keeping already-opted-in rows on still works through bulk update.
+    let kept = run(
+        &f,
+        &f.admin_session,
+        UPDATE_LIBRARIES_IN,
+        json!({
+            "ids": [opted_in.id],
+            "input": { "name": "Kept opted in", "autoResolveDuplicates": true }
+        }),
+    )
+    .await;
+    assert_eq!(data(&kept)["updateLibraries"]["success"], true, "{kept:?}");
+    assert_eq!(settling_on(&f, &opted_in.id).await, Some(true));
+
+    // Turning off through bulk update needs no verification.
+    let disabled = run(
+        &f,
+        &f.admin_session,
+        UPDATE_LIBRARIES_IN,
+        json!({
+            "ids": [opted_in.id],
+            "input": { "autoResolveDuplicates": false }
+        }),
+    )
+    .await;
+    assert_eq!(
+        data(&disabled)["updateLibraries"]["success"],
+        true,
+        "{disabled:?}"
+    );
+    assert_eq!(settling_on(&f, &opted_in.id).await, Some(false));
+}
+
+#[tokio::test]
+async fn enable_auto_resolve_checks_target_library_zero_count_growth_expiry_and_session() {
+    let f = fixture().await;
+    let (_, codes) = enrol(&f).await;
+    let second = Library::insert(
+        &f.db,
+        CreateLibraryInput {
+            user_id: f.admin.id.clone(),
+            name: "Second library".into(),
+            path: "/fixture/second".into(),
+            library_type: "movies".into(),
+            icon: None,
+            color: None,
+            auto_scan: false,
+            auto_organize: false,
+            auto_resolve_duplicates: None,
+            naming_pattern: String::new(),
+            scan_interval_minutes: 60,
+            watch_for_changes: false,
+            watch_status: None,
+            watch_detail: None,
+            watch_status_since: None,
+            scanning: false,
+            last_scanned_at: None,
+            quality_profile_id: None,
+            storage_volume_id: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Zero open duplicates is a valid review; a proof for library A cannot enable library B.
+    let challenge = begin(
+        &f,
+        &f.admin_session,
+        "ENABLE_AUTO_RESOLVE_DUPLICATES",
+        &[&f.library.id],
+    )
+    .await;
+    assert_eq!(challenge["success"], true, "{challenge}");
+    assert_eq!(challenge["affectedCount"], 0);
+    let proof = confirm(&f, &f.admin_session, &challenge, &codes[0], 0).await;
+    assert_eq!(proof["success"], true, "{proof}");
+    let verification = proof["verification"].as_str().unwrap().to_string();
+
+    let wrong_target = run(
+        &f,
+        &f.admin_session,
+        ENABLE,
+        json!({ "id": second.id, "v": verification }),
+    )
+    .await;
+    assert_eq!(
+        error_code(&wrong_target).as_deref(),
+        Some("VERIFICATION_REQUIRED"),
+        "{wrong_target:?}"
+    );
+    assert_eq!(settling_on(&f, &second.id).await, None);
+
+    // If open duplicates appear after the count (0) was confirmed, apply refuses.
+    duplicate(&f).await;
+    let grew = run(
+        &f,
+        &f.admin_session,
+        ENABLE,
+        json!({ "id": f.library.id, "v": verification }),
+    )
+    .await;
+    assert_eq!(
+        error_code(&grew).as_deref(),
+        Some("VERIFICATION_REQUIRED"),
+        "{grew:?}"
+    );
+    assert_eq!(settling_on(&f, &f.library.id).await, None);
+
+    // Expired proof is refused.
+    let expired_token = verify(
+        &f,
+        "ENABLE_AUTO_RESOLVE_DUPLICATES",
+        &[&f.library.id],
+        &codes[1],
+    )
+    .await;
+    f.auth.expire_protected_actions();
+    let expired = run(
+        &f,
+        &f.admin_session,
+        ENABLE,
+        json!({ "id": f.library.id, "v": expired_token }),
+    )
+    .await;
+    assert_eq!(
+        error_code(&expired).as_deref(),
+        Some("VERIFICATION_REQUIRED"),
+        "{expired:?}"
+    );
+    assert_eq!(settling_on(&f, &f.library.id).await, None);
+
+    // Zero-duplicate library can be enabled with a fresh proof on an active session.
+    let challenge = begin(
+        &f,
+        &f.other_session,
+        "ENABLE_AUTO_RESOLVE_DUPLICATES",
+        &[&second.id],
+    )
+    .await;
+    assert_eq!(challenge["success"], true, "{challenge}");
+    assert_eq!(challenge["affectedCount"], 0);
+    let proof = confirm(&f, &f.other_session, &challenge, &codes[2], 0).await;
+    let verification = proof["verification"].as_str().unwrap().to_string();
+    let enabled = run(
+        &f,
+        &f.other_session,
+        ENABLE,
+        json!({ "id": second.id, "v": verification }),
+    )
+    .await;
+    assert_eq!(
+        data(&enabled)["enableLibraryAutoResolveDuplicates"]["autoResolveDuplicates"],
+        true
+    );
+    assert_eq!(settling_on(&f, &second.id).await, Some(true));
+
+    // Internal request without a signed-in SessionAuthority is refused.
+    let valid_token = verify(
+        &f,
+        "ENABLE_AUTO_RESOLVE_DUPLICATES",
+        &[&f.library.id],
+        &codes[3],
+    )
+    .await;
+    let no_session = f
+        .schema
+        .execute(
+            Request::new(ENABLE)
+                .variables(async_graphql::Variables::from_json(
+                    json!({ "id": f.library.id, "v": valid_token }),
+                ))
+                .data(AuthUser::system_admin()),
+        )
+        .await;
+    assert_eq!(
+        error_code(&no_session).as_deref(),
+        Some("VERIFICATION_REQUIRED"),
+        "{no_session:?}"
+    );
+    assert_eq!(settling_on(&f, &f.library.id).await, None);
+
+    // Changing the password ends every session and invalidates its proof.
+    f.auth
+        .change_password(&f.admin.id, PASSWORD, "another-test-only-password")
+        .await
+        .unwrap();
+    let signed_out = run(
+        &f,
+        &f.admin_session,
+        ENABLE,
+        json!({ "id": f.library.id, "v": valid_token }),
+    )
+    .await;
+    assert_eq!(
+        error_code(&signed_out).as_deref(),
+        Some("VERIFICATION_REQUIRED"),
+        "{signed_out:?}"
+    );
+    assert_eq!(settling_on(&f, &f.library.id).await, None);
+}
+
+#[tokio::test]
+async fn full_schema_exposes_auto_resolve_guard_and_keeps_explorer_read_only() {
+    let pool = crate::db::DbPool::connect("sqlite::memory:").await.unwrap();
+    let schema = crate::graphql::build_schema(
+        crate::db::Database::new(pool),
+        (),
+        Arc::new(ServicesManager::new()),
+    );
+    let sdl = schema.sdl();
+
+    assert!(sdl.contains("enableLibraryAutoResolveDuplicates("));
+    assert!(sdl.contains("ENABLE_AUTO_RESOLVE_DUPLICATES"));
+
+    // Explorer stays read-only: no generic filesystem file delete, rename, move or copy mutations.
+    let mutation_start = sdl.find("type Mutation {").expect("Mutation type in SDL");
+    let mutation_body =
+        &sdl[mutation_start..mutation_start + sdl[mutation_start..].find('}').unwrap()];
+    for forbidden in [
+        "deleteFile(",
+        "deleteDirectory(",
+        "removeFile(",
+        "removeDirectory(",
+        "renameFile(",
+        "moveFile(",
+        "copyFile(",
+    ] {
+        assert!(
+            !mutation_body.contains(forbidden),
+            "Explorer must remain read-only; unexpected mutation {forbidden}"
+        );
+    }
+}

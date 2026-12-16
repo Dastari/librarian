@@ -1160,8 +1160,8 @@ type BackupSnapshotSummary {
 input BeginProtectedActionInput {
 	action: ProtectedActionKind!
 	"""
-	Media file ids, duplicate scan issue ids, or the one library id for `SETTLE_DUPLICATES`.
-	At most 100.
+	Media file ids, duplicate scan issue ids, or the one library id for `SETTLE_DUPLICATES`
+	or `ENABLE_AUTO_RESOLVE_DUPLICATES`. At most 100.
 	"""
 	targetIds: [String!]!
 }
@@ -4925,6 +4925,9 @@ type Library {
 	"""
 	After each scan, settle byte-identical duplicates by moving the copy no title plays to the
 	library's recoverable trash. Pairs both played by titles are left for a person.
+	
+	Generic writes may keep it or turn it off; newly turning it on takes an administrator's
+	verification through `enableLibraryAutoResolveDuplicates` (design.md Q158).
 	"""
 	autoResolveDuplicates: Boolean
 	namingPattern: String!
@@ -7235,14 +7238,28 @@ type Mutation {
 	"""
 	createInviteLink(input: CreateInviteLinkInput!): InviteLinkResult!
 	"""
-	Start verifying a high-impact media action: deleting files from disk or moving
-	duplicates to the trash. Needs an administrator with two-factor sign-in on.
+	Start verifying a high-impact media action: deleting files from disk, moving duplicates to
+	the trash, or turning on unattended duplicate settling. Needs an administrator with
+	two-factor sign-in on.
 	"""
 	beginProtectedAction(input: BeginProtectedActionInput!): ProtectedActionChallengeResult!
 	"""
 	Finish verifying: a code and the affected count typed back. Returns the verification.
 	"""
 	confirmProtectedAction(input: ConfirmProtectedActionInput!): ProtectedActionProofResult!
+	"""
+	Turn on a library's unattended duplicate settling (`autoResolveDuplicates`): after each
+	scan, identical copies no title plays move to the library's trash. Newly turning it on
+	takes an administrator and a verification for `ENABLE_AUTO_RESOLVE_DUPLICATES` on this
+	library; generic library writes can only keep it as it is or turn it off. Already on:
+	returns the library and spends nothing.
+	"""
+	enableLibraryAutoResolveDuplicates(		libraryId: String!,
+		"""
+		From `confirmProtectedAction` for `ENABLE_AUTO_RESOLVE_DUPLICATES` on this library.
+		"""
+		verification: String
+	): Library!
 	"""
 	Cancel a challenge or an unused verification of this session.
 	"""
@@ -12119,6 +12136,12 @@ enum ProtectedActionKind {
 	`settleDuplicateScanIssues`: one library; every open duplicate in it. Recoverable.
 	"""
 	SETTLE_DUPLICATES
+	"""
+	`enableLibraryAutoResolveDuplicates`: one library whose scans will then settle its
+	duplicates unattended. The affected count is the open duplicates the next scan would
+	settle, typed back as the explicit review. Recoverable.
+	"""
+	ENABLE_AUTO_RESOLVE_DUPLICATES
 }
 
 type ProtectedActionProofResult {

@@ -72,22 +72,40 @@ impl AppFieldPolicy {
     /// update): anyone who may edit the library may keep its current setting or turn it off,
     /// but newly turning it on is refused for everyone, administrators included. That takes
     /// `enableLibraryAutoResolveDuplicates` with a recent two-factor verification, which writes
-    /// through the trusted repository. Fails closed when the stored row can't be read.
+    /// through the trusted repository. Fails closed on wrong scope, unexpected value types or
+    /// when the stored row can't be read.
     fn auto_resolve_write(
         user: Option<&AuthUser>,
+        entity_name: &str,
+        field_name: &str,
         record: Option<&(dyn std::any::Any + Send + Sync)>,
         value: Option<&(dyn std::any::Any + Send + Sync)>,
     ) -> async_graphql::Result<bool> {
+        if entity_name != "Library" || field_name != "autoResolveDuplicates" {
+            return Err(AppEntityPolicy::deny(
+                "Invalid policy scope for library.auto_resolve",
+            ));
+        }
         let Some(user) = user else {
             return Ok(false);
         };
         if !user.is_admin() && !user.has_role(Role::Member) {
             return Ok(false);
         }
-        let enabling = value.is_some_and(|value| {
-            value.downcast_ref::<Option<bool>>() == Some(&Some(true))
-                || value.downcast_ref::<bool>() == Some(&true)
-        });
+        let enabling = match value {
+            Some(value) => {
+                if let Some(opt) = value.downcast_ref::<Option<bool>>() {
+                    *opt == Some(true)
+                } else if let Some(flag) = value.downcast_ref::<bool>() {
+                    *flag
+                } else {
+                    return Err(AppEntityPolicy::deny(
+                        "Invalid value for autoResolveDuplicates",
+                    ));
+                }
+            }
+            None => return Ok(false),
+        };
         if !enabling {
             return Ok(true);
         }
@@ -329,7 +347,13 @@ impl FieldPolicy for AppFieldPolicy {
                 .await;
             }
             if policy_key == Some(AUTO_RESOLVE_POLICY) {
-                return Self::auto_resolve_write(ctx.data_opt::<AuthUser>(), record, value);
+                return Self::auto_resolve_write(
+                    ctx.data_opt::<AuthUser>(),
+                    entity_name,
+                    field_name,
+                    record,
+                    value,
+                );
             }
             if policy_key == Some("owned.mutable-link") {
                 return Self::mutable_torrent_library(
@@ -403,3 +427,59 @@ impl FieldPolicy for AppFieldPolicy {
 #[cfg(test)]
 #[path = "policy_mutable_link_tests.rs"]
 mod mutable_link_tests;
+
+#[cfg(test)]
+mod auto_resolve_policy_tests {
+    use super::*;
+
+    fn admin() -> AuthUser {
+        AuthUser::system_admin_for("admin-1")
+    }
+
+    #[test]
+    fn wrong_scope_and_untyped_values_fail_closed() {
+        let user = admin();
+        let enable_true = Some(true);
+        assert!(
+            AppFieldPolicy::auto_resolve_write(
+                Some(&user),
+                "Movie",
+                "autoResolveDuplicates",
+                None,
+                Some(&enable_true),
+            )
+            .is_err()
+        );
+        assert!(
+            AppFieldPolicy::auto_resolve_write(
+                Some(&user),
+                "Library",
+                "otherField",
+                None,
+                Some(&enable_true),
+            )
+            .is_err()
+        );
+        let wrong_type = "true".to_string();
+        assert!(
+            AppFieldPolicy::auto_resolve_write(
+                Some(&user),
+                "Library",
+                "autoResolveDuplicates",
+                None,
+                Some(&wrong_type),
+            )
+            .is_err()
+        );
+        assert!(
+            !AppFieldPolicy::auto_resolve_write(
+                Some(&user),
+                "Library",
+                "autoResolveDuplicates",
+                None,
+                None,
+            )
+            .unwrap()
+        );
+    }
+}

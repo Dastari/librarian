@@ -207,8 +207,8 @@ async fn check_targets(
 pub struct BeginProtectedActionInput {
     #[graphql(name = "action")]
     pub action: ProtectedAction,
-    /// Media file ids, duplicate scan issue ids, or the one library id for `SETTLE_DUPLICATES`.
-    /// At most 100.
+    /// Media file ids, duplicate scan issue ids, or the one library id for `SETTLE_DUPLICATES`
+    /// or `ENABLE_AUTO_RESOLVE_DUPLICATES`. At most 100.
     #[graphql(name = "targetIds")]
     pub target_ids: Vec<String>,
 }
@@ -304,8 +304,9 @@ pub struct ProtectedActionMutations;
 
 #[Object]
 impl ProtectedActionMutations {
-    /// Start verifying a high-impact media action: deleting files from disk or moving
-    /// duplicates to the trash. Needs an administrator with two-factor sign-in on.
+    /// Start verifying a high-impact media action: deleting files from disk, moving duplicates to
+    /// the trash, or turning on unattended duplicate settling. Needs an administrator with
+    /// two-factor sign-in on.
     #[graphql(name = "beginProtectedAction")]
     async fn begin_protected_action(
         &self,
@@ -405,11 +406,13 @@ impl ProtectedActionMutations {
         if library.auto_resolve_duplicates == Some(true) {
             return Ok(library);
         }
+        // Checked again now: more open duplicates than were confirmed needs a new verification.
+        let open = open_duplicate_count(db, &library_id).await?;
         require_verification(
             ctx,
             ProtectedAction::EnableAutoResolveDuplicates,
             &library_id,
-            None,
+            Some(open),
             verification.as_deref(),
         )
         .await?;

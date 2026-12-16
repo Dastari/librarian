@@ -3375,8 +3375,9 @@ enforces it; the client only collects it.
   checked against the stored row; it fails closed). Turning it on is
   `enableLibraryAutoResolveDuplicates(libraryId, verification)` with a proof for `ENABLE_AUTO_RESOLVE_DUPLICATES`
   on that one library. Its explicit review is the count typed back: the open duplicates the next scan would settle,
-  zero included (the dialog always asks for it). Already on, it returns the library and spends nothing. The settings
-  dialog saves the other settings first, with the setting as it was, then asks for the verification.
+  zero included (the dialog always asks for it), and apply refuses if more open duplicates appeared than were
+  confirmed. Already on, it returns the library and spends nothing. The settings dialog saves the other settings
+  first, with the setting as it was, then asks for the verification.
 - **Not covered.** Challenges and proofs are process-local, so a restart asks people to verify again. The settling a
   scan then does for a library that opted in is a server job, not a person's action, and is unchanged; turning it off
   needs no proof. Trusted service writes go through the repository, which the field policy does not gate. Explorer
