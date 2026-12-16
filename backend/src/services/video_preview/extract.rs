@@ -1040,6 +1040,7 @@ mod tests {
         assert_eq!(decision, CropDecision::FullFrame);
     }
 
+    #[cfg(unix)]
     /// Decoder launches, elapsed time and CPU of the old one-run-per-frame storyboard (width 1)
     /// against batches, with a synthetic real-time stream running alongside. Run with
     /// `cargo test --lib storyboard_benchmark -- --ignored --nocapture`.

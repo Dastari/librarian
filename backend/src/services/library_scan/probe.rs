@@ -771,11 +771,14 @@ impl LibraryScanService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(unix)]
     const EMPTY_PROBE: &str = r#"{"streams":[],"format":{"format_name":"matroska"}}"#;
 
     /// A stand-in for ffprobe: a shell script that ignores its arguments.
+    #[cfg(unix)]
     fn fake_ffprobe(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -787,6 +790,7 @@ mod tests {
         anyhow::Error::new(error).context("while analysing")
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_hung_probe_is_killed_at_its_deadline_and_reaped() {
         let temp = tempfile::tempdir().unwrap();
@@ -820,6 +824,7 @@ mod tests {
         assert_eq!(slots.available_permits(), 1, "the slot was given back");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_saturated_pool_queues_probes_and_reports_the_wait_apart_from_the_probe() {
         let temp = tempfile::tempdir().unwrap();
@@ -868,6 +873,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_invalid_file_and_a_storage_error_are_told_apart() {
         let temp = tempfile::tempdir().unwrap();
@@ -990,6 +996,7 @@ mod tests {
 
     /// A share that is slow on the first attempt and healthy on the second: the first outcome
     /// is a retry, not a failure, and the second is persisted.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_slow_share_is_retried_and_succeeds() {
         let temp = tempfile::tempdir().unwrap();
