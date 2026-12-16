@@ -94,6 +94,8 @@ impl AcquisitionKind {
 pub enum ReadinessArea {
     Scheduler,
     Sources,
+    /// News servers that download what Usenet indexers find (Q158).
+    NewsServer,
     Client,
     DownloadFolder,
     SessionFolder,
@@ -634,6 +636,11 @@ pub struct SourceFacts {
     pub unreadable_credentials: bool,
     /// `Source.healthStatus` (`ok`, `failing`, `auth_expired`).
     pub health: Option<String>,
+    /// A Usenet indexer: what it finds is downloaded by a news server, not the torrent client.
+    pub usenet: bool,
+    /// Why the source can search but nothing it finds can be downloaded (a Usenet indexer with
+    /// no usable news server).
+    pub cannot_download: Option<String>,
 }
 
 impl SourceFacts {
@@ -644,7 +651,144 @@ impl SourceFacts {
             && self.missing_credentials.is_empty()
             && !self.unreadable_credentials
             && self.health.as_deref() != Some("auth_expired")
+            && self.cannot_download.is_none()
     }
+}
+
+/// What is known about one news server, without its password.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewsServerFacts {
+    pub name: String,
+    pub enabled: bool,
+    /// Host and port are set.
+    pub addressed: bool,
+    /// A user name is saved but no password.
+    pub missing_password: bool,
+    /// The saved password cannot be decrypted with the current key.
+    pub unreadable_password: bool,
+    /// The last connection test or download failed with this (no secrets).
+    pub last_error: Option<String>,
+}
+
+impl NewsServerFacts {
+    pub fn usable(&self) -> bool {
+        self.enabled && self.addressed && !self.missing_password && !self.unreadable_password
+    }
+}
+
+/// Facts of saved news servers. `reveal` checks that a stored password can be read; its value
+/// never leaves this function.
+pub fn news_server_facts(
+    rows: &[crate::graphql::entities::UsenetServer],
+    reveal: Option<&crate::services::sources::encryption::CredentialEncryption>,
+) -> Vec<NewsServerFacts> {
+    rows.iter()
+        .map(|row| {
+            let stored = row
+                .encrypted_password
+                .as_deref()
+                .filter(|value| !value.is_empty());
+            let has_user = row
+                .username
+                .as_deref()
+                .is_some_and(|user| !user.trim().is_empty());
+            let unreadable = stored.is_some_and(|stored| match reveal {
+                Some(encryption) => encryption.reveal(stored).is_err(),
+                None => {
+                    crate::services::sources::encryption::CredentialEncryption::looks_like_envelope(
+                        stored,
+                    )
+                }
+            });
+            NewsServerFacts {
+                name: row.name.clone(),
+                enabled: row.enabled,
+                addressed: !row.host.trim().is_empty() && (1..=65535).contains(&row.port),
+                missing_password: has_user && stored.is_none(),
+                unreadable_password: unreadable,
+                last_error: row.last_error.clone().filter(|error| !error.is_empty()),
+            }
+        })
+        .collect()
+}
+
+/// The news-server checks, independent of the indexers' (Q158). Only reported when a Usenet
+/// indexer that can search this kind is enabled. When no news server is usable, those indexers
+/// are marked as unable to download, and the check is blocking only if no other source can
+/// search.
+pub fn news_server_checks(
+    sources: &mut [SourceFacts],
+    servers: &[NewsServerFacts],
+) -> Vec<ReadinessCheck> {
+    let usenet_indexers = sources
+        .iter()
+        .filter(|fact| fact.usenet && fact.enabled && fact.handles_kind)
+        .count();
+    if usenet_indexers == 0 {
+        return Vec::new();
+    }
+    let mut checks = Vec::new();
+    let usable: Vec<&NewsServerFacts> = servers.iter().filter(|server| server.usable()).collect();
+    if usable.is_empty() {
+        let why = if servers.iter().any(|server| server.enabled) {
+            "no enabled news server has a working sign-in"
+        } else {
+            "no news server is set up"
+        };
+        for fact in sources.iter_mut().filter(|fact| fact.usenet) {
+            fact.cannot_download = Some(why.to_string());
+        }
+        let others = sources.iter().any(SourceFacts::usable);
+        checks.push(
+            ReadinessCheck::new(
+                ReadinessArea::NewsServer,
+                if others {
+                    ReadinessLevel::Warning
+                } else {
+                    ReadinessLevel::Blocked
+                },
+                "Usenet releases cannot be downloaded",
+            )
+            .with_detail(format!(
+                "{usenet_indexers} Usenet indexer(s) can search, but {why}."
+            ))
+            .with_fix(FIX_DOWNLOADS, "Set up a news server"),
+        );
+    } else {
+        let names: Vec<&str> = usable.iter().map(|server| server.name.as_str()).collect();
+        checks.push(
+            ReadinessCheck::new(
+                ReadinessArea::NewsServer,
+                ReadinessLevel::Ready,
+                format!(
+                    "{} news server(s) can download Usenet releases",
+                    usable.len()
+                ),
+            )
+            .with_detail(names.join(", ")),
+        );
+    }
+    for server in servers.iter().filter(|server| server.enabled) {
+        let warning = if server.unreadable_password {
+            Some(format!("{} cannot read its saved password", server.name))
+        } else if server.missing_password {
+            Some(format!("{} has a user name but no password", server.name))
+        } else if !server.addressed {
+            Some(format!("{} has no host or port", server.name))
+        } else {
+            server
+                .last_error
+                .as_ref()
+                .map(|error| format!("{} failed its last check: {error}", server.name))
+        };
+        if let Some(title) = warning {
+            checks.push(
+                ReadinessCheck::new(ReadinessArea::NewsServer, ReadinessLevel::Warning, title)
+                    .with_fix(FIX_DOWNLOADS, "Open download settings"),
+            );
+        }
+    }
+    checks
 }
 
 /// The sources' checks: whether any can search for this kind, and each enabled source that
@@ -714,6 +858,11 @@ pub fn source_checks(
             Some((
                 format!("{} is missing credentials", fact.name),
                 format!("Needs: {}.", fact.missing_credentials.join(", ")),
+            ))
+        } else if let Some(why) = &fact.cannot_download {
+            Some((
+                format!("{} cannot download what it finds", fact.name),
+                format!("It is a Usenet indexer and {why}."),
             ))
         } else if fact.health.as_deref() == Some("auth_expired") {
             Some((
@@ -825,6 +974,13 @@ pub fn source_facts(
                 unreadable_credentials: gaps.is_none() && loaded.is_none(),
                 missing_credentials: gaps.unwrap_or_default(),
                 health: row.health_status.clone(),
+                usenet: loaded.as_ref().map_or_else(
+                    || row.definition_id == "newznab",
+                    |source| {
+                        source.source_type() == crate::services::sources::SourceType::UsenetIndexer
+                    },
+                ),
+                cannot_download: None,
             }
         })
         .collect()
@@ -997,7 +1153,16 @@ pub async fn gather(
         None => None,
     };
     let rows = Source::query(db.pool()).fetch_all().await?;
-    let facts = source_facts(&rows, sources_manager.as_deref(), kind);
+    let mut facts = source_facts(&rows, sources_manager.as_deref(), kind);
+    // News servers are checked on their own, before the sources are counted (Q158).
+    let servers = crate::graphql::entities::UsenetServer::query(db.pool())
+        .fetch_all()
+        .await?;
+    let server_facts = news_server_facts(
+        &servers,
+        sources_manager.as_deref().map(SourcesManager::encryption),
+    );
+    let news_checks = news_server_checks(&mut facts, &server_facts);
     let watched_feeds = RssFeed::query(db.pool())
         .filter(RssFeedWhereInput {
             enabled: Some(BoolFilter {
@@ -1012,6 +1177,7 @@ pub async fn gather(
         .unwrap_or(0);
     let (usable_sources, source_checks) = source_checks(kind, &facts, watched_feeds);
     checks.extend(source_checks);
+    checks.extend(news_checks);
 
     // Client and its folders.
     let client = match manager.get_torrent().await {

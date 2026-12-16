@@ -58,8 +58,8 @@ const schema = z.object({
 });
 type Values = z.input<typeof schema>;
 
-/** The client's own readiness: shown here only when something needs fixing (design.md Q157). */
-const CLIENT_READINESS = ["CLIENT", "DOWNLOAD_FOLDER", "SESSION_FOLDER"] as const;
+/** The clients' own readiness (torrent and news servers): shown only when something needs fixing (design.md Q157, Q158). */
+const CLIENT_READINESS = ["CLIENT", "DOWNLOAD_FOLDER", "SESSION_FOLDER", "NEWS_SERVER"] as const;
 
 export function DownloadsSettings() {
   const torrent = useAppSettings("torrent");

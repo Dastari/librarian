@@ -566,3 +566,133 @@ fn outcomes_distinguish_every_state() {
         "a blocked request is never reported as queued"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Usenet / News server readiness (Q158)
+// ---------------------------------------------------------------------------
+
+fn usenet_source(name: &str) -> SourceFacts {
+    SourceFacts {
+        name: name.to_string(),
+        enabled: true,
+        loaded: true,
+        handles_kind: true,
+        usenet: true,
+        ..Default::default()
+    }
+}
+
+fn torrent_source(name: &str) -> SourceFacts {
+    SourceFacts {
+        name: name.to_string(),
+        enabled: true,
+        loaded: true,
+        handles_kind: true,
+        usenet: false,
+        ..Default::default()
+    }
+}
+
+fn server_fact(name: &str) -> NewsServerFacts {
+    NewsServerFacts {
+        name: name.to_string(),
+        enabled: true,
+        addressed: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn usenet_only_without_a_news_server_blocks_readiness_and_marks_the_indexer_unusable() {
+    let mut sources = vec![usenet_source("NZBGeek")];
+    let news = news_server_checks(&mut sources, &[]);
+    assert_eq!(news.len(), 1);
+    assert_eq!(news[0].area, ReadinessArea::NewsServer);
+    assert_eq!(news[0].level, ReadinessLevel::Blocked);
+    assert_eq!(news[0].fix_path.as_deref(), Some(FIX_DOWNLOADS));
+
+    let (usable, src_checks) = source_checks(Some(AcquisitionKind::Tv), &sources, 0);
+    assert_eq!(usable, 0);
+    assert!(
+        src_checks
+            .iter()
+            .any(|check| check.level == ReadinessLevel::Blocked)
+    );
+    assert!(src_checks.iter().any(|check| {
+        check
+            .title
+            .contains("NZBGeek cannot download what it finds")
+    }));
+}
+
+#[test]
+fn mixed_torrent_and_usenet_without_a_news_server_warns_without_blocking_torrents() {
+    let mut sources = vec![torrent_source("Tracker"), usenet_source("NZBGeek")];
+    let news = news_server_checks(&mut sources, &[]);
+    assert_eq!(news.len(), 1);
+    assert_eq!(news[0].level, ReadinessLevel::Warning);
+
+    let (usable, src_checks) = source_checks(Some(AcquisitionKind::Tv), &sources, 0);
+    assert_eq!(usable, 1, "the torrent tracker remains usable");
+    assert!(
+        src_checks
+            .iter()
+            .all(|check| check.level != ReadinessLevel::Blocked)
+    );
+    assert!(src_checks.iter().any(|check| {
+        check
+            .title
+            .contains("NZBGeek cannot download what it finds")
+    }));
+}
+
+#[test]
+fn news_server_problems_are_reported_independently_of_indexer_readiness() {
+    let mut sources = vec![usenet_source("NZBGeek")];
+    let servers = vec![
+        server_fact("Primary News"),
+        NewsServerFacts {
+            missing_password: true,
+            ..server_fact("Backup Missing Pass")
+        },
+        NewsServerFacts {
+            unreadable_password: true,
+            ..server_fact("Backup Bad Key")
+        },
+        NewsServerFacts {
+            last_error: Some("the news server refused the sign-in: rejected (481)".into()),
+            ..server_fact("Backup Refused")
+        },
+    ];
+    let news = news_server_checks(&mut sources, &servers);
+    assert!(
+        news.iter()
+            .any(|check| check.level == ReadinessLevel::Ready
+                && check.title.contains("2 news server"))
+    );
+    assert!(news.iter().any(|check| {
+        check.level == ReadinessLevel::Warning
+            && check
+                .title
+                .contains("Backup Missing Pass has a user name but no password")
+    }));
+    assert!(news.iter().any(|check| {
+        check.level == ReadinessLevel::Warning
+            && check
+                .title
+                .contains("Backup Bad Key cannot read its saved password")
+    }));
+    assert!(news.iter().any(|check| {
+        check.level == ReadinessLevel::Warning
+            && check.title.contains("Backup Refused failed its last check")
+    }));
+
+    let (usable, _) = source_checks(Some(AcquisitionKind::Tv), &sources, 0);
+    assert_eq!(usable, 1);
+}
+
+#[test]
+fn news_server_checks_stay_silent_when_no_usenet_indexer_handles_the_kind() {
+    let mut sources = vec![torrent_source("Tracker")];
+    assert!(news_server_checks(&mut sources, &[]).is_empty());
+}

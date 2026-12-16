@@ -116,6 +116,11 @@ qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
 rust_decimal = { version = "1.43.0", features = ["serde"] }
 rust-embed = { version = "8.13.0", optional = true }
 rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
+# Usenet (services::usenet): TLS to news servers, yEnc part CRCs and PAR2 checksums.
+tokio-rustls = { version = "0.26.6", default-features = false }
+webpki-roots = "1.0.11"
+crc32fast = "1.5.4"
+md-5 = "0.11.0"
 
 # XML parsing for RSS feeds and Torznab responses
 quick-xml = "0.42.0"

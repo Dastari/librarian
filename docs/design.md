@@ -191,8 +191,9 @@ Librarian's currently supported acquisition paths converge into the same pipelin
 - **RSS feeds** (`RssFeed`, admin-managed in Settings › Sources beside the indexers) are polled by the
   auto-download worker, kept as a catalogue of what is available (Q90–Q92) and matched exactly against wanted shows
   and movies (Q82); source definitions remain separate
-- **Usenet/IRC:** not currently supported acquisition paths; settings or entities must not be presented
-  as a working downloader
+- **Usenet** (built-in NNTP downloader, Q158): Newznab indexers (NZBGeek-compatible) plus admin-managed news
+  servers; NZBs are fetched, verified and repaired with PAR2, unpacked and imported like torrents
+- **IRC:** not a supported acquisition path; settings or entities must not be presented as a working downloader
 - **Manual Download** and direct add
 - **Library Scanning** (existing files on disk)
 
@@ -221,7 +222,7 @@ types reserved for future protocols are schema vocabulary, not a claim that thos
 
 #### Source Types
 - **Torrent Indexer** — Private/public torrent trackers (e.g., IPTorrents)
-- **Usenet Indexer** — reserved schema value; unavailable without an NNTP/NZB acquisition client
+- **Usenet Indexer** — a Newznab API (definition `newznab`, e.g. NZBGeek); downloads need an enabled news server (Q158)
 - **RSS Feed** — an `RssFeed` row polled on its own interval (Q82); only admins may create or edit one, because
   the server fetches its address. Shown and added in Settings › Sources as a kind of source, but stored as its own
   entity (Q90). Separate from the `RssFeed` source-type vocabulary
@@ -1060,7 +1061,7 @@ remain ordinary generated notification mutations.
 ### Q56: How does the generic Torznab/Newznab client source (`sources/definitions/torznab.rs`) resolve categories and capabilities before it has ever queried the indexer?
 **Answer:** `TorznabSource` is constructed with a conservative, generic `SourceCapabilities` (search + TV/movie/music/book search with common ID params; categories = the six round-thousands Torznab buckets, or the configured `DefaultCategories` setting if present) computed synchronously at construction time, since the `Source::capabilities()` trait method is synchronous (`&self -> &SourceCapabilities`) and can't await a network call. `test_connection()` calls `t=caps`, parses `<categories>`/`<searching>` into a real `SourceCapabilities` (an *identity* `CategoryMapping` table: `tracker_id == torznab_cat` as strings, since a genuine Torznab endpoint already speaks the standard numbering), and caches it once via `OnceLock` — it is never re-fetched for the lifetime of that source instance (a fresh instance is created on every `SourcesService` reload, so this isn't a "permanently stale" problem). If `t=caps` errors, returns a Newznab `<error>` other than an auth failure (code 100/101), or fails to parse, the source fails **soft**: it keeps the constructor-time fallback capabilities and `test_connection()` still returns `Ok(true)` (only an actual HTTP failure or an auth-error code returns `Ok(false)`). One practical consequence: category requests made *before* a successful `t=caps` call get mapped to their parent round-thousands bucket (e.g. requesting Torznab cat `5030` maps to `"5000"` in the outbound `cat=` param) rather than the indexer's real subcat id, via the existing `SourceCapabilities::map_torznab_to_tracker` parent-bucket fallback (reused, not reimplemented) — this is intentional and covered by `torznab::tests::build_query_params_includes_core_fields`.
 
-`TorznabSource::tracker_type()` always returns `TrackerType::Private` (there's no protocol-level signal to distinguish public/private Torznab-proxied indexers, and requiring an `ApiKey` credential is the closer semantic fit of the three variants). Scope is intentionally `SourceType::TorrentIndexer` only — real Newznab/usenet (NZB download + NNTP posting) is an explicit Tier-2 follow-on per `docs/tier1-features-plan.md` §3, since no NNTP client exists anywhere in this codebase.
+`TorznabSource::tracker_type()` always returns `TrackerType::Private` (there's no protocol-level signal to distinguish public/private Torznab-proxied indexers, and requiring an `ApiKey` credential is the closer semantic fit of the three variants). Scope is intentionally `SourceType::TorrentIndexer` only — real Newznab/usenet (NZB download + NNTP posting) is an explicit Tier-2 follow-on per `docs/tier1-features-plan.md` §3, since no NNTP client existed then. Usenet indexers now use the same parser through the `newznab` definition (`TorznabSource::into_usenet`, Q158).
 
 ### Q57: How does the backend decide whether a media file needs HLS remuxing or transcoding for browser playback?
 **Answer:** `api/media.rs`'s `needs_transcode(container, video_codec, audio_codec) -> TranscodeDecision` (`None`/`Remux`/`Transcode`), computed from three independent predicates:
@@ -1120,8 +1121,8 @@ analysis-issue facts and the frontend consumes the generated `ContentStatus` con
 reimplementing the reducer.
 
 ### Q65: Which unfinished platform/source capabilities may the product advertise?
-**Answer:** Only qualified capabilities. Usenet/NNTP acquisition, automated archive extraction,
-first-party AirPlay control, DLNA AVTransport playback, and Windows service/tray lifecycle are not
+**Answer:** Only qualified capabilities. Automated archive extraction (outside the torrent and
+Usenet imports), first-party AirPlay control, DLNA AVTransport playback, and Windows service/tray lifecycle are not
 currently supported and must be labelled unavailable or omitted from product promises. DLNA devices may
 remain visible as `discoveryOnly`; Safari may expose its own media-element AirPlay control, but this is
 not a Librarian protocol adapter. These capabilities become supported only after their automated
@@ -3337,3 +3338,46 @@ truly did instead of promising a download (`services/acquisition_readiness.rs`; 
 - **Limits:** the share check cannot prove a share folder writable without writing (the client's start-up and add-time
   probes do); feeds are counted, not matched to the title's library; albums and audiobooks are never reported as waiting
   for release.
+
+### Q158: How does a Usenet (NZB) release get from an indexer into the library?
+**Answer:** Through the same hunt, linkage and import as a torrent, with its own downloader
+(`services/usenet/`; issue #58).
+- **Sources and servers are separate.** A Usenet indexer is a `newznab` source (Newznab API, NZBGeek-compatible:
+  `t=caps`, `t=tvsearch`/`search`, `t=get`). A news server is a `UsenetServer` row (host, port, TLS, username,
+  connections, priority); its password is encrypted on write like source credentials and can never be read back.
+  `testSource` checks the indexer and `testUsenetServer` (admin-only) checks the server (connect, sign in, `DATE`),
+  each recording its own last error.
+- **Readiness** adds a `NEWS_SERVER` area: Usenet indexers with no enabled news server that has a usable password
+  cannot download, so they do not count as usable sources (blocked when nothing else can download, otherwise a
+  warning naming them); each enabled server whose password is missing or unreadable, or whose last check failed, is a
+  warning.
+- **Dispatch by protocol.** A release from a `UsenetIndexer` source is queued as a `UsenetDownload` instead of being
+  sent to the torrent client, carrying the same linkage (`libraryId`, show/season/episode, movie, album, track,
+  audiobook, chapter) as a torrent grab, the indexer id, redacted details and guid, and the NZB itself. The NZB is
+  fetched only from the source's own site through `Source::download`; the stored `nzbUrl` keeps no API key. An NZB
+  already queued or completed (same SHA-256) is not queued again; one that already failed is refused.
+- **NZBs are untrusted.** File names that are absolute, contain `..`, separators, drive letters or control characters,
+  message ids that could inject NNTP commands, entities, duplicate names and oversized lists are refused before
+  anything is written. yEnc names inside articles are ignored; the NZB's checked name is used.
+  `UsenetDownload` has no generated GraphQL write roots: only the server's grab and the worker write it (through
+  the entity layer), and the worker refuses any row whose job folder is not directly inside a `usenet` folder
+  (`<download dir>/usenet/<folder>`). `UsenetServer` has the admin-only generated roots.
+- **Download, verify, repair.** The worker (`usenet::worker`, woken on queue and polled) downloads articles over
+  pooled connections per server, falling back by priority when an article is missing, checks each part's CRC, then
+  verifies against the PAR2 index. Recovery volumes are fetched only when something is damaged; repair is
+  Reed–Solomon over GF(2^16) (PAR2 2.0), and obfuscated names are restored from the PAR2 set only when the recorded
+  name is safe. A set that cannot be repaired, or a release without PAR2 whose articles are damaged, fails without
+  importing.
+- **Import** goes through the torrent importer (`process_usenet_source_files`): archives are unpacked, targets come
+  from the linkage, files are placed without overwriting anything, episodes are linked and `PendingFileMatch` rows
+  record `sourceType: "usenet"` and the download id. Organisation being off does not stop the import. After a
+  completed import the job folder is removed.
+- **Failures and restarts.** A refused sign-in, a missing password, no news server, a hostile NZB, an unrepairable set
+  or a failed extraction fail at once with a reason that never contains the password; an unreachable server is
+  retried with backoff up to five times. A failed download's release is blocklisted (by its guid) so the next hunt
+  picks another. Progress is kept in the job folder: after a restart finished files are not fetched again, and a job
+  already importing re-imports without downloading. A per-download lock makes duplicate completions import once.
+- **Limits:** no frontend screens for news servers yet (GraphQL only); resume granularity is a whole file; all
+  recovery volumes are fetched together; the import conflict-approval flow is torrent-only; RAR unpacking follows the
+  shared extractor's support.
+

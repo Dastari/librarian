@@ -488,11 +488,35 @@ async fn has_unresolved_torrent(
     filter: TorrentWhereInput,
     blocklist: &Blocklist,
 ) -> Result<bool> {
+    // The same target grabbed over Usenet (Q158) is in flight just the same.
+    let usenet = crate::graphql::entities::UsenetDownloadWhereInput {
+        episode_id: filter.episode_id.clone(),
+        movie_id: filter.movie_id.clone(),
+        track_id: filter.track_id.clone(),
+        show_id: filter.show_id.clone(),
+        season: filter.season.clone(),
+        audiobook_id: filter.audiobook_id.clone(),
+        ..Default::default()
+    };
     let rows: Vec<Torrent> = Torrent::query(db.pool()).filter(filter).fetch_all().await?;
-    Ok(rows.iter().any(|torrent| {
+    if rows.iter().any(|torrent| {
         torrent.post_process_status.as_deref() != Some("failed")
             && !blocklist.blocks_info_hash(&torrent.info_hash)
-    }))
+    }) {
+        return Ok(true);
+    }
+    let downloads = crate::graphql::entities::UsenetDownload::query(db.pool())
+        .filter(usenet)
+        .fetch_all()
+        .await?;
+    Ok(downloads.iter().any(usenet_unresolved))
+}
+
+/// Whether a Usenet download still stands for its target: it has not failed (a failed one's
+/// release is blocklisted by the worker, so the re-hunt picks another).
+fn usenet_unresolved(download: &crate::graphql::entities::UsenetDownload) -> bool {
+    download.state != crate::services::usenet::worker::STATE_FAILED
+        && download.post_process_status.as_deref() != Some("failed")
 }
 
 /// Timing of an item with a single release date (movies, albums, audiobooks): searchable from
@@ -1399,6 +1423,11 @@ pub async fn grab_release_with(
     if let Some(reason) = super::storage_capacity::download_refusal(&env.db, release.size).await {
         anyhow::bail!(reason);
     }
+    // Protocol dispatch (Q158): a release from a Usenet indexer is an NZB for the news servers,
+    // never something to hand the torrent client.
+    if crate::services::usenet::grab::release_is_usenet(&env.manager, release).await {
+        return grab_usenet(env, candidate, release).await;
+    }
 
     let metadata = TorrentAddMetadata {
         library_id: Some(candidate.library_id.clone()),
@@ -1510,6 +1539,45 @@ pub async fn grab_release_with(
     }))
 }
 
+/// Queue an NZB release for the Usenet worker, with the same linkage a torrent grab stamps.
+/// `Ok(None)` means the same NZB is already queued or done.
+async fn grab_usenet(
+    env: &GrabEnv,
+    candidate: &WantedCandidate,
+    release: &SourceRelease,
+) -> Result<Option<GrabbedRelease>> {
+    let folders = env
+        .torrent
+        .client_readiness()
+        .await
+        .context("the download folder is not available")?;
+    let reveal = crate::services::usenet::worker::reveal_from(&env.manager).await;
+    let queued = crate::services::usenet::grab::queue_release(
+        &env.manager,
+        &env.db,
+        &folders.download_dir,
+        &candidate.library_id,
+        &candidate.linkage,
+        release,
+        &reveal,
+    )
+    .await
+    .map_err(redacted_error)?;
+    let Some(queued) = queued else {
+        tracing::debug!(
+            candidate = %candidate.label,
+            "Auto-download: this NZB is already queued or done; grab details unchanged"
+        );
+        return Ok(None);
+    };
+    super::recommend::forget_for_linkage(&env.db, &candidate.linkage).await;
+    Ok(Some(GrabbedRelease {
+        info_hash: format!("usenet:{}", queued.id),
+        torrent_name: queued.name,
+        torrent_id: None,
+    }))
+}
+
 /// An error with any address in its text redacted: a failed grab of a feed item quotes the link,
 /// which holds the account's passkey, and the message reaches logs and notifications.
 fn redacted_error(error: impl std::fmt::Display) -> anyhow::Error {
@@ -1537,10 +1605,28 @@ pub async fn count_in_flight(db: &Database) -> Result<usize> {
         .fetch_all()
         .await
         .context("failed to count automatic downloads in progress")?;
+    let usenet = crate::graphql::entities::UsenetDownload::query(db.pool())
+        .filter(crate::graphql::entities::UsenetDownloadWhereInput::default())
+        .fetch_all()
+        .await
+        .context("failed to count Usenet downloads in progress")?;
+    let usenet_in_flight = usenet
+        .iter()
+        .filter(|download| {
+            crate::services::usenet::worker::is_active(&download.state)
+                && (download.episode_id.is_some()
+                    || download.movie_id.is_some()
+                    || download.show_id.is_some()
+                    || download.album_id.is_some()
+                    || download.track_id.is_some()
+                    || download.audiobook_id.is_some())
+        })
+        .count();
     Ok(rows
         .iter()
         .filter(|torrent| counts_as_in_flight(torrent))
-        .count())
+        .count()
+        + usenet_in_flight)
 }
 
 // ===========================================================================
@@ -1559,6 +1645,8 @@ struct HuntContext {
     fetches_per_hour: u32,
     /// Select only the files an inspected pack holds for what is missing.
     only_missing_files: bool,
+    /// Whether at least one enabled news server can download NZB releases.
+    usenet_ready: bool,
     /// Search keys not searched after all (the hourly budget was used up): their backoff is not
     /// spent, so they are tried again on the next tick.
     unsearched: Vec<String>,
@@ -1580,7 +1668,7 @@ pub struct Collected {
 /// de-duplicating on info hash (falling back to guid) and dropping
 /// blocklisted releases.
 async fn collect_releases(ctx: &HuntContext, candidate: &WantedCandidate) -> Collected {
-    collect_releases_from(&ctx.sources, &ctx.blocklist, candidate).await
+    collect_releases_with_usenet(&ctx.sources, &ctx.blocklist, candidate, ctx.usenet_ready).await
 }
 
 /// [`collect_releases`] without a hunt around it: the recommender searches the same way.
@@ -1589,12 +1677,29 @@ pub async fn collect_releases_from(
     blocklist: &Blocklist,
     candidate: &WantedCandidate,
 ) -> Collected {
+    collect_releases_with_usenet(sources, blocklist, candidate, true).await
+}
+
+async fn collect_releases_with_usenet(
+    sources: &crate::services::sources::manager::SourcesManager,
+    blocklist: &Blocklist,
+    candidate: &WantedCandidate,
+    usenet_ready: bool,
+) -> Collected {
     let mut seen: HashSet<String> = HashSet::new();
     let mut collected = Collected::default();
     for query in &candidate.queries {
         let results = sources.search_all(query).await;
-        collected.sources = collected.sources.max(results.len());
+        let mut usable_sources = 0usize;
         for result in results {
+            if !usenet_ready
+                && sources.get_source(&result.source_id).is_some_and(|source| {
+                    source.source_type() == crate::services::sources::SourceType::UsenetIndexer
+                })
+            {
+                continue;
+            }
+            usable_sources += 1;
             if let Some(error) = &result.error {
                 let error = format!("{}: {error}", result.source_name);
                 if !collected.errors.contains(&error) {
@@ -1650,6 +1755,7 @@ pub async fn collect_releases_from(
                 collected.releases.push(release);
             }
         }
+        collected.sources = collected.sources.max(usable_sources);
     }
     collected
 }
@@ -1966,6 +2072,11 @@ async fn choose_by_contents(
     let mut unread: Option<scoring::ScoredRelease> = None;
     let mut turned_down: Vec<String> = Vec::new();
     for scored in ranked.into_iter().take(INSPECT_PER_TARGET) {
+        // An NZB has no torrent metadata to read: it is taken on its title, like an unread pack.
+        if crate::services::usenet::grab::is_usenet_release(&ctx.sources, &scored.release) {
+            unread.get_or_insert(scored);
+            continue;
+        }
         match inspect::inspect_release(
             &ctx.env.manager,
             &ctx.env.db,
@@ -2383,6 +2494,16 @@ pub async fn run_pass(
         "Auto-download: found wanted candidates to search"
     );
 
+    let reveal = crate::services::usenet::worker::reveal_from(manager).await;
+    let usenet_ready = crate::services::usenet::worker::load_news_servers(
+        &db,
+        &reveal,
+        std::time::Duration::from_secs(15),
+        std::time::Duration::from_secs(60),
+    )
+    .await
+    .is_ok();
+
     let mut ctx = HuntContext {
         env: GrabEnv {
             db: db.clone(),
@@ -2396,6 +2517,7 @@ pub async fn run_pass(
         budget,
         fetches_per_hour: settings.hourly_search_budget,
         only_missing_files: settings.only_missing_files,
+        usenet_ready,
         unsearched: Vec::new(),
     };
 

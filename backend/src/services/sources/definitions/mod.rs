@@ -164,6 +164,23 @@ pub static AVAILABLE_DEFINITIONS: Lazy<Vec<SourceDefinitionInfo>> = Lazy::new(||
                 options: None,
             }],
         },
+        SourceDefinitionInfo {
+            id: "newznab",
+            name: "Newznab (Usenet)",
+            description: "Usenet indexer with a Newznab API, such as NZBGeek. Requires the indexer's API base URL and API key, and a news server in Settings › Downloads to fetch the NZBs it finds.",
+            source_type: SourceType::UsenetIndexer,
+            tracker_type: "Private",
+            language: "en-US",
+            site_link: "",
+            required_credentials: &["ApiKey"],
+            optional_settings: &[SettingDefinition {
+                key: "DefaultCategories",
+                label: "Default categories (comma-separated Newznab category IDs)",
+                setting_type: SettingType::Text,
+                default_value: None,
+                options: None,
+            }],
+        },
     ]
 });
 

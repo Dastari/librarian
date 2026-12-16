@@ -29,7 +29,7 @@ describe("GraphQL documents", () => {
       User: ["passwordHash", "password"],
       RefreshToken: ["tokenHash", "session", "grantSource", "roles", "authorizationRoles", "ipAddress", "userAgent"],
       InviteToken: ["token"],
-      UsenetServer: ["password", "passwordNonce"],
+      UsenetServer: ["password", "passwordNonce", "encryptedPassword"],
       Source: ["credentials", "credentialsNonce"],
       Device: ["sessionId"],
     };

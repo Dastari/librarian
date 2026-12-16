@@ -88,6 +88,10 @@ What part of acquisition a check is about.
 enum AcquisitionReadinessArea {
 	SCHEDULER
 	SOURCES
+	"""
+	News servers that download what Usenet indexers find (Q158).
+	"""
+	NEWS_SERVER
 	CLIENT
 	DOWNLOAD_FOLDER
 	SESSION_FOLDER
@@ -3136,6 +3140,23 @@ input CreateTrackInput {
 	mediaFileId: String
 }
 
+input CreateUsenetServerInput {
+	userId: String!
+	name: String!
+	host: String!
+	port: Int!
+	useSsl: Boolean!
+	username: String
+	encryptedPassword: String
+	connections: Int!
+	priority: Int!
+	retentionDays: Int
+	enabled: Boolean!
+	lastError: String
+	errorCount: Int!
+	lastSuccessAt: String
+}
+
 input CreateUserInput {
 	username: String!
 	email: String
@@ -3844,6 +3865,15 @@ type DeleteTorrentsResult {
 Result of bulk delete by Where filter
 """
 type DeleteTracksResult {
+	success: Boolean!
+	error: String
+	deletedCount: Int!
+}
+
+"""
+Result of bulk delete by Where filter
+"""
+type DeleteUsenetServersResult {
 	success: Boolean!
 	error: String
 	deletedCount: Int!
@@ -7312,6 +7342,10 @@ type Mutation {
 	"""
 	createInviteLink(input: CreateInviteLinkInput!): InviteLinkResult!
 	"""
+	Connect to one news server, sign in and make one request. Administrators only.
+	"""
+	testUsenetServer(id: String!): UsenetServerTestResult!
+	"""
 	Create a new #struct_name_str
 	Create one Library records
 	"""
@@ -9774,6 +9808,64 @@ type Mutation {
 		"""
 		where: CastSettingWhereInput
 	): DeleteCastSettingsResult!
+	"""
+	Create a new #struct_name_str
+	Create one UsenetServer records
+	"""
+	createUsenetServer(
+		"""
+		Input
+		"""
+		input: CreateUsenetServerInput!
+	): UsenetServerResult!
+	"""
+	Update an existing #struct_name_str
+	Update one UsenetServer records
+	"""
+	updateUsenetServer(
+		"""
+		Id
+		"""
+		id: String!,
+		"""
+		Input
+		"""
+		input: UpdateUsenetServerInput!
+	): UsenetServerResult!
+	"""
+	Delete a #struct_name_str
+	Delete one UsenetServer records
+	"""
+	deleteUsenetServer(
+		"""
+		Id
+		"""
+		id: String!
+	): UsenetServerResult!
+	"""
+	Update multiple #plural_name matching the given Where filter
+	Update matching UsenetServer records
+	"""
+	updateUsenetServers(
+		"""
+		Where
+		"""
+		where: UsenetServerWhereInput,
+		"""
+		Input
+		"""
+		input: UpdateUsenetServerInput!
+	): UpdateUsenetServersResult!
+	"""
+	Delete multiple #plural_name matching the given Where filter
+	Delete matching UsenetServer records
+	"""
+	deleteUsenetServers(
+		"""
+		Where
+		"""
+		where: UsenetServerWhereInput
+	): DeleteUsenetServersResult!
 	"""
 	Create a new #struct_name_str
 	Create one MatchingAssistant records
@@ -20985,6 +21077,32 @@ type UpdateTracksResult {
 	affectedCount: Int!
 }
 
+input UpdateUsenetServerInput {
+	userId: String
+	name: String
+	host: String
+	port: Int
+	useSsl: Boolean
+	username: String
+	encryptedPassword: String
+	connections: Int
+	priority: Int
+	retentionDays: Int
+	enabled: Boolean
+	lastError: String
+	errorCount: Int
+	lastSuccessAt: String
+}
+
+"""
+Result of bulk update by Where filter
+"""
+type UpdateUsenetServersResult {
+	success: Boolean!
+	error: String
+	affectedCount: Int!
+}
+
 input UpdateUserInput {
 	username: String
 	email: String
@@ -21036,6 +21154,10 @@ type UsenetDownload {
 	userId: String!
 	nzbName: String!
 	nzbHash: String
+	"""
+	The NZB, its address and the job folder are written only by the server's own grab: the
+	worker downloads, writes and later removes that folder (design.md Q158).
+	"""
 	nzbUrl: String
 	nzbData: String
 	state: String!
@@ -21053,6 +21175,26 @@ type UsenetDownload {
 	albumId: String
 	audiobookId: String
 	indexerId: String
+	"""
+	Parent show of a season-pack grab, set with `season` (design.md Q52, Q158).
+	"""
+	showId: String
+	season: Int
+	"""
+	Wanted track or chapter a grab was for. Set only by the server's own grab.
+	"""
+	trackId: String
+	chapterId: String
+	"""
+	Where the release came from: the indexer's details page or guid, with any credential in
+	it redacted. Provenance only; never fetched.
+	"""
+	sourceUrl: String
+	"""
+	The indexer's guid for the release, kept only when it carries no credential, so a
+	release that failed can be blocklisted.
+	"""
+	sourceGuid: String
 	postProcessStatus: String
 	createdAt: String!
 	updatedAt: String!
@@ -21145,6 +21287,11 @@ input UsenetDownloadWhereInput {
 	albumId: StringFilter
 	audiobookId: StringFilter
 	indexerId: StringFilter
+	showId: StringFilter
+	season: IntFilter
+	trackId: StringFilter
+	chapterId: StringFilter
+	sourceGuid: StringFilter
 	postProcessStatus: StringFilter
 	createdAt: DateFilter
 	updatedAt: DateFilter
@@ -21279,6 +21426,21 @@ input UsenetServerOrderByInput {
 	priority: OrderDirection
 	createdAt: OrderDirection
 	updatedAt: OrderDirection
+}
+
+"""
+Result type for #struct_name mutations
+"""
+type UsenetServerResult {
+	success: Boolean!
+	error: String
+	usenetServer: UsenetServer
+}
+
+type UsenetServerTestResult {
+	success: Boolean!
+	error: String
+	elapsedMs: Int!
 }
 
 input UsenetServerWhereInput {

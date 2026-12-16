@@ -335,8 +335,58 @@ impl TorrentImportLink {
     }
 }
 
+/// Which download client a source import came from (design.md Q158). Recorded on every
+/// `PendingFileMatch` and source `MediaFile` as `sourceType`, so a file is always traceable to
+/// the torrent or Usenet download that produced it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImportSourceKind {
+    #[default]
+    Torrent,
+    Usenet,
+}
+
+impl ImportSourceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Torrent => "torrent",
+            Self::Usenet => "usenet",
+        }
+    }
+}
+
+tokio::task_local! {
+    /// Set for the duration of one Usenet import so the shared source helpers record
+    /// `sourceType = "usenet"`. Torrent imports never set it and keep their behaviour exactly.
+    static IMPORT_SOURCE: ImportSourceKind;
+}
+
+fn current_import_source() -> ImportSourceKind {
+    IMPORT_SOURCE.try_with(|kind| *kind).unwrap_or_default()
+}
+
+impl TorrentImportLink {
+    /// The wanted-target linkage a Usenet grab recorded on its `UsenetDownload` row.
+    fn from_usenet(row: &crate::graphql::entities::UsenetDownload) -> Self {
+        Self {
+            user_id: Some(row.user_id.clone()),
+            name: Some(row.nzb_name.clone()),
+            library_id: row.library_id.clone(),
+            movie_id: row.movie_id.clone(),
+            episode_id: row.episode_id.clone(),
+            track_id: row.track_id.clone(),
+            chapter_id: row.chapter_id.clone(),
+            show_id: row.show_id.clone(),
+            album_id: row.album_id.clone(),
+            audiobook_id: row.audiobook_id.clone(),
+            season: row.season,
+            better_copies: false,
+        }
+    }
+}
+
 /// Private proof established before the processing/error boundary. Status writes use
 /// this persisted ID and owner, never a fresh system lookup of an untrusted hash.
+/// For a Usenet import `id` and `info_hash` are both the `UsenetDownload` id.
 #[derive(Debug, Clone)]
 struct AuthorizedTorrentImport {
     id: String,
@@ -344,6 +394,7 @@ struct AuthorizedTorrentImport {
     owner_id: String,
     actor: AuthUser,
     link: TorrentImportLink,
+    kind: ImportSourceKind,
 }
 
 /// A concrete import target derived from the recorded torrent linkage.
@@ -11352,7 +11403,113 @@ impl LibraryScanService {
             owner_id,
             actor,
             link,
+            kind: ImportSourceKind::Torrent,
         })
+    }
+
+    /// The Usenet counterpart of [`Self::authorize_torrent_import`]: the same owner and library
+    /// checks against the persisted `UsenetDownload` row.
+    async fn authorize_usenet_import(
+        db: &crate::db::Database,
+        actor: &AuthUser,
+        download_id: &str,
+    ) -> Result<AuthorizedTorrentImport> {
+        let actor = if actor.user_id == "system" && actor.is_admin() {
+            actor.clone()
+        } else {
+            crate::services::graphql::entities::torrent::current_torrent_user(db, actor)
+                .await
+                .map_err(|error| anyhow::anyhow!(error.message))?
+        };
+        let row =
+            crate::graphql::entities::UsenetDownload::get(db.pool(), &download_id.to_string())
+                .await?
+                .context("Usenet download not found or access denied")?;
+        let link = TorrentImportLink::from_usenet(&row);
+        let owner_id = Self::torrent_import_owner(&actor, &link)?;
+        if User::get(db.pool(), &owner_id).await?.is_none() {
+            anyhow::bail!("Usenet import owner is unavailable");
+        }
+        if let Some(id) = row.library_id.as_deref() {
+            let library = crate::graphql::entities::Library::get(db.pool(), &id.to_string())
+                .await?
+                .context("Usenet import library is unavailable")?;
+            if library.user_id != owner_id {
+                anyhow::bail!(
+                    "Usenet import library does not belong to the persisted source owner"
+                );
+            }
+        }
+        Ok(AuthorizedTorrentImport {
+            id: row.id.clone(),
+            info_hash: row.id,
+            owner_id,
+            actor,
+            link,
+            kind: ImportSourceKind::Usenet,
+        })
+    }
+
+    /// Import the finished files of a Usenet download through the same pipeline as a torrent's
+    /// (design.md Q158): archives unpacked into bounded staging, the recorded wanted linkage
+    /// used first, no-clobber placement, `PendingFileMatch` provenance with
+    /// `sourceType = "usenet"`, and the outcome written to the row's `postProcessStatus`.
+    pub async fn process_usenet_source_files(
+        &self,
+        auth_user: &AuthUser,
+        download_id: &str,
+        files: Vec<SourceFileImport>,
+    ) -> SourceProcessSummary {
+        IMPORT_SOURCE
+            .scope(
+                ImportSourceKind::Usenet,
+                self.run_usenet_import(auth_user, download_id, files),
+            )
+            .await
+    }
+
+    async fn run_usenet_import(
+        &self,
+        auth_user: &AuthUser,
+        download_id: &str,
+        files: Vec<SourceFileImport>,
+    ) -> SourceProcessSummary {
+        // Same per-source lock as torrent imports: a second completion of the same download
+        // waits for the first and then finds its files already placed.
+        let lock = self
+            .torrent_import_locks
+            .lock()
+            .await
+            .entry(format!("usenet:{download_id}"))
+            .or_default()
+            .clone();
+        let _one_at_a_time = lock.lock().await;
+        let admission = async {
+            let database = self.database().await?;
+            Self::authorize_usenet_import(database.pool(), auth_user, download_id).await
+        }
+        .await;
+        let import = match admission {
+            Ok(import) => import,
+            Err(error) => return Self::failed_source_summary(error),
+        };
+        match self
+            .process_torrent_source_files_inner(&import, None, files, None, None, None)
+            .await
+        {
+            Ok(summary) => summary,
+            Err(error) => {
+                let message = error.to_string();
+                if let Err(status_error) = self
+                    .update_torrent_post_process_status(&import, "failed", Some(&message), 0, 1)
+                    .await
+                {
+                    warn!(download_id = %import.id, error = %status_error,
+                        "Failed to record Usenet post-processing failure");
+                }
+                Self::failed_source_summary(error)
+            }
+        }
     }
 
     fn torrent_import_owner(caller: &AuthUser, link: &TorrentImportLink) -> Result<String> {
@@ -14218,7 +14375,7 @@ impl LibraryScanService {
                         "isHdr": false,
                         "addedAt": added_at,
                         "metadata": serde_json::json!({
-                            "sourceType": "torrent",
+                            "sourceType": current_import_source().as_str(),
                             "sourceId": info_hash,
                             "sourceOwnerId": owner_id,
                             "unmatchedReason": "Completed torrent file awaiting match"
@@ -14778,7 +14935,7 @@ impl LibraryScanService {
         let input = serde_json::json!({
             "userId": owner_id,
             "sourcePath": file.source_path.clone(),
-            "sourceType": "torrent",
+            "sourceType": current_import_source().as_str(),
             "sourceId": info_hash,
             "sourceFileIndex": file.file_index,
             "fileSize": file.file_size,
@@ -14855,13 +15012,13 @@ impl LibraryScanService {
     ) -> Result<Option<(String, i32, i32)>> {
         let where_input = if let Some(index) = file_index {
             serde_json::json!({
-                "sourceType": { "eq": "torrent" },
+                "sourceType": { "eq": current_import_source().as_str() },
                 "sourceId": { "eq": info_hash },
                 "sourceFileIndex": { "eq": index }
             })
         } else {
             serde_json::json!({
-                "sourceType": { "eq": "torrent" },
+                "sourceType": { "eq": current_import_source().as_str() },
                 "sourceId": { "eq": info_hash },
                 "sourcePath": { "eq": source_path }
             })
@@ -14921,7 +15078,53 @@ impl LibraryScanService {
         _failed: i32,
     ) -> Result<()> {
         let database = self.database().await?;
+        if import.kind == ImportSourceKind::Usenet {
+            return Self::record_usenet_import_status(database.pool(), import, status, error).await;
+        }
         Self::record_torrent_import_status(database.pool(), import, status, error).await
+    }
+
+    async fn record_usenet_import_status(
+        db: &crate::db::Database,
+        import: &AuthorizedTorrentImport,
+        status: &str,
+        error: Option<&str>,
+    ) -> Result<()> {
+        use crate::graphql::entities::{UpdateUsenetDownloadInput, UsenetDownload};
+        let import = import.clone();
+        let status = status.to_string();
+        let error = error.map(str::to_string);
+        let authority = DbAuthContext {
+            user_id: Some(import.owner_id.clone()),
+            actor_id: Some(import.actor.user_id.clone()),
+            subject: Some(import.actor.user_id.clone()),
+            roles: import.actor.role.iter().cloned().collect(),
+            ..Default::default()
+        };
+        db.transaction_with_auth(TransactionMode::StateMachine, Some(&authority), move |tx| {
+            Box::pin(async move {
+                let row = tx
+                    .find_by_id::<UsenetDownload>(&import.id)
+                    .await?
+                    .ok_or_else(OrmPublicError::forbidden)?;
+                if row.user_id != import.owner_id || row.library_id != import.link.library_id {
+                    return Err(OrmPublicError::forbidden());
+                }
+                tx.update_by_id::<UsenetDownload>(
+                    &import.id,
+                    UpdateUsenetDownloadInput {
+                        post_process_status: Some(Some(status)),
+                        error_message: Some(error),
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .ok_or_else(OrmPublicError::forbidden)?;
+                Ok(())
+            })
+        })
+        .await
+        .context("Authorized Usenet import status update failed")
     }
 
     async fn record_torrent_import_status(

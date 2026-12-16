@@ -91,6 +91,7 @@ struct AutoDownloadRuntime {
     health_handle: tokio::task::JoinHandle<()>,
     recommend_handle: tokio::task::JoinHandle<()>,
     capacity_handle: tokio::task::JoinHandle<()>,
+    usenet_handle: tokio::task::JoinHandle<()>,
 }
 
 impl AutoDownloadRuntime {
@@ -102,6 +103,7 @@ impl AutoDownloadRuntime {
         let _ = self.health_handle.await;
         let _ = self.recommend_handle.await;
         let _ = self.capacity_handle.await;
+        let _ = self.usenet_handle.await;
     }
 }
 
@@ -212,6 +214,20 @@ impl Service for AutoDownloadService {
             .await;
         });
 
+        // The Usenet queue (Q158): runs whether or not automatic downloading is on, so a manual
+        // or RSS grab is downloaded too, and picks up unfinished rows after a restart.
+        let manager_usenet = self.manager.clone();
+        let token_usenet = cancel_token.clone();
+        let usenet_handle = tokio::spawn(async move {
+            crate::services::usenet::worker::run_loop(
+                manager_usenet,
+                token_usenet,
+                rhythm.startup_delay,
+                rhythm.tick,
+            )
+            .await;
+        });
+
         let manager_retry = self.manager.clone();
         let retry_sweep_interval = self.config.retry_sweep_interval_minutes;
         let default_retry_after = self.config.default_retry_after_minutes;
@@ -236,6 +252,7 @@ impl Service for AutoDownloadService {
             health_handle,
             recommend_handle,
             capacity_handle,
+            usenet_handle,
         }));
 
         info!(
@@ -268,6 +285,7 @@ impl Service for AutoDownloadService {
             || runtime.health_handle.is_finished()
             || runtime.recommend_handle.is_finished()
             || runtime.capacity_handle.is_finished()
+            || runtime.usenet_handle.is_finished()
         {
             return Ok(ServiceHealth::degraded(
                 "one or more auto-download workers exited unexpectedly",
