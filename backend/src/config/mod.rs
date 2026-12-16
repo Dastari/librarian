@@ -44,6 +44,15 @@ pub struct Config {
     /// point at a bundled binary (e.g. Windows distribution).
     pub ffmpeg_path: Option<String>,
 
+    /// Hardware video encoding preference for transcodes (`TRANSCODE_HW_ACCEL`):
+    /// `software` (default), `auto`, `vaapi`, `qsv` or `nvenc`. Hardware is
+    /// probed at startup and software is used whenever it is unavailable.
+    pub transcode_hw_accel: Option<String>,
+
+    /// Render node for VAAPI/Quick Sync (`TRANSCODE_HW_DEVICE`, default
+    /// `/dev/dri/renderD128`).
+    pub transcode_hw_device: Option<String>,
+
     /// Session/state directory path (for DHT, resume data)
     pub session_path: String,
 
@@ -147,6 +156,10 @@ impl Config {
             cache_path: env::var("CACHE_PATH").unwrap_or_else(|_| "./data/cache".to_string()),
 
             ffmpeg_path: env::var("FFMPEG_PATH").ok(),
+
+            transcode_hw_accel: env::var("TRANSCODE_HW_ACCEL").ok(),
+
+            transcode_hw_device: env::var("TRANSCODE_HW_DEVICE").ok(),
 
             session_path: env::var("SESSION_PATH").unwrap_or_else(|_| "./data/session".to_string()),
 

@@ -253,6 +253,8 @@ async fn async_main() -> anyhow::Result<()> {
                 .ffmpeg_path
                 .clone()
                 .unwrap_or_else(|| "ffmpeg".to_string()),
+            hw: transcode_hw_config(&config),
+            limits: crate::services::transcode::TranscodeLimits::from_env(),
             ..TranscodeServiceConfig::default()
         })
         .add_service(BackupServiceConfig {
@@ -384,6 +386,31 @@ async fn async_main() -> anyhow::Result<()> {
 
 /// Offline administrative boundary: no service manager, HTTP listener, workers
 /// or startup seeding is installed against these exclusively-created targets.
+/// Hardware encoding settings for the transcode service. A preference that can't be read is
+/// reported and treated as software rather than stopping the server.
+fn transcode_hw_config(config: &Config) -> crate::services::transcode::hwaccel::HwConfig {
+    use crate::services::transcode::hwaccel::{HwConfig, HwPreference};
+    let mut hw = HwConfig::default();
+    if let Some(value) = config.transcode_hw_accel.as_deref() {
+        match HwPreference::parse(value) {
+            Ok(preference) => hw.preference = preference,
+            Err(error) => tracing::warn!(
+                value = %value,
+                "Transcode: {error}; transcoding in software"
+            ),
+        }
+    }
+    if let Some(device) = config
+        .transcode_hw_device
+        .as_deref()
+        .map(str::trim)
+        .filter(|device| !device.is_empty())
+    {
+        hw.render_device = PathBuf::from(device);
+    }
+    hw
+}
+
 async fn run_backup_restore(config: &Config, command: BackupRestoreCommand) -> anyhow::Result<()> {
     let database_path = PathBuf::from(&command.database_path);
     let object_root = PathBuf::from(&command.object_root);

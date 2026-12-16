@@ -963,6 +963,8 @@ fn test_config(root: &std::path::Path) -> Config {
         downloads_path: path("downloads"),
         cache_path: path("cache"),
         ffmpeg_path: None,
+        transcode_hw_accel: None,
+        transcode_hw_device: None,
         session_path: path("session"),
         storage_backend: "local".into(),
         storage_path: path("storage"),

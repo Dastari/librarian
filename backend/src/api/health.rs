@@ -6,6 +6,8 @@ use serde::Serialize;
 use crate::AppState;
 use crate::api::auth_guard::require_authenticated_user;
 use crate::services::graphql::filesystem_network;
+use crate::services::transcode::TranscodeResources;
+use crate::services::transcode::hwaccel::HwCapability;
 
 #[derive(Serialize)]
 pub struct HealthResponse {
@@ -18,6 +20,13 @@ pub struct HealthResponse {
     pub platform: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network_paths: Option<Vec<NetworkPathHealth>>,
+    /// Hardware video encoders found on this host and the one transcodes use (Q158).
+    /// Authenticated callers only, like the platform details.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video_encoding: Option<HwCapability>,
+    /// Transcode slots, queue and HLS cache use (Q159). Authenticated callers only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcode_resources: Option<TranscodeResources>,
 }
 
 #[derive(Serialize)]
@@ -47,6 +56,8 @@ async fn healthz(State(state): State<AppState>, headers: HeaderMap) -> Json<Heal
             version: env!("CARGO_PKG_VERSION"),
             platform: None,
             network_paths: None,
+            video_encoding: None,
+            transcode_resources: None,
         });
     }
 
@@ -68,11 +79,21 @@ async fn healthz(State(state): State<AppState>, headers: HeaderMap) -> Json<Heal
         }
     }
 
+    let (video_encoding, transcode_resources) = match state.services.get_transcode().await {
+        Some(transcode) => (
+            Some(transcode.hw_capability().await),
+            Some(transcode.resources().await),
+        ),
+        None => (None, None),
+    };
+
     Json(HealthResponse {
         status: "healthy",
         version: env!("CARGO_PKG_VERSION"),
         platform: Some(filesystem_network::current_platform()),
         network_paths: Some(network_paths),
+        video_encoding,
+        transcode_resources,
     })
 }
 

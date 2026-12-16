@@ -73,7 +73,7 @@ export interface MediaInfo {
   hdr_type: string | null;
   chromecast_compatible: boolean;
   needs_hls: boolean;
-  transcode_decision: "none" | "remux" | "transcode";
+  transcode_decision: "none" | "remux" | "audio_transcode" | "transcode";
   playback_url: string;
 }
 

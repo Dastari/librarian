@@ -1076,11 +1076,12 @@ remain ordinary generated notification mutations.
 | yes | yes | yes | `None` — direct play via `/stream` |
 | no | yes | yes | `Remux` — stream-copy repackage into HLS (`-c copy`), no re-encode |
 | — | no | — | `Transcode` — full re-encode (`-c:v libx264 -c:a aac`) |
-| — | — | no | `Transcode` |
+| — | H.264 | no | `AudioTranscode` — video copied, audio converted to AAC (Q157) |
+| — | other | no | `Transcode` |
 
 "Container OK" means ffprobe's `format_name` contains `mp4`/`webm`/`mp3` **and does not contain `matroska`** — ffprobe reports the same `format_name` (`"matroska,webm"`) for both genuine WebM and Matroska/MKV files (WebM is a constrained Matroska profile using the same demuxer), so a real MKV file cannot be distinguished from a real WebM file by container name alone; treating any `matroska`-containing name as incompatible correctly catches the common MKV-rip case at the cost of conservatively remuxing rare standalone `.webm` files too (still fully correct, just not the fastest path). Unknown video/audio codec (`None`, e.g. an audio-only or video-only stream) defaults to "assume compatible"; unknown container defaults to "assume incompatible" — so a file with no probed data at all resolves to `Remux`, not `Transcode`.
 
-`GET /api/media/{id}/info` exposes this as `needs_hls: bool`, `transcode_decision: "none"|"remux"|"transcode"`, and `playback_url` (either `/stream` or `/hls/playlist.m3u8`), so the frontend never re-implements the codec logic.
+`GET /api/media/{id}/info` exposes this as `needs_hls: bool`, `transcode_decision: "none"|"remux"|"audio_transcode"|"transcode"`, and `playback_url` (either `/stream` or `/hls/playlist.m3u8`), so the frontend never re-implements the codec logic.
 
 ### Q58: Does casting use the same transcode decision as browser playback?
 **Answer:** No — deliberately separate. `CastService::decide_playback` produces `DIRECT`, `REMUX`,
@@ -3376,9 +3377,112 @@ title, its length, its subtitles and a quality ceiling (`services/cast/connectio
   and the ceiling travels signed in the grant, so a receiver cannot lift it by editing its URL; limited
   variants are separate transcode sessions.
 
+### Q159: How many transcodes may run at once, and how big may the HLS cache grow?
+**Answer:** Both are bounded and shared across every HLS session and progressive DLNA stream (`services/transcode/limits.rs`, `cache.rs`, `service.rs`).
+- **Slots:** every `ffmpeg` run (HLS on-demand encode, HLS remux, audio-only conversion, packaged fallback, and
+  progressive DLNA remux/transcode) holds one of the single shared `SlotPool`'s `TRANSCODE_MAX_CONCURRENT`
+  slots (default 3). An HLS session owns at most one: a seek, a hardware run's software retry and a packaged
+  run's fallback take over the slot of the run they replace, so none of them queues behind itself. A slot is
+  freed as soon as its run is seen to have ended, is stopped, a progressive DLNA client disconnects or reaches
+  EOF, or its session goes.
+- **Queue:** with every slot taken, up to `TRANSCODE_MAX_QUEUE` combined HLS and progressive DLNA requests
+  (default 8) wait first come, first served for up to 15 s; more are refused at once. A request whose client
+  goes away or whose service stops leaves the queue immediately. While a request (HLS or progressive DLNA)
+  waits, ended HLS runs free their slots immediately and the encoder of an on-demand HLS session nobody has
+  asked anything of for 20 s (a paused player) is stopped to make room; it restarts where it is next asked for.
+  Packaged HLS runs and active progressive DLNA streams are never preempted: they cannot resume mid-file.
+- **Idle encoders:** an on-demand encoder with no request for 90 s is stopped; its segments stay.
+- **Cache:** `{CACHE_PATH}/hls` may hold `TRANSCODE_CACHE_MAX_GB` (default 20 GiB) and its volume must keep
+  `TRANSCODE_CACHE_MIN_FREE_GB` (default 2 GiB) free. Every 10 s, and before an HLS run starts when space is
+  short, the cache is measured with no lock held. Progressive DLNA pipes directly to HTTP without writing to
+  the HLS cache, so it shares the slot/queue budget without being blocked by HLS cache fullness. Over either
+  bound the cache reclaims, in order: directories no session owns (a minute old); whole sessions not asked for
+  within 2 minutes, least recently used first; then segments of on-demand sessions more than 5 behind the one
+  last asked for (re-encoded if someone seeks back). Packaged sessions are never pruned (their playlist lists
+  every segment), and nothing being watched is evicted. If it still cannot get inside its bounds the cache is
+  "full": new HLS runs are refused until a later pass finds room, while segments already on disk keep being
+  served. Restart still wipes the whole `hls/` tree (sessions are in memory only).
+- **Refusals and shutdown:** a run refused for a slot or for space is `503` with `Retry-After` (5 s, or 15 s
+  for a full cache) and `Cache-Control: no-store`, so players back off and retry instead of failing the stream.
+  On `TranscodeService::stop()`, the shared shutdown token wakes and terminates queued waiters and active
+  progressive streams, and both active progressive DLNA and HLS `ffmpeg` children are killed and reaped before
+  stop returns.
+- **Status:** `/healthz` gives signed-in callers `transcodeResources` (aggregate slots in use, queued, HLS
+  sessions, active progressive DLNA streams, cache size and free space against the bounds, and counts of
+  refusals, preemptions, idle stops, evictions and pruned segments). The service health message adds a summary;
+  a full cache reports the service as degraded.
+- **Verification:** `tests/transcode_resources.rs` and `tests/mixed_streaming_budget.rs` (synthetic media;
+  simultaneous HLS + progressive DLNA traffic, aggregate limits, cancellation/disconnect, shutdown and recovery).
+
+### Q160: How do segment requests avoid stalling each other on the session registry?
+**Answer:** The registry's lock guards only in-memory state. `SessionRegistry::plan_segment` snapshots the session
+under a brief lock, checks whether the segment is on disk and how far the encoder has got on the blocking pool with
+no lock held, then re-takes the lock to decide. A generation number, bumped whenever the run changes (restart, idle
+stop, preemption, pruning), discards a decision made from a stale snapshot. Each session remembers how far its run
+is known to have got, so a scan reads only segments written since the last request rather than every segment from
+where the run started. A missing segment the run has already passed (pruned, or deleted) restarts the encoder there
+instead of waiting for a segment that will never be written again. Stopping processes and deleting directories
+(replace, evict, reap) also happen after the lock is released. Verified by
+`tests/transcode_resources.rs::segment_scans_do_not_stall_other_sessions` (40 000 segments, other sessions' request
+latency measured during the scans).
+
 ### Q161: How does Librarian resolve DLNA renderers, control playback, and deliver compatible streams?
 **Answer:** Scoped UPnP endpoint resolution, bounded SOAP controls, grant-checked DLNA headers with progressive fallback, and capability-based UI (`services/cast/dlna.rs`, `services/cast/describe.rs`, `api/media.rs`, `services/transcode/`, `web/src/features/casting/castDevice.ts`).
 - **Scoped endpoints (#86).** During SSDP discovery, the UPnP device description (already pinned to the replying LAN IP, fetched via the `LocalService` outbound HTTP policy with no redirects, 3 s timeout and 256 KB cap) is parsed for `<URLBase>` and the root device's `<serviceList>` (falling back to an embedded `MediaRenderer` device only when the root has no `AVTransport`). Relative and absolute `<controlURL>` / `<SCPDURL>` values for `AVTransport`, `RenderingControl` and `ConnectionManager` are resolved against `<URLBase>` (or `LOCATION`) and validated to remain `http://` with no credentials on the discovered renderer's exact literal LAN IP. Any cross-host, loopback, hostname or non-HTTP URL is rejected and recorded as `scopeError`, leaving `playbackSupported = false`. Stored endpoints are re-validated against the device's IP before every SOAP call.
 - **SOAP controls and DIDL-Lite (#86).** `DlnaClient` builds its HTTP clients from `outbound_client_builder(OutboundHttpProfile::LocalService)` with bounded deadlines (6 s control, 2 s `GetProtocolInfo` probe) and a 128 KB SOAP body cap. Launch sends `SetAVTransportURI` with XML-escaped DIDL-Lite metadata (title, class, artwork, duration, direct byte size, `protocolInfo`) followed by `Play` (and initial `Seek` for direct starts). Live controls and the 5-second monitor dispatch `Play`, `Pause`, `Stop`, `Seek` (`REL_TIME`), `GetTransportInfo`, `GetPositionInfo`, and—only when `RenderingControl` is present—`GetVolume`, `SetVolume`, `GetMute` and `SetMute`. Namespace prefixes are matched by local element name; UPnP SOAP faults map to redacted `CastFailure` kinds; a changed `TrackURI` retires the session as `SessionEnded`.
-- **Media delivery and progressive fallback (#87).** `/api/media/{id}/stream` handles `HEAD` via metadata stat without opening the file, serves single byte ranges, and emits `transferMode.dlna.org` and `contentFeatures.dlna.org` (`DLNA.ORG_OP=01;DLNA.ORG_CI=0`) under the same peer-IP-bound `v2` Cast grant. Incompatible containers/codecs (or sources exceeding the receiver/quality ceiling) fall back to `/api/media/{id}/dlna/stream?castGrant=...&castMode=remux|transcode`, delivering progressive MPEG-TS (`video/mp2t`) or stereo MP3 (`audio/mpeg`) with `Accept-Ranges: none`, `DLNA.ORG_OP=10;DLNA.ORG_CI=1`, and `TimeSeekRange.dlna.org`. Progressive `ffmpeg` runs are bounded on `TranscodeService` using `TRANSCODE_MAX_CONCURRENT` / `TRANSCODE_MAX_QUEUE` (returning `503` with `Retry-After` when full, killing `ffmpeg` and freeing the slot immediately on disconnect or service stop, and never consuming a slot on `HEAD`). If a renderer rejects `AVTransport::Seek` (UPnP `710`) on a progressive stream, Librarian reloads the stream at `startSeconds`.
+- **Media delivery and progressive fallback (#87).** `/api/media/{id}/stream` handles `HEAD` via metadata stat without opening the file, serves single byte ranges, and emits `transferMode.dlna.org` and `contentFeatures.dlna.org` (`DLNA.ORG_OP=01;DLNA.ORG_CI=0`) under the same peer-IP-bound `v2` Cast grant. Incompatible containers/codecs (or sources exceeding the receiver/quality ceiling) fall back to `/api/media/{id}/dlna/stream?castGrant=...&castMode=remux|transcode`, delivering progressive MPEG-TS (`video/mp2t`) or stereo MP3 (`audio/mpeg`) with `Accept-Ranges: none`, `DLNA.ORG_OP=10;DLNA.ORG_CI=1`, and `TimeSeekRange.dlna.org`. Progressive `ffmpeg` runs share `TranscodeService`'s single `SlotPool` concurrency and queue budget (`TRANSCODE_MAX_CONCURRENT` / `TRANSCODE_MAX_QUEUE`) with HLS (Q159), returning `503` with `Retry-After` and `Cache-Control: no-store` when full, killing/reaping `ffmpeg` and freeing the slot immediately on disconnect, EOF, or service stop, and never consuming a slot on `HEAD`. If a renderer rejects `AVTransport::Seek` (UPnP `710`) on a progressive stream, Librarian reloads the stream at `startSeconds`.
 - **Capability UI (#87).** The unconditional DLNA block is replaced by `castDeviceCapabilities`: DLNA renderers with verified `AVTransport` are selectable and show live controls; renderers missing `AVTransport`, failing description fetch or failing endpoint scope checks stay blocked with actionable reasons; renderers without `RenderingControl` keep Play/Pause/Seek/Stop active while disabling volume/mute with an explanation. Physical renderer validation steps and current simulation limits are recorded in `docs/playback-acceptance.md`.
+
+### Q162: When is only the audio converted, and what happens if a stream copy fails?
+**Answer:** When the picture is H.264 a browser decodes and only the audio is not (DTS, AC-3, E-AC-3, TrueHD,
+FLAC, PCM). `needs_transcode` then returns `AudioTranscode` (`transcode_decision: "audio_transcode"`), and the HLS
+variant runs `-map 0:v:0 -map <audio> -c:v copy -sn -dn -af aformat=channel_layouts=stereo|mono -c:a aac`. The
+picture keeps its own quality and costs no encode: on a synthetic 30 s 720p H.264 + 5.1 AC-3 file it took a small
+fraction of a full software re-encode's CPU (`tests/transcode_plans.rs` prints both).
+- **Which path:** direct play (container, video and audio fine), remux (only the container), audio-only conversion
+  (H.264 + unplayable audio), full conversion (everything else). Before copying, `browser_decision` reads the file's
+  first `VideoStream` through the generated entity query and keeps a full conversion for HDR, more than 8 bits
+  (Hi10P) or other than 4:2:0 chroma, which browsers do not decode. VP8/VP9 with unplayable audio are re-encoded:
+  MPEG-TS cannot carry them. Audio-only files and burned-in subtitles stay on-demand full encodes. Cast keeps its own
+  `REMUX`/`TRANSCODE` decision (Q58).
+- **Stream choice and timing:** the selected absolute audio index is mapped exactly as for a remux; subtitles stay on
+  their own route; timestamps are the source's.
+- **Seeking:** a copied picture can only be cut at the source's key frames, so where a segment starts is not known
+  until it is written. Like a remux, the variant is packaged start to finish with an `EVENT` playlist that grows as
+  ffmpeg works (copying video and encoding AAC runs far faster than playback), rather than the up-front `VOD` list of
+  a full on-demand transcode. A seek past what has been written waits for it.
+- **Fallback:** the playlist route waits with `TranscodeService::wait_for_packaged_playlist_limited`. If a remux or an
+  audio-only conversion exits with an error before writing its playlist, its partial output is cleared and the same
+  session is restarted once as a full software re-encode with the same audio selection (preserving any Cast output
+  limit). A second failure is an error (503), never a loop.
+
+### Q163: How is hardware encoding chosen, and what if it fails?
+**Answer:** It is optional and off by default. `TRANSCODE_HW_ACCEL` is `software` (default), `auto`, `vaapi`,
+`qsv` or `nvenc`; `TRANSCODE_HW_DEVICE` is the render node VAAPI and Quick Sync use (default `/dev/dri/renderD128`).
+An unreadable value is logged and read as `software`.
+- **Detection** (`services/transcode/hwaccel.rs`, in the background at service start): `ffmpeg -encoders` says which
+  of `h264_vaapi`, `h264_qsv` and `h264_nvenc` are built in, and the render node is checked for VAAPI and Quick Sync.
+  Unless the preference is `software`, each candidate then encodes one second of generated video with exactly the
+  options a session uses (15 s limit). Only an encoder that passes is selected: the preferred one, or under `auto` the
+  first of NVENC, Quick Sync, VAAPI. With `software` no device is opened. Until detection finishes, runs use software.
+- **Encoding:** decoding always stays in software and only the encode moves to the device, so any codec ffmpeg
+  decodes works with any encoder. VAAPI uploads 8-bit NV12 (`format=nv12,hwupload`, after any Cast scale filter and
+  burned-in subtitle overlay); Quick Sync takes NV12 and NVENC yuv420p. Key frames are forced at segment boundaries
+  as IDR frames, so on-demand segments line up whoever encoded them, and the rate is capped (8 Mb/s, 12 Mb/s peak, or
+  the Cast receiver's lower `OutputLimit` ceiling when present) rather than left to driver defaults. Software is
+  unchanged (`libx264 -preset veryfast`). Audio-only, packaged, and progressive DLNA runs always use software.
+- **Fallback:** a hardware run is watched for 5 s (until its first segment). If it fails first, the same segment is
+  started again in software (preserving any Cast `OutputLimit`), so the request still gets its segment. A session
+  that loses two hardware runs (at start or mid-stream) uses software for the rest of its life. Three failed hardware
+  runs in a row across sessions set the encoder aside until the transcode service restarts.
+- **Status:** `/healthz` gives signed-in callers `videoEncoding` (preference, each encoder's built-in/device/probe
+  result and reason, the active encoder, why it fell back, failures in a row), and the transcode service's health
+  message summarises it. Hardware trouble is reported, not a degradation: software still plays everything.
+- **Verification:** tests use generated media and a stand-in ffmpeg for missing, failing and set-aside hardware
+  (`tests/transcode_plans.rs`). `LIBRARIAN_TEST_HW_ACCEL=nvenc|qsv|vaapi` runs the same checks on a real device:
+  detection selects it, segments start on the same IDR boundaries as software, and SSIM against the source. Run so
+  far on an RTX 4080 Laptop GPU under WSL2 with ffmpeg 4.4.2: NVENC selected, segment starts identical to
+  libx264's, SSIM 0.9996 (libx264 0.9958), 1.26 CPU-s against 3.56 for 18 s of 720p. On the same host VAAPI's render
+  node exists but cannot be opened and Quick Sync cannot start an MFX session; both are reported as failed probes
+  and never selected. Still to check on real Intel hosts (VAAPI, Quick Sync), on NVIDIA under native Linux and in
+  Docker (device permissions, `render` group), and with 10-bit/HDR sources through the 8-bit upload.
