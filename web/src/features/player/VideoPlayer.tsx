@@ -73,7 +73,7 @@ export function VideoPlayer({ item, onBack, onEnded, nextLabel, onNext, mini = f
   const audioPlaying = usePlayerState().transport.playing;
   const [video, setVideo] = useState<HTMLMediaElement | null>(null);
   const [selectedAudio, setSelectedAudio] = useState<number>();
-  const [paused, setPaused] = useState(false);
+  const [paused, setPaused] = useState(Boolean(item.startPaused));
   const [chromeAwake, setChromeAwake] = useState(true);
   const [castPosition, setCastPosition] = useState<number>();
   // Subtitles: a picture one burned in (a new stream), the timing offset, and the search dialog.
@@ -158,7 +158,7 @@ export function VideoPlayer({ item, onBack, onEnded, nextLabel, onNext, mini = f
     if (player.getState().caption !== wanted) player.setCaption(wanted);
   }, [tracks, caption]);
   const changeBurn = (id: string | undefined) => {
-    playIntent.current = element.current ? !element.current.paused : true;
+    if (!media.isTransitioning() && element.current) playIntent.current = !element.current.paused;
     if (id) controller.current?.setCaption(null);
     setBurned(id);
   };
@@ -308,6 +308,7 @@ export function VideoPlayer({ item, onBack, onEnded, nextLabel, onNext, mini = f
       }
       if (error instanceof DOMException && error.name === "NotAllowedError") {
         playIntent.current = false;
+        setPaused(true);
       }
     });
   }, [media.source, video]);
@@ -417,7 +418,8 @@ export function VideoPlayer({ item, onBack, onEnded, nextLabel, onNext, mini = f
     else if (event.key === "ArrowRight") move(controls[index + 1]);
   };
 
-  const showChrome = chromeAwake || paused || Boolean(media.error);
+  const preparing = media.preparing !== undefined && !media.error;
+  const showChrome = chromeAwake || paused || Boolean(media.error) || preparing;
   const failed = audioRows.error || subtitleRows.error || chapterRows.error;
 
   return (
@@ -486,7 +488,7 @@ export function VideoPlayer({ item, onBack, onEnded, nextLabel, onNext, mini = f
                 <Menu.Trigger render={<Button variant="ghost" size="sm" shape="circle" icon={<IconVolume />} aria-label="Audio track" tooltip="Audio track" />} />
                 <Menu.Popup side="top" align="end">
                   <Menu.RadioGroup aria-label="Audio track" value={currentAudio} onValueChange={(value) => {
-                    playIntent.current = element.current ? !element.current.paused : true;
+                    if (!media.isTransitioning() && element.current) playIntent.current = !element.current.paused;
                     setSelectedAudio(Number(value));
                   }}>
                     {audioRows.rows.map((row) => <Menu.RadioItem closeOnClick key={row.streamIndex} value={row.streamIndex}>{row.title || row.language || `Audio ${row.streamIndex}`}</Menu.RadioItem>)}
@@ -503,7 +505,7 @@ export function VideoPlayer({ item, onBack, onEnded, nextLabel, onNext, mini = f
         <div className="min-w-0 flex-1">
           <p className="truncate text-title-md text-white text-shadow-hero">{item.title}</p>
           {item.subtitle ? <p className="truncate text-label text-white/70">{item.subtitle}</p> : null}
-          {media.error || failed ? <p role="status" className="truncate text-label-sm text-white/80">{media.error ?? "Some playback options could not be loaded."}</p> : null}
+          {media.error || failed ? <p role="status" className="truncate text-label-sm text-white/80">{media.error ?? "Some playback options could not be loaded."}</p> : preparing ? <p role="status" className="truncate text-label-sm text-white/80">Preparing this part of the file… {formatClock(media.preparing ?? 0)} ready so far</p> : null}
         </div>
       </div>
       ) : null}

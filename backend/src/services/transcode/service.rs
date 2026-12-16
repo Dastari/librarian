@@ -301,11 +301,30 @@ impl TranscodeService {
         kind: TranscodeKind,
         audio_stream: Option<i32>,
     ) -> Result<PathBuf> {
+        self.get_or_start_packaged(media_file_id, input_path, kind, audio_stream, None)
+            .await
+    }
+
+    /// [`Self::get_or_start_session_with_audio`], optionally with a picture subtitle burned
+    /// in: a file of unknown length is encoded start to finish with it (Q161).
+    pub async fn get_or_start_packaged(
+        &self,
+        media_file_id: &str,
+        input_path: &Path,
+        kind: TranscodeKind,
+        audio_stream: Option<i32>,
+        burn: Option<&ffmpeg::BurnIn>,
+    ) -> Result<PathBuf> {
         anyhow::ensure!(
             audio_stream.is_none_or(|index| index >= 0),
             "negative audio stream index"
         );
-        let key = SessionKey::new(media_file_id, kind, audio_stream);
+        anyhow::ensure!(
+            burn.is_none() || kind == TranscodeKind::Transcode,
+            "a burned-in subtitle needs a full re-encode"
+        );
+        let key = SessionKey::new(media_file_id, kind, audio_stream)
+            .with_burn(burn.map(ffmpeg::BurnIn::key));
         let start_lock = self.start_lock(&key).await;
         let _start = start_lock.lock().await;
         if let Some(dir) = self.sessions.touch_variant(&key).await {
@@ -319,14 +338,25 @@ impl TranscodeService {
             .await
             .with_context(|| format!("failed to create HLS output dir {}", output_dir.display()))?;
 
-        let child = match ffmpeg::spawn_hls_with_audio(
-            &self.config.ffmpeg_path,
-            input_path,
-            &output_dir,
-            &session_id,
-            kind,
-            audio_stream,
-        ) {
+        let spawned = match burn {
+            Some(burn) => ffmpeg::spawn_packaged_burn(
+                &self.config.ffmpeg_path,
+                input_path,
+                &output_dir,
+                &session_id,
+                audio_stream,
+                burn,
+            ),
+            None => ffmpeg::spawn_hls_with_audio(
+                &self.config.ffmpeg_path,
+                input_path,
+                &output_dir,
+                &session_id,
+                kind,
+                audio_stream,
+            ),
+        };
+        let child = match spawned {
             Ok(child) => child,
             Err(error) => {
                 let _ = tokio::fs::remove_dir_all(&output_dir).await;
@@ -341,6 +371,7 @@ impl TranscodeService {
             session_id = %session_id,
             kind = ?kind,
             audio_stream = ?audio_stream,
+            burn = ?key.burn,
             output_dir = %output_dir.display(),
             "Transcode: started HLS session"
         );
@@ -354,6 +385,7 @@ impl TranscodeService {
             Some(slot),
         );
         session.audio_stream = audio_stream;
+        session.burn = key.burn.clone();
         self.sessions.insert(session).await;
         Ok(output_dir)
     }
@@ -566,7 +598,30 @@ impl TranscodeService {
         audio_stream: Option<i32>,
         timeout: Duration,
     ) -> Result<Option<PathBuf>> {
-        let key = SessionKey::new(media_file_id, kind, audio_stream);
+        self.wait_for_packaged_playlist_with_burn(
+            media_file_id,
+            input_path,
+            kind,
+            audio_stream,
+            None,
+            timeout,
+        )
+        .await
+    }
+
+    /// [`Self::wait_for_packaged_playlist`] for a variant that may have a subtitle burned in.
+    /// Such a variant is already a full software re-encode, so it has no fallback.
+    pub async fn wait_for_packaged_playlist_with_burn(
+        &self,
+        media_file_id: &str,
+        input_path: &Path,
+        kind: TranscodeKind,
+        audio_stream: Option<i32>,
+        burn: Option<&ffmpeg::BurnIn>,
+        timeout: Duration,
+    ) -> Result<Option<PathBuf>> {
+        let key = SessionKey::new(media_file_id, kind, audio_stream)
+            .with_burn(burn.map(ffmpeg::BurnIn::key));
         let started = tokio::time::Instant::now();
         loop {
             let state = self
@@ -585,7 +640,9 @@ impl TranscodeService {
             }
             match state.run {
                 RunState::Failed if !state.fallback_used => {
-                    let Some(fallback) = ffmpeg::packaged_fallback(kind) else {
+                    let Some(fallback) =
+                        ffmpeg::packaged_fallback(kind).filter(|_| key.burn.is_none())
+                    else {
                         anyhow::bail!(
                             "ffmpeg failed before writing the HLS {} playlist for media file {media_file_id}",
                             kind.as_str()
@@ -681,6 +738,24 @@ impl TranscodeService {
         self.sessions
             .touch_variant(&SessionKey::new(media_file_id, kind, audio_stream))
             .await
+    }
+
+    /// The state of a packaged variant's run, after bumping its `last_accessed` like
+    /// [`Self::touch_session_with_audio`]: where its output is and whether `ffmpeg` is still
+    /// writing it. `None` if no such session is open. The segment route uses it to tell a
+    /// segment still to come from one that never will (Q161).
+    pub async fn packaged_progress(
+        &self,
+        media_file_id: &str,
+        kind: TranscodeKind,
+        audio_stream: Option<i32>,
+        burn: Option<&ffmpeg::BurnIn>,
+    ) -> Option<(PathBuf, RunState)> {
+        let key = SessionKey::new(media_file_id, kind, audio_stream)
+            .with_burn(burn.map(ffmpeg::BurnIn::key));
+        let dir = self.sessions.touch_variant(&key).await?;
+        let state = self.sessions.run_state(&key).await?;
+        Some((dir, state))
     }
 
     /// Convert a previously authorized, canonical subtitle source to WebVTT.

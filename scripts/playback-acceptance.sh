@@ -305,6 +305,9 @@ try:
     wrapper = run / "bin/ffmpeg"
     wrapper.write_text("#!/usr/bin/env bash\nset -euo pipefail\n"
         + f"printf '%s\\n' \"$BASHPID\" > {shlex.quote(str(group / 'cgroup.procs'))}\n"
+        + "case \" $* \" in\n"
+        + f"  *\"/media/movies/slow-\"*) exec {shlex.quote(tools['ffmpeg'])} -re \"$@\";;\n"
+        + "esac\n"
         + f"exec {shlex.quote(tools['ffmpeg'])} \"$@\"\n")
     wrapper.chmod(0o700)
     build_env = dict(os.environ, SQLX_OFFLINE="true")

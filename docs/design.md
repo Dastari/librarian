@@ -308,7 +308,7 @@ The system must optimize for these real user expectations:
   language prepares an independent HLS variant and preserves the current position and pause state.
   Embedded, sidecar and downloaded text subtitles are delivered as authorized WebVTT with an
   optional timing offset; picture subtitles (PGS, VobSub) are burned into an on-demand transcode
-  (Q118–Q120). Lyrics: Q121.
+  (Q118–Q120, Q161). Lyrics: Q121.
 - **Resume**: checkpoints are personal and tied to the media file. Playback sessions retain the
   actual episode or audiobook parent identity; switching sources must not copy another file's position.
 - **Receiver access**: Cast grants bind the issuing login session, media owner and receiver
@@ -2277,8 +2277,8 @@ language, its flags and where it came from ("English · SDH · Downloaded"). SDH
   frame with libx264, so an overlay adds little cost: `burnSubtitle=<subtitle id>` on `/info`, the playlist and the
   segments makes the variant an on-demand transcode, with `-filter_complex [0:v:0][0:<index>]overlay=eof_action=pass`. A
   local VobSub sidecar is added as a second, equally seeked input (`[1:s:0]`). The burn-in is part of the session key, so
-  it is its own variant, and seeking and resuming work as with any other transcode. Limits: only for files with a known
-  length (others answer 422). Not for casting (a receiver plays what its session chose). Not for a VobSub sidecar on a
+  it is its own variant, and seeking and resuming work as with any other transcode. A file with no known length is
+  encoded start to finish with the subtitle instead (Q161). Not for casting (a receiver plays what its session chose). Not for a VobSub sidecar on a
   share, because ffmpeg opens its `.sub` by name next to the `.idx`, which a loopback URL cannot provide. Embedded picture
   streams on a share do work. The player lists picture subtitles under "Burned into the picture", and choosing one
   restarts the stream from the same position.
@@ -3394,3 +3394,27 @@ instead of waiting for a segment that will never be written again. Stopping proc
 (replace, evict, reap) also happen after the lock is released. Verified by
 `tests/transcode_resources.rs::segment_scans_do_not_stall_other_sessions` (40 000 segments, other sessions' request
 latency measured during the scans).
+
+### Q161: How are picture subtitles burned in without a known length, and what does a player see while a packaged segment is still on its way?
+**Answer:** Both stay bounded and never refuse playback for want of a length probe.
+- **Unknown length:** a file whose catalogue duration is missing or zero cannot be listed up front, so a burned-in
+  variant is encoded start to finish (one software `libx264` run with the same overlay) into a growing event playlist
+  in its own session, keyed by the subtitle. `#EXT-X-ENDLIST` is written when ffmpeg reaches the end of the file;
+  until then the player can seek within what has been written. The run holds one transcode slot like any other, is
+  never preempted (it cannot resume mid-file), has no fallback (it is already a full re-encode) and is stopped with
+  its session. `/info` no longer answers 422 for it.
+- **Seeking into a subtitle:** an on-demand run started mid-file reads the picture subtitle from up to 10 s before
+  its first segment (a second input for an embedded stream, an earlier seek for a VobSub sidecar) and shifts it back
+  onto the picture, so a subtitle already on screen at the seek point is drawn instead of waiting for the next one.
+  A subtitle that began more than 10 s before the seek point is still missed until the next one. The cost is reading
+  the source twice for a burn-in run that starts mid-file; a run from the start reads it once.
+- **Packaged segments still to come:** a packaged (remux, audio-only conversion, unknown-length burn-in) segment is
+  served once it is complete: listed in the playlist, or on disk after the run ended (ffmpeg writes these segments in
+  place, so a file that merely exists may be partial). A request waits up to 15 s, polling the playlist and one stat.
+  If the run is still going it then answers `503` with `Retry-After: 2`; if the run ended without it, or the session
+  is gone, it answers `404` at once, so a player never retries for a segment that will not come. Retries join the
+  same run: none starts or duplicates `ffmpeg` work, and a client that goes away simply drops its wait.
+- **Players:** hls.js and native HLS ask only for segments the growing playlist lists. A resume beyond what has been
+  packaged waits on playlist reloads at the saved position (not the live edge) and keeps the pause state; it does
+  not depend on segment retries. Verified over HTTP by `tests/burn_in_playback.rs` and in Chromium by the
+  playback acceptance run (`docs/playback-acceptance.md`, playback matrix).
