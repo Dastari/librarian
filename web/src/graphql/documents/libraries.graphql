@@ -207,8 +207,8 @@ mutation RetryScanIssue($issueId: String!) {
   }
 }
 
-mutation TrashDuplicateScanIssue($issueId: String!, $keep: String) {
-  trashDuplicateScanIssue(issueId: $issueId, keep: $keep) {
+mutation TrashDuplicateScanIssue($issueId: String!, $keep: String, $verification: String) {
+  trashDuplicateScanIssue(issueId: $issueId, keep: $keep, verification: $verification) {
     success
     message
     oldPath
@@ -216,8 +216,8 @@ mutation TrashDuplicateScanIssue($issueId: String!, $keep: String) {
   }
 }
 
-mutation SettleDuplicateScanIssues($libraryId: String!) {
-  settleDuplicateScanIssues(libraryId: $libraryId) {
+mutation SettleDuplicateScanIssues($libraryId: String!, $verification: String) {
+  settleDuplicateScanIssues(libraryId: $libraryId, verification: $verification) {
     success
     queued
     message

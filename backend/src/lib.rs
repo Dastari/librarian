@@ -578,7 +578,13 @@ async fn run_maintenance_command(
             crate::services::database::bootstrap_schema(database.pool()).await?;
             println!("Applied pending additive schema changes.");
         }
-        Some(_) if matches!(command, MaintenanceCommand::RepairDuplicateTorrents { .. }) => {
+        Some(_)
+            if matches!(
+                command,
+                MaintenanceCommand::RepairDuplicateTorrents { .. }
+                    | MaintenanceCommand::RecoverAdmin { .. }
+            ) =>
+        {
             anyhow::bail!(
                 "A non-additive schema plan is pending; review it with `librarian schema plan` \
                  and apply it before repairing"
@@ -610,6 +616,28 @@ async fn run_maintenance_command(
                 "Verified full backup {} in {}.",
                 summary.snapshot_id, config.backup_path
             );
+        }
+        MaintenanceCommand::RecoverAdmin { account } => {
+            // The reset link is signed with the server's own key, so it works once the
+            // server is started again.
+            let auth_config = crate::services::auth::AuthConfig::from_env()?;
+            let recovery = crate::services::auth::recover_administrator(
+                database.pool(),
+                &auth_config,
+                &account,
+            )
+            .await?;
+            println!(
+                "'{}' is now an active administrator; two-factor sign-in is off and every \
+                 session was signed out.",
+                recovery.username
+            );
+            println!(
+                "Start the server, then open this one-time link on it before {} to choose a new password:",
+                crate::services::auth::format_rfc3339(recovery.expires_at)
+            );
+            println!("  {}", recovery.reset_path);
+            println!("Do not share or store this link; it is not written to any log.");
         }
         MaintenanceCommand::RepairDuplicateTorrents { apply } => {
             let report = crate::repair::repair_duplicate_torrents(database.pool(), apply).await?;

@@ -398,8 +398,8 @@ mutation AnalyzeMediaFile($mediaFileId: String!, $path: String!) {
   }
 }
 
-mutation DeleteMediaFileFromDisk($mediaFileId: String!) {
-  deleteMediaFileFromDisk(mediaFileId: $mediaFileId) {
+mutation DeleteMediaFileFromDisk($mediaFileId: String!, $verification: String) {
+  deleteMediaFileFromDisk(mediaFileId: $mediaFileId, verification: $verification) {
     success
     reason
   }

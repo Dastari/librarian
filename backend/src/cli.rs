@@ -49,6 +49,9 @@ pub enum MaintenanceCommand {
     BackupCreate,
     /// Merge torrent rows that share an info hash; a dry run unless `apply`.
     RepairDuplicateTorrents { apply: bool },
+    /// Operator account recovery: make the named account an active administrator, turn its
+    /// two-factor sign-in off and print a one-time reset link path.
+    RecoverAdmin { account: String },
 }
 
 #[derive(Debug, Default)]
@@ -85,6 +88,30 @@ impl CliOptions {
                     if let Some(value) = arg.split_once('=').map(|(_, v)| v) {
                         options.run_mode_override = RunMode::from_arg(value);
                     }
+                }
+                "accounts" => {
+                    if args.next().as_deref() != Some("recover-admin") {
+                        anyhow::bail!(
+                            "Expected `accounts recover-admin --account <NAME_OR_EMAIL>`"
+                        );
+                    }
+                    let mut account = None;
+                    while let Some(flag) = args.next() {
+                        match flag.as_str() {
+                            "--account" => {
+                                account = Some(args.next().context("Missing value for --account")?)
+                            }
+                            _ if flag.starts_with("--account=") => {
+                                account = flag.split_once('=').map(|(_, value)| value.to_string())
+                            }
+                            _ => anyhow::bail!("Unknown accounts recover-admin argument `{flag}`"),
+                        }
+                    }
+                    let account = account
+                        .map(|value| value.trim().to_string())
+                        .filter(|value| !value.is_empty())
+                        .context("accounts recover-admin requires --account")?;
+                    options.maintenance = Some(MaintenanceCommand::RecoverAdmin { account });
                 }
                 "repair" => {
                     if args.next().as_deref() != Some("duplicate-torrents") {
@@ -400,6 +427,27 @@ mod tests {
             parse(&["repair", "duplicate-torrents", "--apply"])?.maintenance,
             Some(MaintenanceCommand::RepairDuplicateTorrents { apply: true })
         );
+        assert_eq!(
+            parse(&[
+                "accounts",
+                "recover-admin",
+                "--account",
+                "owner@example.test"
+            ])?
+            .maintenance,
+            Some(MaintenanceCommand::RecoverAdmin {
+                account: "owner@example.test".into()
+            })
+        );
+        assert_eq!(
+            parse(&["accounts", "recover-admin", "--account=owner"])?.maintenance,
+            Some(MaintenanceCommand::RecoverAdmin {
+                account: "owner".into()
+            })
+        );
+        assert!(parse(&["accounts", "recover-admin"]).is_err());
+        assert!(parse(&["accounts", "recover-admin", "--account", " "]).is_err());
+        assert!(parse(&["accounts", "reset"]).is_err());
         assert!(parse(&["backup", "create", "--now"]).is_err());
         assert!(parse(&["repair", "torrents"]).is_err());
         assert!(parse(&["repair", "duplicate-torrents", "--yes"]).is_err());

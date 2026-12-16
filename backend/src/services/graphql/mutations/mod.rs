@@ -12,6 +12,7 @@ pub mod filesystem;
 pub mod library_scan;
 pub mod network_servers;
 pub mod notifications;
+pub mod protected_actions;
 pub mod quality;
 pub mod recommendations;
 pub mod server_update;
@@ -29,6 +30,7 @@ pub use filesystem::FilesystemMutations;
 pub use library_scan::LibraryScanMutations;
 pub use network_servers::{ServerConnectionMutations, ServerConnectionQueries};
 pub use notifications::NotificationFeedMutations;
+pub use protected_actions::ProtectedActionMutations;
 pub use quality::QualityMutations;
 pub use recommendations::RecommendationMutations;
 pub use server_update::{ServerUpdateMutations, ServerUpdateQueries};
@@ -42,6 +44,8 @@ pub mod maintenance;
 mod media_file_authorization_tests;
 #[cfg(test)]
 mod notification_tests;
+#[cfg(test)]
+mod protected_action_tests;
 pub use maintenance::MaintenanceMutations;
 
 /// The media file, if the caller may reach it through the generated row policy. Hand-written

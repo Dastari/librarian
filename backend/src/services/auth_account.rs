@@ -105,21 +105,14 @@ fn needs_second_step(user: &User) -> Option<ChallengeStage> {
 impl AuthService {
     async fn find_user(&self, principal: &str) -> Result<Option<User>> {
         let db = self.db().await?;
-        let principal = principal.trim();
         let users = super::LibrarianAuthStore::new(db)
-            .users()
+            .users_by_principal(principal)
             .await
             .map_err(|error| anyhow!(error.to_string()))?;
-        Ok(users.into_iter().find(|user| {
-            user.username.eq_ignore_ascii_case(principal)
-                || user
-                    .email
-                    .as_deref()
-                    .is_some_and(|email| email.eq_ignore_ascii_case(principal))
-        }))
+        Ok(users.into_iter().next())
     }
 
-    async fn current_user(&self, user_id: &str) -> Result<User> {
+    pub(super) async fn current_user(&self, user_id: &str) -> Result<User> {
         let db = self.db().await?;
         User::get(db.pool(), &user_id.to_string())
             .await?
@@ -157,7 +150,7 @@ impl AuthService {
         }
     }
 
-    async fn hash_new_password(&self, password: &str) -> Result<String> {
+    pub(super) async fn hash_new_password(&self, password: &str) -> Result<String> {
         security::check_new_password(password).map_err(|message| anyhow!(message))?;
         let inner = self.inner().await?;
         let password = password.to_string();
@@ -263,7 +256,7 @@ impl AuthService {
     }
 
     /// Spend one recovery code. Serialised, so the same code can't be spent twice at once.
-    async fn spend_recovery_code(&self, user_id: &str, code: &str) -> Result<bool> {
+    pub(super) async fn spend_recovery_code(&self, user_id: &str, code: &str) -> Result<bool> {
         let _guard = self.recovery_lock.lock().await;
         let user = self.current_user(user_id).await?;
         let Some(left) =
@@ -285,7 +278,7 @@ impl AuthService {
         info!(
             user = %user.username,
             remaining = left.len(),
-            "'{}' signed in with a recovery code ({} left)",
+            "'{}' used a recovery code ({} left)",
             user.username,
             left.len()
         );
@@ -293,7 +286,12 @@ impl AuthService {
     }
 
     /// A TOTP code (replay-safe, with agql-auth's own abuse limits) against an encrypted secret.
-    async fn totp_matches(&self, user_id: &str, encrypted: &str, code: &str) -> Result<bool> {
+    pub(super) async fn totp_matches(
+        &self,
+        user_id: &str,
+        encrypted: &str,
+        code: &str,
+    ) -> Result<bool> {
         let secret = self
             .encryption()
             .await?
@@ -544,8 +542,10 @@ impl AuthService {
         Ok((admin, target))
     }
 
-    /// Create an invite token as an administrator. Only the SHA-256 hash is persisted; the
-    /// raw token is returned once so the caller can share `/register?invite=…`.
+    /// Create an invite token as an administrator. Only the SHA-256 hash of its secret is
+    /// persisted; the raw token (`<invite id>.<secret>`) is returned once so the caller can
+    /// share `/register?invite=…`. Invites follow the reset links' lifecycle by default: one
+    /// use and a bounded life ([`security::DEFAULT_INVITE_TTL_DAYS`]).
     pub async fn admin_create_invite(
         &self,
         admin_id: &str,
@@ -556,34 +556,29 @@ impl AuthService {
         let admin = self.require_admin_user(admin_id).await?;
         let parsed_role =
             Role::parse(role.trim()).ok_or_else(|| anyhow!("Role must be 'member' or 'admin'"))?;
-        if let Some(uses) = max_uses {
-            if !(1..=100).contains(&uses) {
-                return Err(anyhow!("Maximum uses must be between 1 and 100"));
-            }
+        let max_uses = max_uses.unwrap_or(1);
+        if !(1..=100).contains(&max_uses) {
+            return Err(anyhow!("Maximum uses must be between 1 and 100"));
         }
-        let expires_at = match expires_in_days {
-            Some(days) => {
-                if !(1..=365).contains(&days) {
-                    return Err(anyhow!("Expiry must be between 1 and 365 days"));
-                }
-                Some(format_time(
-                    OffsetDateTime::now_utc() + Duration::days(i64::from(days)),
-                ))
-            }
-            None => None,
-        };
-        let raw_token = security::generate_invite_token();
+        let days = expires_in_days.unwrap_or(security::DEFAULT_INVITE_TTL_DAYS);
+        if !(1..=365).contains(&days) {
+            return Err(anyhow!("Expiry must be between 1 and 365 days"));
+        }
+        let expires_at = Some(format_time(
+            OffsetDateTime::now_utc() + Duration::days(i64::from(days)),
+        ));
+        let secret = security::generate_invite_token();
         let db = self.db().await?;
         let invite = InviteToken::insert(
             &db,
             CreateInviteTokenInput {
-                token: security::hash_invite_token(&raw_token),
+                token: security::hash_invite_secret(&secret),
                 created_by: admin.id.clone(),
                 library_ids: Vec::new(),
                 role: parsed_role.as_str().to_string(),
                 access_level: "full".to_string(),
                 expires_at: expires_at.clone(),
-                max_uses,
+                max_uses: Some(max_uses),
                 use_count: 0,
                 apply_restrictions: false,
                 restrictions_template: None,
@@ -600,8 +595,8 @@ impl AuthService {
             admin.username
         );
         Ok(CreatedInvite {
+            token: security::compose_invite_token(&invite.id, &secret),
             invite_id: invite.id,
-            token: raw_token,
             expires_at: invite.expires_at,
         })
     }
@@ -660,19 +655,7 @@ impl AuthService {
     ) -> Result<(String, OffsetDateTime)> {
         let (admin, target) = self.admin_and_target(admin_id, user_id).await?;
         let db = self.db().await?;
-        let earlier = PasswordResetToken::query(db.pool())
-            .filter(PasswordResetTokenWhereInput {
-                user_id: Some(graphql_orm::graphql::filters::StringFilter {
-                    eq: Some(target.id.clone()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })
-            .fetch_all()
-            .await?;
-        for row in earlier {
-            PasswordResetToken::delete_by_id(&db, &row.id).await?;
-        }
+        self.remove_reset_links(&db, &target.id).await?;
         let store = ResetLinkStore {
             db,
             created_by: Some(admin.id.clone()),
@@ -698,10 +681,13 @@ impl AuthService {
     }
 
     /// Use a reset link: it works once, before it expires, for an account that is still
-    /// active. Sessions are revoked by the User update hook; the person then signs in as usual,
+    /// active. The new password is checked and hashed before the link is spent, so a rejected
+    /// password never burns it; the link is then consumed by one conditional update, so of two
+    /// simultaneous uses exactly one succeeds. Every other outstanding link for the account is
+    /// removed. Sessions are revoked by the User update hook; the person then signs in as usual,
     /// with two-factor sign-in when they have it.
     pub async fn reset_password_with_link(&self, token: &str, new_password: &str) -> Result<()> {
-        security::check_new_password(new_password).map_err(|message| anyhow!(message))?;
+        let hash = self.hash_new_password(new_password).await?;
         let db = self.db().await?;
         let store = ResetLinkStore {
             db: db.clone(),
@@ -718,7 +704,6 @@ impl AuthService {
             .await
             .map_err(|error| anyhow!(error.to_string()))?;
         let user = self.current_user(&verified.user_id).await?;
-        let hash = self.hash_new_password(new_password).await?;
         let user = self
             .update_user(
                 &user.id,
@@ -730,7 +715,26 @@ impl AuthService {
                 },
             )
             .await?;
+        self.remove_reset_links(&db, &user.id).await?;
         info!(user = %user.username, "'{}' set a new password with a reset link", label(&user));
+        Ok(())
+    }
+
+    /// Delete every reset link row for an account (used and unused).
+    async fn remove_reset_links(&self, db: &crate::db::Database, user_id: &str) -> Result<()> {
+        let rows = PasswordResetToken::query(db.pool())
+            .filter(PasswordResetTokenWhereInput {
+                user_id: Some(graphql_orm::graphql::filters::StringFilter {
+                    eq: Some(user_id.to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .fetch_all()
+            .await?;
+        for row in rows {
+            PasswordResetToken::delete_by_id(db, &row.id).await?;
+        }
         Ok(())
     }
 }

@@ -3588,3 +3588,85 @@ Issues #67–#69; operator guide in [`backup-and-recovery.md`](backup-and-recove
 - **Catalogue on outages.** A full walk that finds nothing in a library with records keeps every
   record for local libraries too (a dropped NAS mount leaves an empty mount point) and records
   `LIBRARY_ROOT_EMPTY`; shares already behaved so.
+
+### Q157: How does first setup stay one-time, and how are accounts recovered and looked up at scale?
+
+Issues #61–#63 (account hardening).
+
+- **First setup happens once.** Creating the first administrator also writes the `AppSetting`
+  `auth.setup_completed_at`, in the same serialised (`StateMachine`) transaction that inserts the account. Setup is
+  open only while there is neither that marker nor any account. Disabling, demoting or deleting every administrator
+  never re-opens public registration; two first registrations racing each other leave one administrator and one
+  "invite required" error. Upgraded installs with accounts but no marker are treated as set up and get the marker
+  backfilled at startup. When no active administrator exists the server logs a warning that names the recovery
+  command.
+- **Operator recovery** is offline and needs the server's shell and signing secret: stop the server and run
+  `librarian accounts recover-admin --account <username-or-email>`. It makes that one account an active
+  administrator, turns its two-factor sign-in off, ends its sessions (the User update hook), records setup as
+  complete and prints a one-time `/reset-password?token=…` path (24 hours, single use, never logged). An unknown or
+  ambiguous name is refused.
+- **Invites** (`createInviteLink`) follow the reset links' rules: one use and seven days unless the administrator
+  says otherwise (at most 100 uses and 365 days). The token handed out is `<invite id>.<secret>`; only
+  `sha256:` of the secret is stored, and redemption is one primary-key read and a constant-time comparison. Older
+  tokens without the id are compared only against active, unexpired invites. Redemption is a conditional update on
+  the validated `useCount` and `isActive` inside the registration transaction, so simultaneous uses of a one-use
+  invite admit one account. Deleting an invite (Settings › Users › Revoke) or clearing `isActive` stops it at once.
+- **Reset links** check and hash the new password before the link is spent (a rejected password does not burn it);
+  of simultaneous uses exactly one succeeds, and a successful reset deletes every link row for the account.
+- **Bounded lookups.** Sign-in names are looked up with an indexed exact match on `users.username`/`users.email`
+  (as typed and lower case), then, only when that misses, one bounded case-insensitive match for rows stored in mixed
+  case; at most eight rows are read. Refresh tokens are found by an indexed `token_hash` filter that only the trusted
+  credential store uses (the field stays private). Both are additive indexes.
+- **Login throttling is bounded.** The per-name limiter keeps at most `max_attempts` timestamps per name and 10,000
+  names; idle names are swept every window, and when full the longest-idle name that is *not* blocked is evicted
+  first, so a flood of made-up names cannot reset the throttle on an account under attack.
+
+### Q158: Which media actions need recent two-factor proof, and how is it checked?
+
+Issue #65. Deleting a file from disk (`deleteMediaFileFromDisk`), moving a duplicate to the library's recoverable
+trash (`trashDuplicateScanIssue`) and settling every duplicate in a library (`settleDuplicateScanIssues`) need an
+administrator **and** a fresh code from that administrator's authenticator app, or one recovery code. The server
+enforces it; the client only collects it.
+
+- **Challenge.** `beginProtectedAction { action, targetIds }` checks each target (the file is reachable through the
+  row policy, the issue is an open duplicate, the library exists and has open duplicates), counts what the action
+  affects (the targets, or the library's open duplicates) and returns an opaque challenge token for five minutes. It
+  is bound to the account and the session (`session_id` of the access token). At most 100 targets; a library-wide
+  action names exactly one library. An administrator without two-factor sign-in is told to turn it on (Profile ›
+  Security); there is no password fallback.
+- **Proof.** `confirmProtectedAction { challengeToken, code, confirmAffectedCount }` needs the affected count typed
+  back (the explicit bulk confirmation) and a code: TOTP through `agql-auth`'s replay store (a code used to sign in
+  can't verify too) or one recovery code. Five wrong codes drop the challenge; each also counts against the account
+  in the login rate limiter. A right code swaps the challenge for a different one-time token, `verification`, valid
+  for five minutes.
+- **Use.** The protected mutation takes `verification`. It is accepted only from the same account and session, for
+  the same action, for each named target once; replaying it, using it for another target or action, or after expiry,
+  cancellation, sign-out, a password change, deactivation or demotion is refused with `VERIFICATION_REQUIRED` before
+  anything happens. Use from another session voids the proof (its token has leaked). The mutation checks its target
+  again first (row policy for files, still-open for duplicate issues); settling refuses when more duplicates are open
+  than were confirmed.
+- **Cancellation and recovery.** `cancelProtectedAction { token }` ends a challenge or an unused proof of this session.
+  A lost authenticator is handled by recovery codes; with neither, another administrator's `resetUserTwoFactor` or the
+  offline `librarian accounts recover-admin` (Q157), then enrolling again.
+- **Audit.** Each request, verification (with method), wrong code, cancellation, application and refusal is logged
+  with the account, session id, action and target ids (at most ten listed), never a token or code. They reach the
+  persisted app log like any other entry.
+- **Trash.** Duplicates still go to the library's `.librarian-trash`, from where they can be restored; deleting from
+  disk is the one irreversible action and says so in the dialog.
+- **Client.** `requestVerification()` opens the one `ProtectedActionDialogHost` in the shell, which replaces the
+  actions' earlier confirmation dialogs: one dialog says what happens, asks for the count when several items are
+  affected, and takes a code or recovery code. A bulk selection verifies once and spends one target per row.
+- **Turning on unattended settling.** A library's `autoResolveDuplicates` makes every later scan settle its
+  duplicates without asking, so *newly turning it on* is protected too. Generic library writes (`createLibrary`,
+  `updateLibrary`, `updateLibraries`) may keep the stored value or turn it off, but a write that would turn it on is
+  refused with `VERIFICATION_REQUIRED` for everyone, administrators included (field policy `library.auto_resolve`,
+  checked against the stored row; it fails closed). Turning it on is
+  `enableLibraryAutoResolveDuplicates(libraryId, verification)` with a proof for `ENABLE_AUTO_RESOLVE_DUPLICATES`
+  on that one library. Its explicit review is the count typed back: the open duplicates the next scan would settle,
+  zero included (the dialog always asks for it), and apply refuses if more open duplicates appeared than were
+  confirmed. Already on, it returns the library and spends nothing. The settings dialog saves the other settings
+  first, with the setting as it was, then asks for the verification.
+- **Not covered.** Challenges and proofs are process-local, so a restart asks people to verify again. The settling a
+  scan then does for a library that opted in is a server job, not a person's action, and is unchanged; turning it off
+  needs no proof. Trusted service writes go through the repository, which the field policy does not gate. Explorer
+  stays read-only: it gets no move, rename or delete operations until those are separately approved.

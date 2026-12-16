@@ -61,10 +61,66 @@ impl EntityPolicy for AppEntityPolicy {
     }
 }
 
+/// Field policy of `Library.autoResolveDuplicates`; see [`AppFieldPolicy::auto_resolve_write`].
+pub(crate) const AUTO_RESOLVE_POLICY: &str = "library.auto_resolve";
+
 #[derive(Debug, Default)]
 pub struct AppFieldPolicy;
 
 impl AppFieldPolicy {
+    /// `Library.autoResolveDuplicates` through generic GraphQL writes (create, update, bulk
+    /// update): anyone who may edit the library may keep its current setting or turn it off,
+    /// but newly turning it on is refused for everyone, administrators included. That takes
+    /// `enableLibraryAutoResolveDuplicates` with a recent two-factor verification, which writes
+    /// through the trusted repository. Fails closed on wrong scope, unexpected value types or
+    /// when the stored row can't be read.
+    fn auto_resolve_write(
+        user: Option<&AuthUser>,
+        entity_name: &str,
+        field_name: &str,
+        record: Option<&(dyn std::any::Any + Send + Sync)>,
+        value: Option<&(dyn std::any::Any + Send + Sync)>,
+    ) -> async_graphql::Result<bool> {
+        if entity_name != "Library" || field_name != "autoResolveDuplicates" {
+            return Err(AppEntityPolicy::deny(
+                "Invalid policy scope for library.auto_resolve",
+            ));
+        }
+        let Some(user) = user else {
+            return Ok(false);
+        };
+        if !user.is_admin() && !user.has_role(Role::Member) {
+            return Ok(false);
+        }
+        let enabling = match value {
+            Some(value) => {
+                if let Some(opt) = value.downcast_ref::<Option<bool>>() {
+                    *opt == Some(true)
+                } else if let Some(flag) = value.downcast_ref::<bool>() {
+                    *flag
+                } else {
+                    return Err(AppEntityPolicy::deny(
+                        "Invalid value for autoResolveDuplicates",
+                    ));
+                }
+            }
+            None => return Ok(false),
+        };
+        if !enabling {
+            return Ok(true);
+        }
+        let already_on = record
+            .and_then(|record| record.downcast_ref::<Library>())
+            .is_some_and(|library| library.auto_resolve_duplicates == Some(true));
+        if already_on {
+            return Ok(true);
+        }
+        Err(crate::services::graphql::error::public_error(
+            super::mutations::protected_actions::VERIFICATION_REQUIRED_CODE,
+            super::mutations::protected_actions::AUTO_RESOLVE_NEEDS_VERIFICATION,
+        ))
+    }
+
     fn string_value(value: Option<&(dyn std::any::Any + Send + Sync)>) -> Option<&str> {
         let value = value?;
         value
@@ -290,6 +346,15 @@ impl FieldPolicy for AppFieldPolicy {
                 )
                 .await;
             }
+            if policy_key == Some(AUTO_RESOLVE_POLICY) {
+                return Self::auto_resolve_write(
+                    ctx.data_opt::<AuthUser>(),
+                    entity_name,
+                    field_name,
+                    record,
+                    value,
+                );
+            }
             if policy_key == Some("owned.mutable-link") {
                 return Self::mutable_torrent_library(
                     ctx.data_opt::<AuthUser>(),
@@ -362,3 +427,59 @@ impl FieldPolicy for AppFieldPolicy {
 #[cfg(test)]
 #[path = "policy_mutable_link_tests.rs"]
 mod mutable_link_tests;
+
+#[cfg(test)]
+mod auto_resolve_policy_tests {
+    use super::*;
+
+    fn admin() -> AuthUser {
+        AuthUser::system_admin_for("admin-1")
+    }
+
+    #[test]
+    fn wrong_scope_and_untyped_values_fail_closed() {
+        let user = admin();
+        let enable_true = Some(true);
+        assert!(
+            AppFieldPolicy::auto_resolve_write(
+                Some(&user),
+                "Movie",
+                "autoResolveDuplicates",
+                None,
+                Some(&enable_true),
+            )
+            .is_err()
+        );
+        assert!(
+            AppFieldPolicy::auto_resolve_write(
+                Some(&user),
+                "Library",
+                "otherField",
+                None,
+                Some(&enable_true),
+            )
+            .is_err()
+        );
+        let wrong_type = "true".to_string();
+        assert!(
+            AppFieldPolicy::auto_resolve_write(
+                Some(&user),
+                "Library",
+                "autoResolveDuplicates",
+                None,
+                Some(&wrong_type),
+            )
+            .is_err()
+        );
+        assert!(
+            !AppFieldPolicy::auto_resolve_write(
+                Some(&user),
+                "Library",
+                "autoResolveDuplicates",
+                None,
+                None,
+            )
+            .unwrap()
+        );
+    }
+}

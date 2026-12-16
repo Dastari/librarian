@@ -1157,6 +1157,15 @@ type BackupSnapshotSummary {
 	manifestKey: String!
 }
 
+input BeginProtectedActionInput {
+	action: ProtectedActionKind!
+	"""
+	Media file ids, duplicate scan issue ids, or the one library id for `SETTLE_DUPLICATES`
+	or `ENABLE_AUTO_RESOLVE_DUPLICATES`. At most 100.
+	"""
+	targetIds: [String!]!
+}
+
 input BoolFilter {
 	eq: Boolean
 	ne: Boolean
@@ -1214,6 +1223,21 @@ Quick-access path shortcut.
 type BrowseQuickPath {
 	name: String!
 	path: String!
+}
+
+input CancelProtectedActionInput {
+	"""
+	A challenge token or a verification.
+	"""
+	token: String!
+}
+
+type CancelProtectedActionResult {
+	success: Boolean!
+	"""
+	Whether something was still open to cancel.
+	"""
+	cancelled: Boolean!
 }
 
 type CastActionResult {
@@ -1953,6 +1977,18 @@ input ConfigureNetworkPathInput {
 	mountPoint: String
 	persist: Boolean
 	attemptConnect: Boolean
+}
+
+input ConfirmProtectedActionInput {
+	challengeToken: String!
+	"""
+	A code from the authenticator app, or one recovery code.
+	"""
+	code: String!
+	"""
+	The `affectedCount` the challenge reported, typed back by the person.
+	"""
+	confirmAffectedCount: Int!
 }
 
 """
@@ -4900,6 +4936,9 @@ type Library {
 	"""
 	After each scan, settle byte-identical duplicates by moving the copy no title plays to the
 	library's recoverable trash. Pairs both played by titles are left for a person.
+	
+	Generic writes may keep it or turn it off; newly turning it on takes an administrator's
+	verification through `enableLibraryAutoResolveDuplicates` (design.md Q158).
 	"""
 	autoResolveDuplicates: Boolean
 	namingPattern: String!
@@ -6904,21 +6943,36 @@ type Mutation {
 	Settle every open duplicate in a library: keep the copy each pair's title plays and move the
 	other to the library's recoverable trash. Pairs both played by titles stay open.
 	"""
-	settleDuplicateScanIssues(libraryId: String!): ScanIssueActionResult!
+	settleDuplicateScanIssues(		libraryId: String!,
+		"""
+		From `confirmProtectedAction` for `SETTLE_DUPLICATES` on this library.
+		"""
+		verification: String
+	): ScanIssueActionResult!
 	trashDuplicateScanIssue(		issueId: String!,
 		"""
 		`keeper` (the default) keeps the copy the scan chose, `duplicate` keeps this issue's file, `best` keeps whichever a title plays.
 		"""
-		keep: String
+		keep: String,
+		"""
+		From `confirmProtectedAction` for `TRASH_DUPLICATE` naming this issue.
+		"""
+		verification: String
 	): TrashDuplicateResult!
 	matchMediaFile(input: MatchMediaFileInput!): MatchMediaFileResult!
 	organizeMediaFile(input: OrganizeMediaFileInput!): OrganizeMediaFileResult!
 	unmatchMediaFile(mediaFileId: String!): UnmatchMediaFileResult!
 	"""
 	Delete a media file from disk as well as from the library. It cannot be undone, so it
-	takes an administrator, whoever owns the library.
+	takes an administrator, whoever owns the library, and a recent two-factor verification
+	of that administrator's session (design.md Q158).
 	"""
-	deleteMediaFileFromDisk(mediaFileId: String!): DeleteMediaFileFromDiskResult!
+	deleteMediaFileFromDisk(		mediaFileId: String!,
+		"""
+		From `confirmProtectedAction` for `DELETE_MEDIA_FILE_FROM_DISK` naming this file.
+		"""
+		verification: String
+	): DeleteMediaFileFromDiskResult!
 	"""
 	Check a Jev key, the one given or the saved one, without saving anything.
 	"""
@@ -7199,6 +7253,33 @@ type Mutation {
 	Administrators: create an invite link to share yourself. The token is shown this once.
 	"""
 	createInviteLink(input: CreateInviteLinkInput!): InviteLinkResult!
+	"""
+	Start verifying a high-impact media action: deleting files from disk, moving duplicates to
+	the trash, or turning on unattended duplicate settling. Needs an administrator with
+	two-factor sign-in on.
+	"""
+	beginProtectedAction(input: BeginProtectedActionInput!): ProtectedActionChallengeResult!
+	"""
+	Finish verifying: a code and the affected count typed back. Returns the verification.
+	"""
+	confirmProtectedAction(input: ConfirmProtectedActionInput!): ProtectedActionProofResult!
+	"""
+	Turn on a library's unattended duplicate settling (`autoResolveDuplicates`): after each
+	scan, identical copies no title plays move to the library's trash. Newly turning it on
+	takes an administrator and a verification for `ENABLE_AUTO_RESOLVE_DUPLICATES` on this
+	library; generic library writes can only keep it as it is or turn it off. Already on:
+	returns the library and spends nothing.
+	"""
+	enableLibraryAutoResolveDuplicates(		libraryId: String!,
+		"""
+		From `confirmProtectedAction` for `ENABLE_AUTO_RESOLVE_DUPLICATES` on this library.
+		"""
+		verification: String
+	): Library!
+	"""
+	Cancel a challenge or an unused verification of this session.
+	"""
+	cancelProtectedAction(input: CancelProtectedActionInput!): CancelProtectedActionResult!
 	"""
 	Create a new #struct_name_str
 	Create one Library records
@@ -12033,6 +12114,61 @@ type ProcessSourceResult {
 	filesFailed: Int!
 	messages: [String!]!
 	error: String
+}
+
+type ProtectedActionChallengeResult {
+	success: Boolean!
+	error: String
+	"""
+	Pass to `confirmProtectedAction` or `cancelProtectedAction`; it is not a verification.
+	"""
+	challengeToken: String
+	action: ProtectedActionKind
+	targetCount: Int!
+	"""
+	How many items the action affects; type it back to confirm.
+	"""
+	affectedCount: Int!
+	"""
+	Whether what it does can be restored from the library's trash.
+	"""
+	recoverable: Boolean!
+	expiresIn: Int!
+}
+
+"""
+A high-impact media action that needs recent proof.
+"""
+enum ProtectedActionKind {
+	"""
+	`deleteMediaFileFromDisk`: one target per media file. Cannot be undone.
+	"""
+	DELETE_MEDIA_FILE_FROM_DISK
+	"""
+	`trashDuplicateScanIssue`: one target per duplicate scan issue. Recoverable.
+	"""
+	TRASH_DUPLICATE
+	"""
+	`settleDuplicateScanIssues`: one library; every open duplicate in it. Recoverable.
+	"""
+	SETTLE_DUPLICATES
+	"""
+	`enableLibraryAutoResolveDuplicates`: one library whose scans will then settle its
+	duplicates unattended. The affected count is the open duplicates the next scan would
+	settle, typed back as the explicit review. Recoverable.
+	"""
+	ENABLE_AUTO_RESOLVE_DUPLICATES
+}
+
+type ProtectedActionProofResult {
+	success: Boolean!
+	error: String
+	"""
+	Pass as `verification` to the protected mutation, once per target, from this session.
+	"""
+	verification: String
+	affectedCount: Int!
+	expiresIn: Int!
 }
 
 """

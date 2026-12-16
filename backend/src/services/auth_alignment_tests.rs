@@ -29,7 +29,7 @@ async fn fixture() -> (
 }
 
 #[tokio::test]
-async fn registration_never_infers_bootstrap_from_the_first_hundred_users() {
+async fn registration_never_infers_bootstrap_from_existing_users() {
     let temp = tempfile::tempdir().unwrap();
     let services = ServicesManager::builder()
         .add_service(DatabaseServiceConfig {
@@ -42,9 +42,10 @@ async fn registration_never_infers_bootstrap_from_the_first_hundred_users() {
         .unwrap();
     let auth = services.get_auth().await.unwrap();
     let db = services.get_database().await.unwrap().pool().clone();
-    // Legacy/unusable rows may precede the first real administrator. Put that
-    // administrator after a full transaction page; another signup must use its
-    // invite role rather than silently entering setup mode.
+    // Legacy/unusable rows with no usable administrator are an ambiguous install: setup
+    // stays closed (issue #61) rather than letting the next signup become an
+    // administrator. A real administrator after a full page is still found by name, and
+    // another signup uses its invite role.
     let mut tx = MutationContext::begin(&db, TransactionMode::StateMachine)
         .await
         .unwrap();
@@ -72,11 +73,42 @@ async fn registration_never_infers_bootstrap_from_the_first_hundred_users() {
         .unwrap();
     }
     tx.commit_and_emit().await.unwrap();
-    let admin = auth
+    assert!(!auth.needs_setup().await.unwrap());
+    let refused = auth
         .register(registration("zz-admin@example.test", None))
         .await
+        .unwrap_err();
+    assert_eq!(refused.to_string(), INVITE_TOKEN_REQUIRED_MESSAGE);
+    let password_hash = auth
+        .inner()
+        .await
+        .unwrap()
+        .hash_password("test-only-password")
         .unwrap();
-    assert!(!auth.needs_setup().await.unwrap());
+    let admin = User::insert(
+        &db,
+        CreateUserInput {
+            username: "zz-admin".into(),
+            email: Some("zz-admin@example.test".into()),
+            password_hash,
+            role: "admin".into(),
+            display_name: None,
+            avatar_url: None,
+            is_active: true,
+            last_login_at: None,
+            phone: None,
+            genre_interests: None,
+            must_change_password: false,
+            two_factor_enabled_at: None,
+            recovery_codes_remaining: 0,
+            password_changed_at: None,
+            totp_secret: None,
+            totp_pending_secret: None,
+            recovery_codes: None,
+        },
+    )
+    .await
+    .unwrap();
     let store = LibrarianAuthStore::new(db.clone());
     assert_eq!(store.users().await.unwrap().len(), 102);
     assert!(
@@ -90,7 +122,7 @@ async fn registration_never_infers_bootstrap_from_the_first_hundred_users() {
         &db,
         CreateInviteTokenInput {
             token: "many-users-member-invite".into(),
-            created_by: admin.user.id,
+            created_by: admin.id,
             library_ids: vec![],
             role: "member".into(),
             access_level: "full".into(),

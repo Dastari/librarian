@@ -78,3 +78,13 @@ relation expansions, rejection of unsupported opaque shapes, and independent
 stub-block round trips without inner attributes. Stub AST construction uses
 fallible parsing so syntax errors become expansion diagnostics rather than
 proc-macro panics. These are macro transformation tests, not backend runtime tests.
+
+## Trusted (Rust-only) filters on private fields
+
+`#[graphql_orm(private, trusted_filter)]` (with `#[filterable(type = "...")]`) keeps a
+private field filterable through the generated Rust `WhereInput` while marking that
+WhereInput field `#[graphql(skip)]`, so it is absent from the GraphQL schema and GraphQL
+callers can never set it. Outputs, ordering, subscriptions and inputs stay private as with
+plain `private`. Used by `RefreshToken.token_hash` so the trusted credential store finds a
+refresh token with one indexed, bounded repository read (librarian #92). The option is
+rejected on non-private or non-filterable fields.
