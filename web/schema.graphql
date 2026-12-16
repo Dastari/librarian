@@ -89,7 +89,7 @@ enum AcquisitionReadinessArea {
 	SCHEDULER
 	SOURCES
 	"""
-	News servers that download what Usenet indexers find (Q158).
+	News servers that download what Usenet indexers find (Q172).
 	"""
 	NEWS_SERVER
 	CLIENT
@@ -1270,7 +1270,7 @@ enum AutoDownloadMode {
 	WANTED
 	"""
 	Auto-download episodes that air on or after the show's `monitorFrom` cutoff, plus any
-	episode explicitly flagged wanted (design.md Q157). Albums and audiobooks treat it as
+	episode explicitly flagged wanted (design.md Q175). Albums and audiobooks treat it as
 	`WANTED`.
 	"""
 	FUTURE
@@ -1471,6 +1471,12 @@ type CancelProtectedActionResult {
 	Whether something was still open to cancel.
 	"""
 	cancelled: Boolean!
+}
+
+type CancelUsenetDownloadResult {
+	success: Boolean!
+	error: String
+	blocklisted: Boolean!
 }
 
 type CastActionResult {
@@ -2210,6 +2216,38 @@ input ConfigureNetworkPathInput {
 	mountPoint: String
 	persist: Boolean
 	attemptConnect: Boolean
+}
+
+input ConfirmAutomaticDownloadScopeInput {
+	"""
+	The `token` of the scope that was reviewed.
+	"""
+	token: String!
+	"""
+	Titles the reviewer left out; they are turned off.
+	"""
+	excludeTitles: [MonitoredTitleInput!]! = []
+	"""
+	Also turn automatic downloads on.
+	"""
+	enable: Boolean! = false
+}
+
+type ConfirmAutomaticDownloadScopePayload {
+	success: Boolean!
+	error: String
+	"""
+	True when the scope is no longer the one reviewed. Nothing was changed; review `scope`.
+	"""
+	changed: Boolean!
+	"""
+	Titles turned off.
+	"""
+	turnedOff: Int!
+	"""
+	The scope as it is now.
+	"""
+	scope: AutomaticDownloadScope
 }
 
 input ConfirmProtectedActionInput {
@@ -5198,7 +5236,7 @@ type Library {
 	library's recoverable trash. Pairs both played by titles are left for a person.
 	
 	Generic writes may keep it or turn it off; newly turning it on takes an administrator's
-	verification through `enableLibraryAutoResolveDuplicates` (design.md Q158).
+	verification through `enableLibraryAutoResolveDuplicates` (design.md Q168).
 	"""
 	autoResolveDuplicates: Boolean
 	namingPattern: String!
@@ -7195,9 +7233,6 @@ input MovieWhereInput {
 }
 
 type Mutation {
-  setShowMonitoring(input: SetShowMonitoringInput!): SetShowMonitoringPayload!
-"""Confirm a reviewed automatic-download scope. Admin-only."""
-confirmAutomaticDownloadScope(input: ConfirmAutomaticDownloadScopeInput!): ConfirmAutomaticDownloadScopePayload!
 	"""
 	Show one of the pictures the provider lists (`artworkOptions`) and lock it, so a metadata
 	refresh keeps it.
@@ -7264,7 +7299,7 @@ confirmAutomaticDownloadScope(input: ConfirmAutomaticDownloadScopeInput!): Confi
 	"""
 	Delete a media file from disk as well as from the library. It cannot be undone, so it
 	takes an administrator, whoever owns the library, and a recent two-factor verification
-	of that administrator's session (design.md Q158).
+	of that administrator's session (design.md Q168).
 	"""
 	deleteMediaFileFromDisk(		mediaFileId: String!,
 		"""
@@ -7579,6 +7614,14 @@ confirmAutomaticDownloadScope(input: ConfirmAutomaticDownloadScopeInput!): Confi
 	Cancel a challenge or an unused verification of this session.
 	"""
 	cancelProtectedAction(input: CancelProtectedActionInput!): CancelProtectedActionResult!
+	"""
+	Choose what of a show is downloaded automatically. The show's owner or an admin.
+	"""
+	setShowMonitoring(input: SetShowMonitoringInput!): SetShowMonitoringPayload!
+	"""
+	Confirm a reviewed automatic-download scope. Admin-only.
+	"""
+	confirmAutomaticDownloadScope(input: ConfirmAutomaticDownloadScopeInput!): ConfirmAutomaticDownloadScopePayload!
 	"""
 	Cancel an active or queued Usenet download, stopping its worker without importing, cleaning
 	its staging folder, and optionally blocklisting the release so it is not picked again.
@@ -12804,11 +12847,6 @@ input QualityProfileWhereInput {
 }
 
 type Query {
-"""
-What automatic downloads would search for right now, with `excludeTitles` left out. Uses the
-scheduler's own eligibility rules and changes nothing. Admin-only.
-"""
-automaticDownloadScope(excludeTitles: [MonitoredTitleInput!]): AutomaticDownloadScope!
 	"""
 	True if no admin user exists yet (first-time setup required).
 	"""
@@ -12995,6 +13033,11 @@ automaticDownloadScope(excludeTitles: [MonitoredTitleInput!]): AutomaticDownload
 	depends on. Credentials are named, never shown.
 	"""
 	acquisitionReadiness(input: AcquisitionReadinessInput): AcquisitionReadiness!
+	"""
+	What automatic downloads would search for right now, with `excludeTitles` left out. Uses the
+	scheduler's own eligibility rules and changes nothing. Admin-only.
+	"""
+	automaticDownloadScope(excludeTitles: [MonitoredTitleInput!]): AutomaticDownloadScope!
 	"""
 	NAS, free space, downloads, sources, scheduler, imports, scans, probes, transcodes, backup
 	and restore verification. `refresh` gathers again unless the last report is only seconds
@@ -16180,7 +16223,7 @@ type SearchMissingPayload {
 	"""
 	searched: Int!
 	"""
-	What the search truly did (design.md Q157).
+	What the search truly did (design.md Q171).
 	"""
 	outcome: AcquisitionOutcome!
 	"""
@@ -21592,7 +21635,7 @@ type UsenetDownload {
 	nzbHash: String
 	"""
 	The NZB, its address and the job folder are written only by the server's own grab: the
-	worker downloads, writes and later removes that folder (design.md Q158).
+	worker downloads, writes and later removes that folder (design.md Q172).
 	"""
 	nzbUrl: String
 	nzbData: String
@@ -21612,7 +21655,7 @@ type UsenetDownload {
 	audiobookId: String
 	indexerId: String
 	"""
-	Parent show of a season-pack grab, set with `season` (design.md Q52, Q158).
+	Parent show of a season-pack grab, set with `season` (design.md Q52, Q172).
 	"""
 	showId: String
 	season: Int
@@ -21871,12 +21914,6 @@ type UsenetServerResult {
 	success: Boolean!
 	error: String
 	usenetServer: UsenetServer
-}
-
-type CancelUsenetDownloadResult {
-	success: Boolean!
-	error: String
-	blocklisted: Boolean!
 }
 
 type UsenetServerTestResult {
@@ -22214,26 +22251,4 @@ schema {
 	query: Query
 	mutation: Mutation
 	subscription: Subscription
-}
-
-input ConfirmAutomaticDownloadScopeInput {
-  """The `token` of the scope that was reviewed."""
-  token: String!
-  """Titles the reviewer left out; they are turned off."""
-  excludeTitles: [MonitoredTitleInput!]! = []
-  """Also turn automatic downloads on."""
-  enable: Boolean! = false
-}
-
-type ConfirmAutomaticDownloadScopePayload {
-  success: Boolean!
-  error: String
-  """
-  True when the scope is no longer the one reviewed. Nothing was changed; review `scope`.
-  """
-  changed: Boolean!
-  """Titles turned off."""
-  turnedOff: Int!
-  """The scope as it is now."""
-  scope: AutomaticDownloadScope
 }
