@@ -2999,8 +2999,10 @@ impl LibraryScanService {
         Ok(())
     }
 
-    /// The record to use for a file landing at `target`: the library's own if it already has one, in
-    /// which case the unassigned record just made for the download is removed.
+    /// The record to use for a file that has just been placed at `target`: the library's own if it
+    /// already has one, in which case the unassigned record just made for the download is removed.
+    /// Called only after placement succeeds, so a conflicting file already at `target` never loses
+    /// its record and the refused download keeps its own unassigned record for a person to act on.
     async fn settle_on_library_record(
         &self,
         auth_user: &AuthUser,
@@ -11936,25 +11938,6 @@ impl LibraryScanService {
                 }
             };
 
-            // A first import moves its record from the download's path to the library's, so importing
-            // again finds nothing at the download's path and starts a new record. If the library
-            // already has a record for this file, that is the one: without this, every re-import
-            // of a download added another record for the same file.
-            match self
-                .settle_on_library_record(
-                    &owner_actor,
-                    &media_file_id,
-                    &selected.library.id,
-                    &target_path,
-                )
-                .await
-            {
-                Ok(existing) => media_file_id = existing,
-                Err(error) => {
-                    warn!(media_file_id = %media_file_id, error = %error, "Could not check for an existing library record");
-                }
-            }
-
             // Keep the complete extraction intact until the batch succeeds.
             // A conflict can create an approval referencing a staged source,
             // and retries must be able to reuse its completed manifest.
@@ -11999,6 +11982,26 @@ impl LibraryScanService {
                     )
                     .await;
                 continue;
+            }
+
+            // A first import moves its record from the download's path to the library's, so importing
+            // again finds nothing at the download's path and starts a new record. Now that placement
+            // has succeeded (guaranteeing `target_path` holds this download's file, never a
+            // conflicting library file), settle on an existing library record for this path so
+            // re-imports never duplicate records.
+            match self
+                .settle_on_library_record(
+                    &owner_actor,
+                    &media_file_id,
+                    &selected.library.id,
+                    &target_path,
+                )
+                .await
+            {
+                Ok(existing) => media_file_id = existing,
+                Err(error) => {
+                    warn!(media_file_id = %media_file_id, error = %error, "Could not check for an existing library record");
+                }
             }
 
             let relative_path = target_path

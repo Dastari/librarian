@@ -792,6 +792,8 @@ The system does NOT automatically trigger an upgrade download.
 6. The source file is hardlinked into the library path, or copied if hardlink fails; the torrent source file is never moved/deleted
 7. Only after hardlink/copy succeeds, `MediaFile` is updated with `LibraryId`, target id, `Path`, and `RelativePath`, analysis is queued, and `PendingFileMatch.copied_at` is set
 8. `Torrent.post_process_status` is updated from actual processed/failed counts
+9. A different file already at the target is never replaced: the file is skipped with a "Torrent import conflict skipped" notification and counts as failed (so a pack with other imports ends `partial`). The library's record for the file that is there is left alone, and the download keeps its own unassigned record; only a target that is this download's file (a re-import of a hard link) takes over the library's record
+10. With `auto_organize=false` the import still places the file at the naming pattern's path (that is where an import lands); what is off is moving files a scan finds, so a rescan after the import moves nothing. `tests/torrent_acquisition.rs` follows search and feed grabs through to analysed, subtitled, playable episodes on a local library and a simulated share
 
 ### Q33: What happens if torrent completion processing fails?
 **Answer:** Pipeline-level failures set `Torrent.post_process_status = failed` and keep error details. Per-file failures leave or update `PendingFileMatch` with the copy/match error and produce `partial` or `unmatched` status rather than throwing away successful imports.

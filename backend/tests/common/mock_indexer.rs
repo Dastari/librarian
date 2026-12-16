@@ -56,6 +56,8 @@ pub struct MockRelease {
 pub struct PayloadFile {
     pub relative_path: String,
     pub size_bytes: usize,
+    /// Real bytes (a playable video, a subtitle) instead of filler.
+    pub contents: Option<Vec<u8>>,
 }
 
 impl PayloadFile {
@@ -63,6 +65,16 @@ impl PayloadFile {
         Self {
             relative_path: relative_path.to_string(),
             size_bytes,
+            contents: None,
+        }
+    }
+
+    /// A file with exactly these bytes, for releases that must survive analysis and playback.
+    pub fn with_contents(relative_path: &str, contents: Vec<u8>) -> Self {
+        Self {
+            relative_path: relative_path.to_string(),
+            size_bytes: contents.len(),
+            contents: Some(contents),
         }
     }
 }
@@ -409,7 +421,11 @@ fn write_payload_file(root: &Path, file: &PayloadFile, seed: u32) -> usize {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("payload parent dir");
     }
-    std::fs::write(&path, filler(seed.wrapping_add(7), file.size_bytes)).expect("write payload");
+    match &file.contents {
+        Some(contents) => std::fs::write(&path, contents).expect("write payload"),
+        None => std::fs::write(&path, filler(seed.wrapping_add(7), file.size_bytes))
+            .expect("write payload"),
+    }
     file.size_bytes
 }
 
