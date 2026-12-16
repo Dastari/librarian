@@ -7,6 +7,7 @@ import { Badge } from "glass-ux/badge";
 import { EntityIdentity } from "glass-ux/entity";
 
 import { EntityChip } from "@/components/entities/EntityChip";
+import { requestVerification, VerificationCancelled } from "@/features/auth/protectedAction";
 import { Button, KeyValueList } from "@/components/ui";
 import { DuplicateCopyDocument, EntityLibraryScanIssueUpdateDocument, TrashDuplicateScanIssueDocument } from "@/graphql/generated/graphql";
 import { withoutAction } from "@/lib/actions/withoutAction";
@@ -70,13 +71,14 @@ function DuplicateDecision({ row, details, onChanged }: { row: IssueRow; details
         if (!result?.success) throw new Error(result?.error ?? "Could not keep both");
         toast.success("Kept both copies");
       } else {
-        const result = (await trash({ variables: { issueId: row.id, keep: choice } })).data?.trashDuplicateScanIssue;
+        const verification = await requestVerification({ action: "TRASH_DUPLICATE", targetIds: [row.id], title: "Keep this copy?", body: "The other copy moves to the library's .librarian-trash folder.", confirmLabel: "Move the other copy" });
+        const result = (await trash({ variables: { issueId: row.id, keep: choice, verification } })).data?.trashDuplicateScanIssue;
         if (!result?.success) throw new Error(result?.message ?? "Could not move the other copy");
         toast.success("Moved the other copy to the library's trash");
       }
       onChanged();
     } catch (error) {
-      toast.danger(errorMessage(error));
+      if (!(error instanceof VerificationCancelled)) toast.danger(errorMessage(error));
     } finally {
       setBusy(null);
     }

@@ -14,9 +14,12 @@ mod account_tests;
 mod hardening_tests;
 #[path = "auth_setup.rs"]
 mod setup;
+#[path = "auth_step_up.rs"]
+mod step_up;
 
 pub use account::{SignIn, SignInChallenge, TwoFactorEnrollment};
 pub use setup::{AdminRecovery, SETUP_MARKER_KEY, SetupState, recover_administrator};
+pub use step_up::{ProtectedActionChallenge, ProtectedActionProof};
 
 use std::sync::Arc;
 
@@ -606,6 +609,8 @@ pub struct AuthService {
     totp_replay: crate::services::account_security::MemoryTotpReplay,
     /// One recovery code is spent at a time, so two requests can't both use the same one.
     recovery_lock: tokio::sync::Mutex<()>,
+    /// Challenges and proofs for high-impact media actions (design.md Q158).
+    protected: crate::services::protected_actions::ProtectedActions,
 }
 
 impl AuthService {
@@ -619,6 +624,7 @@ impl AuthService {
             pending: Default::default(),
             totp_replay: Default::default(),
             recovery_lock: tokio::sync::Mutex::new(()),
+            protected: Default::default(),
         }
     }
 

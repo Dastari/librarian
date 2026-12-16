@@ -57,6 +57,7 @@ pub mod music_rules;
 pub mod network_servers;
 pub mod ollama;
 pub mod play_history;
+pub mod protected_actions;
 pub mod quality;
 pub mod rate_limiter;
 pub mod redact;
