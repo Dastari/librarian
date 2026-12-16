@@ -24,6 +24,8 @@ export function TorrentIdentity({ row, actions, tier = "row", facts, className }
   // Why it is stopped, in the client's words; a download share that is down outranks the rest.
   const detail = row.live?.statusDetail ?? null;
   const waitingForShare = detail?.startsWith("Waiting for the download share") ?? false;
+  const importError = row.record.postProcessError?.trim() || null;
+  const showImportError = Boolean(importError) && (row.record.postProcessStatus === "failed" || row.record.postProcessStatus === "needs_review" || row.record.postProcessStatus === "unmatched");
   const shown = waitingForShare
     ? { id: "waiting-share", label: "Waiting for share", tone: "warning" as const, paused: true }
     : { id: rawState, label: state.label, tone: rawState === "error" ? "danger" as const : rawState === "seeding" || rawState === "completed" ? "success" as const : rawState === "downloading" || rawState === "checking" || rawState === "initializing" ? "info" as const : "neutral" as const, paused: rawState === "paused" };
@@ -36,7 +38,7 @@ export function TorrentIdentity({ row, actions, tier = "row", facts, className }
       name={row.record.name}
       icon={<TorrentGlyph />}
       state={shown}
-      facts={facts ?? (detail && (waitingForShare || rawState === "error") ? [detail] : [...(tier === "row" ? [shown.label] : []), formatBytes(row.record.totalBytes), row.record.library?.name ?? "No library"])}
+      facts={facts ?? (detail && (waitingForShare || rawState === "error") ? [detail] : showImportError ? [importError!] : [...(tier === "row" ? [shown.label] : []), formatBytes(row.record.totalBytes), row.record.library?.name ?? "No library"])}
       target={row}
       actions={actions}
     />

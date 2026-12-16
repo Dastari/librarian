@@ -4,6 +4,7 @@ import { byteSizeSchema } from "glass-ux/byte-size-field";
 import { durationSchema } from "glass-ux/duration-field";
 import { Form, FormActions, numberRule, useAppForm } from "glass-ux/form";
 import { IconFolder, IconPlay } from "glass-ux/icons";
+import { Notice } from "glass-ux/notice";
 import { SettingRow } from "glass-ux/setting-row";
 import { useEffect, useRef, useState } from "react";
 import { z } from "zod";
@@ -14,11 +15,13 @@ import { MODE_HELP } from "@/features/acquisition/mode";
 import { FreeSpaceCell } from "@/features/libraries/FreeSpaceCell";
 import { spaceThresholds } from "@/features/libraries/volumeSpace";
 import { EntityStorageVolumeListDocument, TriggerAutoDownloadDocument } from "@/graphql/generated/graphql";
+import { useIsAdmin } from "@/lib/auth/useSession";
 import { errorMessage } from "@/lib/graphql/errors";
 
 import { AutoDownloadStatus } from "./AutoDownloadStatus";
 import { BlockedReleases } from "./BlockedReleases";
 import { MoveDownloadsDialog } from "./MoveDownloadsDialog";
+import { RecoveryFailures } from "./RecoveryFailures";
 import { ByteSizeRow, DurationRow, NumberRow, TextRow, settingsFormBehaviour } from "./SettingFields";
 import { SettingsPage, SettingsSection } from "./SettingsSection";
 import { asBool, asNumber, useAppSettings } from "./useAppSettings";
@@ -50,6 +53,7 @@ const schema = z.object({
   airWindow: count(0, 60, " days"),
   airRetry: minutes(5, 1440),
   maxGrabs: count(1, 100, ""),
+  maxRetriesPerTarget: count(1, 20, ""),
   hourlySearchBudget: count(0, 600, ""),
   onlyMissingFiles: z.boolean(),
   seedRatioLimit: numberRule({ required: true, min: 0, max: 100, requiredMessage: "Enter a number", rangeMessage: "Enter a ratio from 0 to 100" }),
@@ -62,6 +66,20 @@ type Values = z.input<typeof schema>;
 const CLIENT_READINESS = ["CLIENT", "DOWNLOAD_FOLDER", "SESSION_FOLDER", "NEWS_SERVER"] as const;
 
 export function DownloadsSettings() {
+  const isAdmin = useIsAdmin();
+  if (!isAdmin) {
+    return (
+      <SettingsPage>
+        <Notice tone="warning" title="Administrator access required">
+          Download settings, retry limits, and recovery history can only be viewed or changed by an administrator.
+        </Notice>
+      </SettingsPage>
+    );
+  }
+  return <AdminDownloadsSettings />;
+}
+
+function AdminDownloadsSettings() {
   const torrent = useAppSettings("torrent");
   const auto = useAppSettings("auto_download");
   const [trigger, { loading: triggering }] = useMutation(TriggerAutoDownloadDocument);
@@ -71,7 +89,7 @@ export function DownloadsSettings() {
   const downloadVolume = useSettingsConnection(EntityStorageVolumeListDocument, { where: { holdsDownloads: { eq: true } } }, (data) => data.storageVolumes);
   const storage = useAppSettings("storage");
   // Intervals are minutes in the settings and seconds in the form (see `minutesToSeconds`).
-  const defaults = useRef<Values>({ sessionDir: "", listenPort: 6881, enableDht: true, maxConcurrent: 5, downloadLimit: 0, uploadLimit: 0, autoEnabled: false, autoInterval: minutesToSeconds(60), autoBackoff: minutesToSeconds(360), airGrace: minutesToSeconds(60), airWindow: 7, airRetry: minutesToSeconds(60), maxGrabs: 5, hourlySearchBudget: 30, onlyMissingFiles: true, seedRatioLimit: 1, seedTime: 0, removeAfterImport: false });
+  const defaults = useRef<Values>({ sessionDir: "", listenPort: 6881, enableDht: true, maxConcurrent: 5, downloadLimit: 0, uploadLimit: 0, autoEnabled: false, autoInterval: minutesToSeconds(60), autoBackoff: minutesToSeconds(360), airGrace: minutesToSeconds(60), airWindow: 7, airRetry: minutesToSeconds(60), maxGrabs: 5, maxRetriesPerTarget: 3, hourlySearchBudget: 30, onlyMissingFiles: true, seedRatioLimit: 1, seedTime: 0, removeAfterImport: false });
   const form = useAppForm({ ...settingsFormBehaviour, validators: { onDynamic: schema }, defaultValues: defaults.current, onSubmit: async ({ value }) => {
     const values = schema.parse(value) as Values;
     // Only what was edited is written, so saving one group does not create rows for every
@@ -79,7 +97,7 @@ export function DownloadsSettings() {
     const baseline = defaults.current;
     const edited = (fields: Array<[keyof Values, string, ((value: number) => number)?]>) => Object.fromEntries(fields.filter(([field]) => !Object.is(values[field], baseline[field])).map(([field, key, toStored]) => [key, toStored ? toStored(values[field] as number) : values[field]]));
     await torrent.save(edited([["sessionDir", "torrent.session_dir"], ["listenPort", "torrent.listen_port"], ["enableDht", "torrent.enable_dht"], ["maxConcurrent", "torrent.max_concurrent"], ["downloadLimit", "torrent.download_limit"], ["uploadLimit", "torrent.upload_limit"], ["seedRatioLimit", "torrent.seed_ratio_limit"], ["seedTime", "torrent.seed_time_minutes", secondsToMinutes], ["removeAfterImport", "torrent.remove_after_import"]]));
-    await auto.save(edited([["autoEnabled", "auto_download.enabled"], ["autoInterval", "auto_download.interval_minutes", secondsToMinutes], ["autoBackoff", "auto_download.search_backoff_minutes", secondsToMinutes], ["airGrace", "auto_download.air_grace_minutes", secondsToMinutes], ["airWindow", "auto_download.air_window_days"], ["airRetry", "auto_download.air_retry_minutes", secondsToMinutes], ["maxGrabs", "auto_download.max_concurrent_grabs"], ["hourlySearchBudget", "auto_download.hourly_search_budget"], ["onlyMissingFiles", "auto_download.only_missing_files"]]));
+    await auto.save(edited([["autoEnabled", "auto_download.enabled"], ["autoInterval", "auto_download.interval_minutes", secondsToMinutes], ["autoBackoff", "auto_download.search_backoff_minutes", secondsToMinutes], ["airGrace", "auto_download.air_grace_minutes", secondsToMinutes], ["airWindow", "auto_download.air_window_days"], ["airRetry", "auto_download.air_retry_minutes", secondsToMinutes], ["maxGrabs", "auto_download.max_concurrent_grabs"], ["maxRetriesPerTarget", "auto_download.max_retries_per_target"], ["hourlySearchBudget", "auto_download.hourly_search_budget"], ["onlyMissingFiles", "auto_download.only_missing_files"]]));
     defaults.current = values;
     toast.success("Settings saved");
   } });
@@ -107,6 +125,7 @@ export function DownloadsSettings() {
       airWindow: asNumber(a.get("auto_download.air_window_days"), 7),
       airRetry: minutesToSeconds(asNumber(a.get("auto_download.air_retry_minutes"), 60)),
       maxGrabs: asNumber(a.get("auto_download.max_concurrent_grabs"), 5),
+      maxRetriesPerTarget: asNumber(a.get("auto_download.max_retries_per_target"), 3),
       hourlySearchBudget: asNumber(a.get("auto_download.hourly_search_budget"), 30),
       onlyMissingFiles: asBool(a.get("auto_download.only_missing_files"), true),
     };
@@ -149,6 +168,7 @@ export function DownloadsSettings() {
           <form.AppField name="airWindow">{() => <NumberRow label="Watch new episodes for" description="How long a new episode is searched for on the quicker schedule. 0 skips it." min={0} max={60} unit="days" />}</form.AppField>
           <form.AppField name="airRetry">{() => <DurationRow label="Search a new episode again after" description="The first retries after it airs. The wait then grows with the time since it aired, up to the ordinary wait above, until the days above run out." units={["h", "m"]} defaultUnit="m" />}</form.AppField>
           <form.AppField name="maxGrabs">{() => <NumberRow label="Most automatic downloads at once" description="Anything more waits for a free slot. Searching by hand is not limited." min={1} max={100} />}</form.AppField>
+          <form.AppField name="maxRetriesPerTarget">{() => <NumberRow label="Retry attempts per failed item" description="How many failed releases automatic downloads will retry for one title or episode before stopping and keeping the failure visible for manual action. Searching by hand resets the count." min={1} max={20} />}</form.AppField>
           <form.AppField name="hourlySearchBudget">{() => <NumberRow label="Indexer searches for recommendations and new releases" description="Looking up the best release for what is missing, and searching for new episodes and movies after they come out, never exceed this together, so indexers are not hammered. Feeds are used first and cost nothing. 0 turns recommendations and those searches off." min={0} max={600} step={5} unit="per hour" />}</form.AppField>
           <form.AppField name="onlyMissingFiles">{(field) => <field.SwitchRow label="Download only the missing files from packs" description="A season pack or album downloads just the episodes or tracks you are missing, not the whole thing. On a private tracker this can cost ratio: a partial download never completes the torrent, so it cannot be seeded to 100%, and some trackers count an unfinished torrent against your account. Turn it off to always take the whole pack." />}</form.AppField>
           <AutoDownloadGuide />
@@ -185,6 +205,7 @@ export function DownloadsSettings() {
           <form.SubmitButton>Save</form.SubmitButton>
         </FormActions>
       </Form>
+      <RecoveryFailures settings={auto.values} maxRetries={Math.min(20, Math.max(1, Math.round(asNumber(auto.values.get("auto_download.max_retries_per_target"), 3))))} />
       <BlockedReleases />
       <MoveDownloadsDialog open={movingDownloads} onOpenChange={setMovingDownloads} current={downloadDir} />
     </SettingsPage>

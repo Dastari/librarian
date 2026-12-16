@@ -26,7 +26,7 @@ function presetWhere(preset: DownloadPreset): TorrentWhereInput | null {
     case "downloading": return { state: { inList: [...TORRENT_STATE_PRESETS.downloading] } };
     case "seeding": return { state: { eq: "seeding" } };
     case "paused": return { state: { eq: "paused" } };
-    case "failed": return { or: [{ state: { eq: "error" } }, { postProcessStatus: { eq: "failed" } }] };
+    case "failed": return { or: [{ state: { eq: "error" } }, { postProcessStatus: { inList: ["failed", "needs_review"] } }] };
     default: return null;
   }
 }
