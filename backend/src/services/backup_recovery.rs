@@ -351,9 +351,9 @@ pub async fn record_verification(
         .connect_with(options)
         .await
         .with_context(|| format!("Cannot open the instance database {}", instance.display()))?;
-    let db = Database::new(pool);
-    let result = store_setting(&db, &value).await;
-    db.pool().close().await;
+    let service = crate::services::DatabaseService::new(Database::new(pool));
+    let result = store_setting(service.pool(), &value).await;
+    service.pool().pool().close().await;
     result.context("Cannot record the restore verification in the instance database")?;
     Ok(value)
 }
