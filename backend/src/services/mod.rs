@@ -62,6 +62,7 @@ pub mod quality;
 pub mod rate_limiter;
 pub mod redact;
 pub mod release_match;
+pub mod restore_verification;
 pub mod sources;
 pub mod space_reserve;
 pub mod storage;

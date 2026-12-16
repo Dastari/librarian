@@ -18,13 +18,17 @@
 //! they restored alongside it is the right one.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use chrono::Utc;
 
 use crate::db::Database;
 use crate::graphql::entities::{
-    AppSetting, Library, NetworkServer, RssFeed, Source, UsenetServer, User,
+    AppSetting, AppSettingWhereInput, CreateAppSettingInput, Library, NetworkServer, RssFeed,
+    Source, UpdateAppSettingInput, UsenetServer, User,
 };
+use crate::services::restore_verification::{self, RestoreVerification};
 use crate::services::sources::encryption::CredentialEncryption;
 
 /// The application setting older versions kept their key in (`docs/source-credential-rotation.md`).
@@ -222,6 +226,179 @@ impl RecoveryReport {
         }
         lines.join("\n")
     }
+}
+
+impl RecoveryReport {
+    /// The outcome a restore drill records for the health screen: ready or not, with a
+    /// counts-only summary or what is wrong. `at` is when the check finished.
+    pub fn verification(&self, at: chrono::DateTime<Utc>) -> RestoreVerification {
+        let problems = self.problems();
+        let total = self.total();
+        let detail = if problems.is_empty() {
+            format!(
+                "Restored copy ready: {} account(s), {} administrator(s) can sign in, {} libraries, {} settings, {} encrypted value(s) readable.",
+                self.users, self.sign_in_admins, self.libraries, self.settings, total.readable
+            )
+        } else {
+            problems.join(" ")
+        };
+        RestoreVerification {
+            at,
+            ok: problems.is_empty(),
+            detail: restore_verification::tidy_detail(&detail),
+        }
+    }
+}
+
+/// What a drill records when the restored copy could not be read at all. Fixed words: the
+/// underlying error may name paths and is printed to the operator instead.
+pub fn unreadable_verification(at: chrono::DateTime<Utc>) -> RestoreVerification {
+    RestoreVerification {
+        at,
+        ok: false,
+        detail: "The restored database could not be read, so the check did not finish. Restore the snapshot again into new staging targets and repeat the check.".to_string(),
+    }
+}
+
+/// Open a restored staging database read-only. Nothing done through it can change the file.
+pub async fn open_restored_read_only(path: &Path) -> Result<Database> {
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .create_if_missing(false);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .with_context(|| format!("Cannot open the restored database {}", path.display()))?;
+    Ok(Database::new(pool))
+}
+
+/// The recovery report for a restored staging file, opened read-only and checked against
+/// `credential_key` (base64, as configured on this machine), or none.
+pub async fn check_restored_file(
+    path: &Path,
+    credential_key: Option<&str>,
+) -> Result<RecoveryReport> {
+    let key = credential_key
+        .map(CredentialEncryption::from_base64_key)
+        .transpose()
+        .context("The configured credential key is malformed")?;
+    let db = open_restored_read_only(path).await?;
+    let report = recovery_report(&db, key.as_ref()).await;
+    db.pool().close().await;
+    report
+}
+
+/// Decide where `backup check --record-for <INSTANCE_DATABASE>` may record, before anything is
+/// checked. The named file must exist, must be the database this environment's service uses
+/// (`configured`, from `DATABASE_PATH`), and must not be the restored copy being checked: the
+/// record belongs to the live instance, and the restored copy is never written.
+pub fn resolve_record_target(
+    restored: &Path,
+    record_for: &Path,
+    configured: &Path,
+) -> Result<PathBuf> {
+    let instance = record_for.canonicalize().with_context(|| {
+        format!(
+            "No instance database at {}; the record is only written into an existing installation",
+            record_for.display()
+        )
+    })?;
+    anyhow::ensure!(
+        instance.is_file(),
+        "{} is not a database file",
+        instance.display()
+    );
+    let configured = configured.canonicalize().with_context(|| {
+        format!(
+            "This environment's DATABASE_PATH ({}) does not exist. Run the check through `librarian-release run --` so the instance's settings are loaded",
+            configured.display()
+        )
+    })?;
+    anyhow::ensure!(
+        instance == configured,
+        "--record-for names {}, but this environment's service uses {}. Name the database of the instance the drill is for, and run through `librarian-release run --` so its settings are loaded",
+        instance.display(),
+        configured.display()
+    );
+    let restored = restored
+        .canonicalize()
+        .with_context(|| format!("No restored database at {}", restored.display()))?;
+    anyhow::ensure!(
+        restored != instance,
+        "The restored copy and the instance are the same file ({}). Check a staging copy made by `backup restore`; the record goes into the live instance",
+        instance.display()
+    );
+    Ok(instance)
+}
+
+/// Store `record`, sealed with the instance's credential key, in the instance database at
+/// `instance` (`backup.restore_verification`), through the generated `AppSetting` entity. Opens
+/// an existing file only, and changes no other row. Returns the stored value.
+pub async fn record_verification(
+    instance: &Path,
+    record: &RestoreVerification,
+    credential_key: &str,
+) -> Result<String> {
+    let value = restore_verification::seal(record, credential_key)?;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(instance)
+        .create_if_missing(false)
+        .busy_timeout(std::time::Duration::from_secs(30));
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .with_context(|| format!("Cannot open the instance database {}", instance.display()))?;
+    let db = Database::new(pool);
+    let result = store_setting(&db, &value).await;
+    db.pool().close().await;
+    result.context("Cannot record the restore verification in the instance database")?;
+    Ok(value)
+}
+
+async fn store_setting(db: &Database, value: &str) -> Result<()> {
+    let existing = AppSetting::query(db.pool())
+        .filter(AppSettingWhereInput {
+            key: Some(graphql_orm::graphql::filters::StringFilter {
+                eq: Some(restore_verification::SETTING_KEY.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .fetch_all()
+        .await?
+        .into_iter()
+        .next();
+    match existing {
+        Some(row) => {
+            AppSetting::update_by_id(
+                db,
+                &row.id,
+                UpdateAppSettingInput {
+                    value: Some(value.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
+        None => {
+            AppSetting::insert(
+                db,
+                CreateAppSettingInput {
+                    key: restore_verification::SETTING_KEY.to_string(),
+                    value: value.to_string(),
+                    description: Some(
+                        "The last restore drill, sealed by `librarian backup check --record-for`; read by Settings › Health".to_string(),
+                    ),
+                    category: restore_verification::SETTING_CATEGORY.to_string(),
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Read `db` (a restored staging database) and check it against `active_key`, the credential

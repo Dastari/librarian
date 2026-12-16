@@ -3313,6 +3313,19 @@ Issues #67–#69; operator guide in [`backup-and-recovery.md`](backup-and-recove
   or waiting for a key, using the credential key configured on the machine. `librarian backup
   check --database <FILE>` repeats it read-only and exits non-zero until it is ready. Counts only:
   no secret, envelope or key id is printed. The key is never in a backup.
+- **Restore drills are recorded on request** (`services::restore_verification`, read by the
+  system health screen, #74). `backup check --database <RESTORED> --record-for
+  <INSTANCE_DATABASE>` stores `{"format": "librarian.restore-verification/1", "at", "ok",
+  "detail", "seal"}` in the instance's `backup.restore_verification` setting (category `backup`)
+  through the generated `AppSetting` entity. `at` is when the check finished; `detail` is the
+  counts-only summary or the problems; a copy that cannot be read is recorded as failed. The seal
+  is HMAC-SHA256 over `[format, at, ok, detail]` with a key derived (HMAC, fixed context) from the
+  instance's credential key, which never leaves the machine and is not reachable through GraphQL,
+  so a generic setting write cannot claim a verified restore. `--record-for` must be the
+  environment's `DATABASE_PATH` and not the restored copy; the restored copy is opened read-only
+  and the backup repository is not touched. Readers accept a record only when its seal matches
+  and its time is at most 5 minutes ahead; `restore_verification_fixtures.json` holds the shared
+  synthetic cases both sides test.
 - **Space is promised before it is written** (`services::space_reserve`). One process-wide ledger
   per volume key (the same keys as Q146). Extraction reserves the declared unpacked size on the
   staging volume (keeping a fixed 1 GB margin; staging is temporary); a placement that copies

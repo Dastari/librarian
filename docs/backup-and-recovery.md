@@ -77,6 +77,47 @@ collection of payloads yet), so never delete files under `objects/` by hand.
    `systemctl start librarian && librarian-smoke`.
 6. Mount the libraries' disks or shares at the paths the restored libraries name, then scan.
 
+### Recording a restore drill for Settings › Health
+
+A restore is only known to work once one has been tried. A **restore drill** restores a recent
+snapshot into new staging targets beside the live installation (steps 3 and 4 above, with the
+service still running), checks it, and records the outcome for the instance it is for. Recording
+is opt-in: plain `backup check` never writes anything.
+
+```bash
+librarian-release run -- backup restore --snapshot <ID> \
+  --database /var/lib/librarian/drill/librarian.db \
+  --objects /var/lib/librarian/drill/storage
+librarian-release run -- backup check \
+  --database /var/lib/librarian/drill/librarian.db \
+  --record-for /var/lib/librarian/librarian.db
+rm -r /var/lib/librarian/drill    # the staging copy is not needed afterwards
+```
+
+- **What is recorded.** The instance's `backup.restore_verification` setting gets the time the
+  check finished (this machine's clock, whole seconds, UTC), whether the restored copy was ready,
+  and a counts-only summary or what was wrong. No secret, key, key id, envelope or path is stored.
+- **Failures are recorded too.** A copy that is not ready, or one that could not be read at all,
+  is recorded as a failed drill (and the command exits non-zero), so Settings › Health shows
+  *The last restore check failed* until a later drill succeeds.
+- **The intended instance only.** `--record-for` must name an existing database that is the
+  `DATABASE_PATH` of the environment the command runs in (`librarian-release run --` loads the
+  installed one), and must not be the restored copy. Anything else is refused before the check
+  runs, and nothing is recorded.
+- **Read-only checking.** The restored copy is opened read-only and the backup repository is not
+  touched by `backup check`; the only write is that one setting in the instance database, through
+  the generated `AppSetting` entity.
+- **Sealed, so it cannot be faked.** The record is sealed (HMAC-SHA256) with a key derived from
+  the instance's credential key, so the command needs `LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE`
+  (installed services have it). Settings › Health counts only a record whose seal matches its own
+  key: a value written by hand or through the generic settings API, an edited record, one from
+  another installation, or one dated in the future is shown as untrusted, never as a verified
+  restore. After rotating the credential key, run a new drill: older records no longer match.
+- **Freshness.** Settings › Health treats a successful drill older than 90 days as stale. Run one
+  at least quarterly, and after upgrades that change the schema.
+- **If recording fails** (the instance database is locked or unwritable), the check's result is
+  still printed and the command exits non-zero; run it again.
+
 ### When a restore fails
 
 - **Incompatible version.** A snapshot from a different schema is refused before anything is

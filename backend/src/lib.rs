@@ -34,7 +34,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cli::{
-    BackupRestoreCommand, CliOptions, CredentialCommand, MaintenanceCommand, SchemaCommand,
+    BackupCheckCommand, BackupRestoreCommand, CliOptions, CredentialCommand, MaintenanceCommand,
+    SchemaCommand,
 };
 use crate::config::Config;
 use crate::db::Database;
@@ -173,8 +174,8 @@ async fn async_main() -> anyhow::Result<()> {
     if let Some(command) = cli.backup_restore {
         return run_backup_restore(config.as_ref(), command).await;
     }
-    if let Some(database) = cli.backup_check {
-        return run_backup_check(&database).await;
+    if let Some(command) = cli.backup_check {
+        return run_backup_check(config.as_ref(), command).await;
     }
     if let Some(command) = cli.schema_command {
         return run_schema_command(config.as_ref(), command).await;
@@ -454,6 +455,10 @@ async fn run_backup_restore(config: &Config, command: BackupRestoreCommand) -> a
             database_path.display()
         );
     }
+    println!(
+        "To record this drill for the instance's health screen, run `librarian backup check --database {} --record-for <INSTANCE_DATABASE>`.",
+        database_path.display()
+    );
     Ok(())
 }
 
@@ -462,37 +467,69 @@ async fn run_backup_restore(config: &Config, command: BackupRestoreCommand) -> a
 async fn restored_report(
     database_path: &std::path::Path,
 ) -> anyhow::Result<crate::services::backup_recovery::RecoveryReport> {
-    use crate::services::sources::encryption::CredentialEncryption;
-    let options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(database_path)
-        .read_only(true)
-        .create_if_missing(false);
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .with_context(|| {
-            format!(
-                "Cannot open the restored database {}",
-                database_path.display()
-            )
-        })?;
-    let db = Database::new(pool);
     // A malformed key is reported as an error; a missing one is part of the report.
     let config = crate::services::SourcesServiceConfig::from_env()?;
-    let key = config
-        .credential_key()
-        .map(CredentialEncryption::from_base64_key)
-        .transpose()?;
-    crate::services::backup_recovery::recovery_report(&db, key.as_ref()).await
+    crate::services::backup_recovery::check_restored_file(database_path, config.credential_key())
+        .await
 }
 
-/// `librarian backup check --database <FILE>`: exits non-zero while the restore is not ready.
-async fn run_backup_check(database: &str) -> anyhow::Result<()> {
-    let path = PathBuf::from(database);
+/// `librarian backup check --database <FILE> [--record-for <INSTANCE_DATABASE>]`: exits non-zero
+/// while the restore is not ready. With `--record-for`, the outcome (ready or not, or a check
+/// that could not finish) is sealed with the instance's credential key and stored in that
+/// instance's `backup.restore_verification` setting for Settings › Health. The restored copy is
+/// only ever read.
+async fn run_backup_check(config: &Config, command: BackupCheckCommand) -> anyhow::Result<()> {
+    use crate::services::backup_recovery;
+    let path = PathBuf::from(&command.database_path);
     anyhow::ensure!(path.is_file(), "No restored database at {}", path.display());
-    let report = restored_report(&path).await?;
-    println!("{}", report.render());
+    let sources = crate::services::SourcesServiceConfig::from_env()?;
+    // Everything that would stop the record being written is settled before the check runs.
+    let target = match &command.record_for {
+        Some(record_for) => {
+            let configured = config
+                .database_url
+                .parse::<sqlx::sqlite::SqliteConnectOptions>()
+                .context("This environment's DATABASE_PATH is not a SQLite file")?
+                .get_filename()
+                .to_path_buf();
+            let instance = backup_recovery::resolve_record_target(
+                &path,
+                std::path::Path::new(record_for),
+                &configured,
+            )?;
+            let key = sources.credential_key().context(
+                "Recording needs the instance's credential key (LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE): the health screen trusts only records sealed with it",
+            )?;
+            Some((instance, key))
+        }
+        None => None,
+    };
+    let checked = backup_recovery::check_restored_file(&path, sources.credential_key()).await;
+    // The time the check finished, from this machine's clock.
+    let finished = chrono::Utc::now();
+    let verification = match &checked {
+        Ok(report) => {
+            println!("{}", report.render());
+            report.verification(finished)
+        }
+        Err(error) => {
+            eprintln!("The check could not finish: {error:#}");
+            backup_recovery::unreadable_verification(finished)
+        }
+    };
+    if let Some((instance, key)) = target {
+        backup_recovery::record_verification(&instance, &verification, key).await?;
+        println!(
+            "Recorded this {} restore check for the instance at {} (Settings › Health).",
+            if verification.ok {
+                "successful"
+            } else {
+                "failed"
+            },
+            instance.display()
+        );
+    }
+    let report = checked?;
     let problems = report.problems();
     anyhow::ensure!(
         problems.is_empty(),
