@@ -1,5 +1,6 @@
 pub mod describe;
 mod grant;
+pub mod media_origin;
 pub mod service;
 pub mod write_rules;
 

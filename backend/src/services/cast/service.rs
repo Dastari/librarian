@@ -16,6 +16,9 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use url::Host;
 
+use super::media_origin::{
+    self, MediaOrigin, MediaOriginConfig, MediaOriginError, select_media_origin,
+};
 use super::{CastGrantClaims, CastGrantSigner, describe};
 use crate::services::manager::{Service, ServiceHealth, ServicesManager};
 
@@ -110,7 +113,8 @@ pub struct CastRemoteStatus {
 
 #[derive(Clone)]
 pub struct CastServiceConfig {
-    pub media_base_url: String,
+    /// How the address receivers fetch media from is chosen (Q157).
+    pub media_origin: MediaOriginConfig,
     pub auto_discovery: bool,
     pub discovery_interval_secs: u64,
     pub discovery_timeout_ms: u64,
@@ -126,7 +130,10 @@ impl std::fmt::Debug for CastServiceConfig {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CastServiceConfig")
-            .field("media_base_url", &self.media_base_url)
+            .field(
+                "advertised_media_url",
+                &self.media_origin.advertised_media_url.is_some(),
+            )
             .field("auto_discovery", &self.auto_discovery)
             .field("discovery_interval_secs", &self.discovery_interval_secs)
             .field("discovery_timeout_ms", &self.discovery_timeout_ms)
@@ -140,7 +147,11 @@ impl std::fmt::Debug for CastServiceConfig {
 impl Default for CastServiceConfig {
     fn default() -> Self {
         Self {
-            media_base_url: "http://127.0.0.1:3001".to_string(),
+            media_origin: MediaOriginConfig {
+                advertised_media_url: None,
+                listen_host: None,
+                port: 3001,
+            },
             auto_discovery: true,
             discovery_interval_secs: 30,
             discovery_timeout_ms: 1500,
@@ -170,6 +181,9 @@ pub struct CastSessionOperation {
 }
 
 #[cfg(test)]
+type TestRoute = dyn Fn(IpAddr) -> std::io::Result<IpAddr> + Send + Sync;
+
+#[cfg(test)]
 type TestControlTransport = dyn Fn(&str, u16, &str) -> Result<()> + Send + Sync;
 
 pub struct CastService {
@@ -191,6 +205,8 @@ pub struct CastService {
     managed_sessions: RwLock<HashMap<String, ManagedCastSession>>,
     #[cfg(test)]
     test_control_transport: RwLock<Option<Arc<TestControlTransport>>>,
+    #[cfg(test)]
+    test_route: RwLock<Option<Arc<TestRoute>>>,
     #[cfg(test)]
     runtime_settings_applied: std::sync::atomic::AtomicUsize,
 }
@@ -233,6 +249,8 @@ impl CastService {
             managed_sessions: RwLock::new(HashMap::new()),
             #[cfg(test)]
             test_control_transport: RwLock::new(None),
+            #[cfg(test)]
+            test_route: RwLock::new(None),
             #[cfg(test)]
             runtime_settings_applied: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -413,32 +431,22 @@ impl CastService {
         *self.test_control_transport.write() = Some(transport);
     }
 
-    pub fn media_base_url(&self) -> &str {
-        &self.config.media_base_url
+    /// The origin this receiver should fetch media from, or why none works.
+    pub fn media_origin_for(&self, receiver: IpAddr) -> Result<MediaOrigin, MediaOriginError> {
+        #[cfg(test)]
+        if let Some(route) = self.test_route.read().clone() {
+            return select_media_origin(&self.config.media_origin, receiver, |ip| route(ip));
+        }
+        select_media_origin(
+            &self.config.media_origin,
+            receiver,
+            media_origin::route_local_address,
+        )
     }
 
-    pub fn validate_advertised_media_url(&self) -> Result<()> {
-        let url = reqwest::Url::parse(&self.config.media_base_url)
-            .context("Advertised Cast media URL is invalid")?;
-        if !matches!(url.scheme(), "http" | "https") {
-            anyhow::bail!("Advertised Cast media URL must use HTTP or HTTPS");
-        }
-        match url
-            .host()
-            .context("Advertised Cast media URL has no host")?
-        {
-            Host::Ipv4(address) if address.is_loopback() || address.is_unspecified() => {
-                anyhow::bail!(
-                    "Advertised Cast media URL points at a loopback/unspecified address; configure LIBRARIAN_ADVERTISED_MEDIA_URL"
-                )
-            }
-            Host::Ipv6(address) if address.is_loopback() || address.is_unspecified() => {
-                anyhow::bail!(
-                    "Advertised Cast media URL points at a loopback/unspecified address; configure LIBRARIAN_ADVERTISED_MEDIA_URL"
-                )
-            }
-            _ => Ok(()),
-        }
+    #[cfg(test)]
+    pub(crate) fn set_test_route(&self, route: Arc<TestRoute>) {
+        *self.test_route.write() = Some(route);
     }
 
     pub fn mint_grant(&self, claims: &CastGrantClaims) -> Result<String> {
@@ -764,65 +772,22 @@ impl CastService {
         self.discovered_devices.read().values().cloned().collect()
     }
 
-    pub fn infer_content_type(path: &str, content_type: Option<&str>) -> String {
-        if let Some(ct) = content_type {
-            let trimmed = ct.trim();
-            if Self::is_mime_content_type(trimmed) {
-                return trimmed.to_string();
-            }
-        }
-
-        let ext = std::path::Path::new(path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-
-        match ext.as_str() {
-            "mp4" | "m4v" => "video/mp4",
-            "mkv" => "video/x-matroska",
-            "webm" => "video/webm",
-            "avi" => "video/x-msvideo",
-            "mov" => "video/quicktime",
-            "wmv" => "video/x-ms-wmv",
-            "mp3" => "audio/mpeg",
-            "flac" => "audio/flac",
-            "aac" => "audio/aac",
-            "m4a" => "audio/mp4",
-            _ => "video/mp4",
-        }
-        .to_string()
-    }
-
-    fn is_mime_content_type(value: &str) -> bool {
-        let essence = value.split(';').next().unwrap_or_default().trim();
-        let Some((media_type, subtype)) = essence.split_once('/') else {
-            return false;
-        };
-        let is_token = |part: &str| {
-            !part.is_empty()
-                && part.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric()
-                        || matches!(
-                            byte,
-                            b'!' | b'#'
-                                | b'$'
-                                | b'%'
-                                | b'&'
-                                | b'\''
-                                | b'*'
-                                | b'+'
-                                | b'-'
-                                | b'.'
-                                | b'^'
-                                | b'_'
-                                | b'`'
-                                | b'|'
-                                | b'~'
-                        )
-                })
-        };
-        is_token(media_type) && is_token(subtype)
+    /// The MIME type sent in the receiver's LOAD request for a direct stream:
+    /// the same answer `/stream` serves (`services::media_type`).
+    pub fn infer_content_type(
+        path: &str,
+        content_type: Option<&str>,
+        container: Option<&str>,
+        video_codec: Option<&str>,
+        audio_codec: Option<&str>,
+    ) -> String {
+        crate::services::media_type::media_content_type(
+            path,
+            content_type,
+            container,
+            video_codec,
+            audio_codec,
+        )
     }
 
     pub async fn cast_media(
@@ -1669,9 +1634,13 @@ impl Service for CastService {
         let devices = self.discovered_devices.read().len();
         let status = self.discovery_status.read().clone();
         let message = format!(
-            "{} discovered device(s); advertised media origin {}; last successful discovery {}",
+            "{} discovered device(s); media origin {}; last successful discovery {}",
             devices,
-            self.config.media_base_url,
+            if self.config.media_origin.advertised_media_url.is_some() {
+                "from LIBRARIAN_ADVERTISED_MEDIA_URL"
+            } else {
+                "chosen per receiver"
+            },
             status.last_success_at.as_deref().unwrap_or("never")
         );
         Ok(if let Some(error) = status.last_error {
@@ -2022,7 +1991,7 @@ mod tests {
     #[test]
     fn infer_content_type_uses_valid_mime_value() {
         assert_eq!(
-            CastService::infer_content_type("movie.mkv", Some(" video/mp4 ")),
+            CastService::infer_content_type("movie.mkv", Some(" video/mp4 "), None, None, None),
             "video/mp4"
         );
     }
@@ -2030,11 +1999,11 @@ mod tests {
     #[test]
     fn infer_content_type_replaces_generic_media_kind() {
         assert_eq!(
-            CastService::infer_content_type("movie.mkv", Some("video")),
+            CastService::infer_content_type("movie.mkv", Some("video"), None, None, None),
             "video/x-matroska"
         );
         assert_eq!(
-            CastService::infer_content_type("song.flac", Some("audio")),
+            CastService::infer_content_type("song.flac", Some("audio"), None, None, None),
             "audio/flac"
         );
     }

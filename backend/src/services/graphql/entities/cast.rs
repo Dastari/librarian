@@ -147,9 +147,6 @@ impl CastMutations {
                 "Member issuing authority required",
             ));
         }
-        cast.validate_advertised_media_url()
-            .map_err(|error| async_graphql::Error::new(error.to_string()))?;
-
         let device = match query_device_by_id(manager, &auth_user, &input.device_id).await? {
             Some(device) => device,
             None => {
@@ -236,6 +233,31 @@ impl CastMutations {
         let (receiver_address, receiver_port) =
             crate::services::cast::CastService::validate_target(&device.address, device.port)
                 .map_err(|error| async_graphql::Error::new(error.to_string()))?;
+        // The receiver fetches from the address that reaches it (Q157). An
+        // address it cannot reach is explained now rather than after a LOAD
+        // the receiver can only answer with a blank screen.
+        let media_origin = match cast.media_origin_for(receiver_address) {
+            Ok(origin) => origin,
+            Err(error) => {
+                tracing::warn!(
+                    cast_device_id = %input.device_id,
+                    receiver_family = crate::services::cast::media_origin::family(receiver_address),
+                    reason = %error,
+                    "No receiver-reachable Cast media address"
+                );
+                return Ok(CastSessionOperationResult {
+                    success: false,
+                    session: None,
+                    error: Some(error.to_string()),
+                });
+            }
+        };
+        tracing::debug!(
+            cast_device_id = %input.device_id,
+            media_origin_source = media_origin.source.as_str(),
+            receiver_family = crate::services::cast::media_origin::family(receiver_address),
+            "Selected Cast media address"
+        );
         let start_position = crate::services::cast::CastService::validate_position(
             input.start_position.unwrap_or(0.0),
         )
@@ -266,6 +288,9 @@ impl CastMutations {
                 crate::services::cast::CastService::infer_content_type(
                     &media_file.path,
                     media_file.content_type.as_deref(),
+                    media_file.container.as_deref(),
+                    media_file.video_codec.as_deref(),
+                    media_file.audio_codec.as_deref(),
                 ),
             ),
             CastPlaybackMode::Remux | CastPlaybackMode::Transcode => (
@@ -343,7 +368,7 @@ impl CastMutations {
             .map_err(|error| async_graphql::Error::new(error.to_string()))?;
         let mut stream_url = format!(
             "{}{}?castGrant={}",
-            cast.media_base_url().trim_end_matches('/'),
+            media_origin.base_url,
             session.stream_url,
             urlencoding::encode(&grant)
         );

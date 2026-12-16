@@ -167,6 +167,9 @@ tokio-tungstenite = "0.29.0"
 # the lock graph through agql-auth.
 sha1 = "0.10.6"
 hmac-sha1-compat = { package = "hmac", version = "0.12.1" }
+# Drives the real Axum router in-process with a synthetic receiver peer address
+# (`api/media_cast_tests.rs`); already in the lock graph through axum.
+tower = { version = "0.5.3", features = ["util"] }
 # regex is already a main dependency, but we use it in tests too
 
 [patch.crates-io]

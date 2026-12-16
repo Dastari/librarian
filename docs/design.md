@@ -314,6 +314,9 @@ The system must optimize for these real user expectations:
 - **Receiver access**: Cast grants bind the issuing login session, media owner and receiver
   address/device/port. Every receiver fetch and checkpoint rechecks current authority. Grants last
   the known duration plus two hours, bounded to 4–24 hours; longer use requires recasting.
+- **Receiver delivery**: each receiver is sent the server address that reaches it, receiver CORS
+  is granted only to requests carrying a valid grant, and files are cast as the type analysis
+  measured (Q157).
 
 ---
 
@@ -3300,3 +3303,38 @@ in the URL (Chrome on desktop and Android only); (2) "Play on" a Librarian app: 
 browser) holds a live connection to the server, so a phone anywhere can tell it what to play, as Plex and Spotify
 Connect do; (3) a small helper on the home network that relays discovery and control for DLNA, which browsers
 cannot speak.
+
+### Q157: How does a Chromecast reach and play what Librarian sends it?
+**Answer:** Three rules, all on the receiver's side of the LOAD (`services/cast/media_origin.rs`,
+`services/media_type.rs`, `api/media.rs::cast_receiver_cors`).
+- **Address.** There is no single "server IP" on a NAS with a LAN, a VLAN and Docker bridges, so the media
+  origin is chosen per receiver at cast time: `LIBRARIAN_ADVERTISED_MEDIA_URL` when set (a proxy or a DNS
+  name is the operator's call); else the one address the server listens on when `HOST` names one; else the
+  local address of the operating system's route to the receiver (a connected UDP socket, nothing sent).
+  Addresses that cannot work are refused before any session or grant exists, with a message that names the
+  setting to change: a loopback or link-local override, a loopback listener, an IPv6 receiver behind the
+  IPv4-only default listener (`HOST=::` serves both), no route, or a route only through an IPv6 link-local
+  address (a zone cannot travel in a receiver URL). Logs record how the address was chosen and its family,
+  never the address. A dual-stack listener's `::ffff:a.b.c.d` peers match their IPv4 grants.
+- **CORS.** The Default Media Receiver is a page on Google's origin that fetches manifests, segments and
+  ranged files with XHR, so it needs CORS; the app-wide policy (an allowlist with credentials) must not
+  widen for it. A middleware outside that layer handles only `/api/media/{id}/stream` and
+  `/api/media/{id}/hls/...` requests whose query carries `castGrant`. A preflight is answered there after the
+  same grant check a fetch gets (signature, expiry, file, peer address, live session and ownership):
+  `GET, HEAD, OPTIONS`, `Range` among the allowed headers. Other methods get `Access-Control-Allow-Origin: *`
+  and exposed `Content-Length`, `Content-Range`, `Accept-Ranges` and `Content-Type` only when the handler
+  authorized the grant (failures it then produced included, so a receiver can read its 416). No credentials
+  are ever allowed: the URL's grant is the whole authority and works only from the receiver's address. Any
+  other path, a grant-less media request, or a grant that fails gets no receiver CORS.
+- **Ranges and lengths.** `/stream` answers `HEAD`, single ranges, open and suffix ranges, and refuses past-end
+  or multipart ranges with 416 and `bytes */size`. HLS playlists carry `Content-Length`; segments carry it and
+  answer single ranges too. Seeking in HLS is a segment fetch; on-demand transcodes list the whole title.
+- **Types.** One function decides the type for `/stream` and for LOAD. The analysed container and streams win
+  over the name and the stored kind (scans store the bare `video`/`audio`): an MP4 family file with no
+  picture (cover art does not count) is `audio/mp4`, so M4B audiobooks and audio-only MP4 are never sent as
+  video; Ogg (Vorbis or Opus) is `audio/ogg` (`audio/opus` names the RTP payload), WAV `audio/wav`, FLAC
+  `audio/flac`, MP3 `audio/mpeg`, WebM/Matroska audio `audio/webm`/`audio/x-matroska`. Unanalysed files fall
+  back to the extension, then to the stored kind. Video keeps `video/mp4`, `video/webm` and
+  `video/x-matroska`.
+- **Not here:** session controls (play, pause, seek, volume from Librarian) are a separate change. Physical
+  receiver checks are listed in `docs/playback-acceptance.md`.

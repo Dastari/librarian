@@ -310,7 +310,11 @@ impl TestApp {
         }
         if options.with_cast {
             builder = builder.add_service(CastServiceConfig {
-                media_base_url: origin.clone(),
+                media_origin: librarian::services::cast::media_origin::MediaOriginConfig {
+                    advertised_media_url: Some(origin.clone()),
+                    listen_host: config.host.clone(),
+                    port,
+                },
                 auto_discovery: false,
                 discovery_interval_secs: config.cast_discovery_interval_secs,
                 discovery_timeout_ms: config.cast_discovery_timeout_ms,

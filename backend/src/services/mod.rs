@@ -52,6 +52,7 @@ pub mod logging;
 pub mod login_rate_limit;
 pub mod lyrics;
 pub mod manager;
+pub mod media_type;
 pub mod metadata;
 pub mod music_rules;
 pub mod network_servers;

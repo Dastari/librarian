@@ -9,11 +9,15 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
+use axum::extract::Request;
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
 use axum::http::header::{
-    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
+    ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS,
+    ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS,
+    ACCESS_CONTROL_MAX_AGE, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
 };
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use graphql_orm::graphql::filters::{IntFilter, StringFilter};
@@ -96,142 +100,148 @@ async fn stream_media(
     Query(params): Query<StreamParams>,
 ) -> Result<Response, StatusCode> {
     let media_file = fetch_media_file(&state, &file_id).await?;
-    if let Some(grant) = params.cast_grant.as_deref() {
+    let cast = if let Some(grant) = params.cast_grant.as_deref() {
         authorize_cast_grant(&state, grant, &file_id, peer).await?;
+        true
     } else {
         authorize_browser_media(&state, &headers, &media_file).await?;
-    }
-    queue_previews_for_playback(&file_id).await;
-    let storage = library_storage();
+        false
+    };
+    let result: Result<Response, StatusCode> = async {
+        queue_previews_for_playback(&file_id).await;
+        let storage = library_storage();
 
-    match storage.exists(&media_file.path).await {
-        Ok(true) => {}
-        Err(e) if e.kind() == StorageErrorKind::Unavailable => {
-            warn!(
+        match storage.exists(&media_file.path).await {
+            Ok(true) => {}
+            Err(e) if e.kind() == StorageErrorKind::Unavailable => {
+                warn!(
+                    media_file_id = %file_id,
+                    media_file_path = %media_file.path,
+                    error = %e,
+                    "Media stream storage is unavailable: media_file_id={}, path={}, error={}",
+                    file_id,
+                    media_file.path,
+                    e
+                );
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            // A path that cannot be checked is served as missing, as it always was.
+            Ok(false) | Err(_) => {
+                warn!(
+                    media_file_id = %file_id,
+                    media_file_path = %media_file.path,
+                    "Media stream path does not exist: media_file_id={}, path={}",
+                    file_id,
+                    media_file.path
+                );
+                return Err(StatusCode::NOT_FOUND);
+            }
+        }
+
+        let OpenedRead {
+            reader: mut file,
+            meta: metadata,
+        } = storage.open_read(&media_file.path).await.map_err(|e| {
+            error!(
                 media_file_id = %file_id,
                 media_file_path = %media_file.path,
                 error = %e,
-                "Media stream storage is unavailable: media_file_id={}, path={}, error={}",
+                "Failed opening media file for stream: media_file_id={}, path={}, error={}",
                 file_id,
                 media_file.path,
                 e
             );
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
-        }
-        // A path that cannot be checked is served as missing, as it always was.
-        Ok(false) | Err(_) => {
-            warn!(
-                media_file_id = %file_id,
-                media_file_path = %media_file.path,
-                "Media stream path does not exist: media_file_id={}, path={}",
-                file_id,
-                media_file.path
-            );
-            return Err(StatusCode::NOT_FOUND);
-        }
-    }
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+        let file_size = metadata.size;
+        let content_type = served_content_type(&media_file);
 
-    let OpenedRead {
-        reader: mut file,
-        meta: metadata,
-    } = storage.open_read(&media_file.path).await.map_err(|e| {
-        error!(
-            media_file_id = %file_id,
-            media_file_path = %media_file.path,
-            error = %e,
-            "Failed opening media file for stream: media_file_id={}, path={}, error={}",
-            file_id,
-            media_file.path,
-            e
-        );
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-    let file_size = metadata.size;
-    let content_type = get_content_type(&media_file.path);
+        let range = if let Some(value) = headers.get(RANGE) {
+            let parsed = value
+                .to_str()
+                .ok()
+                .and_then(|value| parse_range_header(value, file_size));
+            if headers.get_all(RANGE).iter().count() != 1 || parsed.is_none() {
+                return Ok(Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(CONTENT_RANGE, format!("bytes */{file_size}"))
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(CONTENT_LENGTH, "0")
+                    .body(Body::empty())
+                    .expect("valid range rejection"));
+            }
+            parsed
+        } else {
+            None
+        };
 
-    let range = if let Some(value) = headers.get(RANGE) {
-        let parsed = value
-            .to_str()
-            .ok()
-            .and_then(|value| parse_range_header(value, file_size));
-        if headers.get_all(RANGE).iter().count() != 1 || parsed.is_none() {
-            return Ok(Response::builder()
-                .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                .header(CONTENT_RANGE, format!("bytes */{file_size}"))
-                .header(ACCEPT_RANGES, "bytes")
-                .header(CONTENT_LENGTH, "0")
-                .body(Body::empty())
-                .expect("valid range rejection"));
-        }
-        parsed
-    } else {
-        None
-    };
-
-    match range {
-        Some((start, end)) => {
-            let length = end - start + 1;
-            debug!(
-                media_file_id = %file_id,
-                start = start,
-                end = end,
-                length = length,
-                file_size = file_size,
-                "Serving partial media content: media_file_id={}, bytes={}-{}, total_size={}",
-                file_id,
-                start,
-                end,
-                file_size
-            );
-
-            file.seek(SeekFrom::Start(start)).await.map_err(|e| {
-                error!(
+        match range {
+            Some((start, end)) => {
+                let length = end - start + 1;
+                debug!(
                     media_file_id = %file_id,
-                    error = %e,
-                    "Failed seeking media stream: media_file_id={}, error={}",
+                    start = start,
+                    end = end,
+                    length = length,
+                    file_size = file_size,
+                    "Serving partial media content: media_file_id={}, bytes={}-{}, total_size={}",
                     file_id,
-                    e
+                    start,
+                    end,
+                    file_size
                 );
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?;
 
-            let limited_file = file.take(length);
-            let stream = ReaderStream::new(limited_file);
-            let body = Body::from_stream(stream);
-            let content_range = format!("bytes {}-{}/{}", start, end, file_size);
+                file.seek(SeekFrom::Start(start)).await.map_err(|e| {
+                    error!(
+                        media_file_id = %file_id,
+                        error = %e,
+                        "Failed seeking media stream: media_file_id={}, error={}",
+                        file_id,
+                        e
+                    );
+                    StatusCode::INTERNAL_SERVER_ERROR
+                })?;
 
-            Ok(Response::builder()
-                .status(StatusCode::PARTIAL_CONTENT)
-                .header(CONTENT_TYPE, content_type)
-                .header(CONTENT_LENGTH, length.to_string())
-                .header(CONTENT_RANGE, content_range)
-                .header(ACCEPT_RANGES, "bytes")
-                .header(CACHE_CONTROL, "private, max-age=3600")
-                .body(body)
-                .expect("valid partial content response"))
-        }
-        None => {
-            debug!(
-                media_file_id = %file_id,
-                file_size = file_size,
-                "Serving full media content: media_file_id={}, total_size={}",
-                file_id,
-                file_size
-            );
+                let limited_file = file.take(length);
+                let stream = ReaderStream::new(limited_file);
+                let body = Body::from_stream(stream);
+                let content_range = format!("bytes {}-{}/{}", start, end, file_size);
 
-            let stream = ReaderStream::new(file);
-            let body = Body::from_stream(stream);
+                Ok(Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(CONTENT_TYPE, content_type)
+                    .header(CONTENT_LENGTH, length.to_string())
+                    .header(CONTENT_RANGE, content_range)
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(CACHE_CONTROL, "private, max-age=3600")
+                    .body(body)
+                    .expect("valid partial content response"))
+            }
+            None => {
+                debug!(
+                    media_file_id = %file_id,
+                    file_size = file_size,
+                    "Serving full media content: media_file_id={}, total_size={}",
+                    file_id,
+                    file_size
+                );
 
-            Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header(CONTENT_TYPE, content_type)
-                .header(CONTENT_LENGTH, file_size.to_string())
-                .header(ACCEPT_RANGES, "bytes")
-                .header(CACHE_CONTROL, "private, max-age=3600")
-                .body(body)
-                .expect("valid full content response"))
+                let stream = ReaderStream::new(file);
+                let body = Body::from_stream(stream);
+
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, content_type)
+                    .header(CONTENT_LENGTH, file_size.to_string())
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(CACHE_CONTROL, "private, max-age=3600")
+                    .body(body)
+                    .expect("valid full content response"))
+            }
         }
     }
+    .await;
+    if cast { cast_scoped(result) } else { result }
 }
 
 /// Get media file information
@@ -252,7 +262,7 @@ async fn media_info(
         .exists(&media_file.path)
         .await
         .unwrap_or(false);
-    let content_type = get_content_type(&media_file.path);
+    let content_type = served_content_type(&media_file);
 
     let chromecast_compatible = is_chromecast_compatible(
         media_file.container.as_deref(),
@@ -335,7 +345,7 @@ async fn hls_playlist(
     Query(params): Query<StreamParams>,
 ) -> Result<Response, StatusCode> {
     let media_file = fetch_media_file(&state, &file_id).await?;
-    if let Some(grant) = params.cast_grant.as_deref() {
+    let cast = if let Some(grant) = params.cast_grant.as_deref() {
         let session = authorize_cast_grant(&state, grant, &file_id, peer).await?;
         let requested_mode = params
             .cast_mode
@@ -345,113 +355,121 @@ async fn hls_playlist(
         if session.playback_decision.as_deref() != Some(requested_mode.as_str()) {
             return Err(StatusCode::UNAUTHORIZED);
         }
+        true
     } else {
         authorize_browser_media(&state, &headers, &media_file).await?;
-    }
-    queue_previews_for_playback(&file_id).await;
-    if !library_storage()
-        .exists(&media_file.path)
-        .await
-        .unwrap_or(false)
-    {
-        warn!(
-            media_file_id = %file_id,
-            media_file_path = %media_file.path,
-            "HLS playlist requested but source path does not exist: media_file_id={}, path={}",
-            file_id,
-            media_file.path
-        );
-        return Err(StatusCode::NOT_FOUND);
-    }
+        false
+    };
+    let result: Result<Response, StatusCode> = async {
+        queue_previews_for_playback(&file_id).await;
+        if !library_storage()
+            .exists(&media_file.path)
+            .await
+            .unwrap_or(false)
+        {
+            warn!(
+                media_file_id = %file_id,
+                media_file_path = %media_file.path,
+                "HLS playlist requested but source path does not exist: media_file_id={}, path={}",
+                file_id,
+                media_file.path
+            );
+            return Err(StatusCode::NOT_FOUND);
+        }
 
-    let selected_audio = selected_audio_stream(&state, &file_id, params.audio_stream).await?;
-    let burn = selected_burn(&state, &media_file, params.burn_subtitle.as_deref()).await?;
-    let kind = hls_kind(&media_file, &params, selected_audio.as_ref(), burn.as_ref())?;
+        let selected_audio = selected_audio_stream(&state, &file_id, params.audio_stream).await?;
+        let burn = selected_burn(&state, &media_file, params.burn_subtitle.as_deref()).await?;
+        let kind = hls_kind(&media_file, &params, selected_audio.as_ref(), burn.as_ref())?;
 
-    let transcode = state.services.get_transcode().await.ok_or_else(|| {
-        error!(
-            media_file_id = %file_id,
-            "Transcode service unavailable for HLS playlist request: media_file_id={}",
-            file_id
-        );
-        StatusCode::SERVICE_UNAVAILABLE
-    })?;
-
-    // With a known length the whole file is listed up front and encoded as it's asked for, so
-    // it can be scrubbed end to end. Stream copies can't do this: their segments are cut at the
-    // source's key frames, so where one starts isn't known until it has been written.
-    if let Some(duration) = on_demand_duration(kind, &media_file) {
-        let bytes = rewrite_playlist(ffmpeg::vod_playlist(duration).as_bytes(), &params)?;
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "application/vnd.apple.mpegurl")
-            .header(CACHE_CONTROL, "private, no-cache")
-            .body(Body::from(bytes))
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    let input = tool_input_path(&media_file.path).await.map_err(|e| {
-        error!(
-            media_file_id = %file_id,
-            media_file_path = %media_file.path,
-            error = %e,
-            "Cannot give ffmpeg access to the source file: media_file_id={}, path={}, error={}",
-            file_id,
-            media_file.path,
-            e
-        );
-        StatusCode::SERVICE_UNAVAILABLE
-    })?;
-    let output_dir = transcode
-        .get_or_start_session_with_audio(&file_id, &input, kind, params.audio_stream)
-        .await
-        .map_err(|e| {
+        let transcode = state.services.get_transcode().await.ok_or_else(|| {
             error!(
                 media_file_id = %file_id,
+                "Transcode service unavailable for HLS playlist request: media_file_id={}",
+                file_id
+            );
+            StatusCode::SERVICE_UNAVAILABLE
+        })?;
+
+        // With a known length the whole file is listed up front and encoded as it's asked for, so
+        // it can be scrubbed end to end. Stream copies can't do this: their segments are cut at the
+        // source's key frames, so where one starts isn't known until it has been written.
+        if let Some(duration) = on_demand_duration(kind, &media_file) {
+            let bytes = rewrite_playlist(ffmpeg::vod_playlist(duration).as_bytes(), &params)?;
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/vnd.apple.mpegurl")
+                .header(CONTENT_LENGTH, bytes.len())
+                .header(CACHE_CONTROL, "private, no-cache")
+                .body(Body::from(bytes))
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+        }
+
+        let input = tool_input_path(&media_file.path).await.map_err(|e| {
+            error!(
+                media_file_id = %file_id,
+                media_file_path = %media_file.path,
                 error = %e,
-                "Failed to start HLS session: media_file_id={}, error={}",
+                "Cannot give ffmpeg access to the source file: media_file_id={}, path={}, error={}",
+                file_id,
+                media_file.path,
+                e
+            );
+            StatusCode::SERVICE_UNAVAILABLE
+        })?;
+        let output_dir = transcode
+            .get_or_start_session_with_audio(&file_id, &input, kind, params.audio_stream)
+            .await
+            .map_err(|e| {
+                error!(
+                    media_file_id = %file_id,
+                    error = %e,
+                    "Failed to start HLS session: media_file_id={}, error={}",
+                    file_id,
+                    e
+                );
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+
+        let playlist_path = output_dir.join(PLAYLIST_FILENAME);
+        if !wait_for_nonempty_file(
+            &playlist_path,
+            Duration::from_millis(250),
+            Duration::from_secs(20),
+        )
+        .await
+        {
+            warn!(
+                media_file_id = %file_id,
+                playlist_path = %playlist_path.display(),
+                "Timed out waiting for HLS playlist to be generated: media_file_id={}",
+                file_id
+            );
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        let mut bytes = tokio::fs::read(&playlist_path).await.map_err(|e| {
+            error!(
+                media_file_id = %file_id,
+                playlist_path = %playlist_path.display(),
+                error = %e,
+                "Failed reading HLS playlist: media_file_id={}, error={}",
                 file_id,
                 e
             );
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+        bytes = rewrite_playlist(&bytes, &params)?;
 
-    let playlist_path = output_dir.join(PLAYLIST_FILENAME);
-    if !wait_for_nonempty_file(
-        &playlist_path,
-        Duration::from_millis(250),
-        Duration::from_secs(20),
-    )
-    .await
-    {
-        warn!(
-            media_file_id = %file_id,
-            playlist_path = %playlist_path.display(),
-            "Timed out waiting for HLS playlist to be generated: media_file_id={}",
-            file_id
-        );
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/vnd.apple.mpegurl")
+            .header(CONTENT_LENGTH, bytes.len())
+            .header(CACHE_CONTROL, "private, no-cache")
+            .body(Body::from(bytes))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
     }
-
-    let mut bytes = tokio::fs::read(&playlist_path).await.map_err(|e| {
-        error!(
-            media_file_id = %file_id,
-            playlist_path = %playlist_path.display(),
-            error = %e,
-            "Failed reading HLS playlist: media_file_id={}, error={}",
-            file_id,
-            e
-        );
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-    bytes = rewrite_playlist(&bytes, &params)?;
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, "application/vnd.apple.mpegurl")
-        .header(CACHE_CONTROL, "private, no-cache")
-        .body(Body::from(bytes))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    .await;
+    if cast { cast_scoped(result) } else { result }
 }
 
 /// Serve one `.ts` segment for an already-started HLS session. Same auth
@@ -464,104 +482,105 @@ async fn hls_segment(
     Query(mut params): Query<StreamParams>,
 ) -> Result<Response, StatusCode> {
     let media_file = fetch_media_file(&state, &file_id).await?;
-    if let Some(grant) = params.cast_grant.as_deref() {
+    let cast = if let Some(grant) = params.cast_grant.as_deref() {
         let session = authorize_cast_grant(&state, grant, &file_id, peer).await?;
         // Older playlists carried only the grant. Resolve their variant from
         // the already-authorized Cast session while new URIs carry castMode.
         if params.cast_mode.is_none() {
             params.cast_mode = session.playback_decision;
         }
+        true
     } else {
         authorize_browser_media(&state, &headers, &media_file).await?;
-    }
-
-    let selected_audio = selected_audio_stream(&state, &file_id, params.audio_stream).await?;
-    let burn = selected_burn(&state, &media_file, params.burn_subtitle.as_deref()).await?;
-    let kind = hls_kind(&media_file, &params, selected_audio.as_ref(), burn.as_ref())?;
-
-    let Some(segment_name) = sanitize_segment_name(&segment) else {
-        warn!(
-            media_file_id = %file_id,
-            segment = %segment,
-            "Rejected HLS segment request with unsafe name: media_file_id={}, segment={}",
-            file_id,
-            segment
-        );
-        return Err(StatusCode::BAD_REQUEST);
+        false
     };
+    let result: Result<Response, StatusCode> = async {
+        let selected_audio = selected_audio_stream(&state, &file_id, params.audio_stream).await?;
+        let burn = selected_burn(&state, &media_file, params.burn_subtitle.as_deref()).await?;
+        let kind = hls_kind(&media_file, &params, selected_audio.as_ref(), burn.as_ref())?;
 
-    let transcode = state
-        .services
-        .get_transcode()
-        .await
-        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let Some(segment_name) = sanitize_segment_name(&segment) else {
+            warn!(
+                media_file_id = %file_id,
+                segment = %segment,
+                "Rejected HLS segment request with unsafe name: media_file_id={}, segment={}",
+                file_id,
+                segment
+            );
+            return Err(StatusCode::BAD_REQUEST);
+        };
 
-    if let Some(duration) = on_demand_duration(kind, &media_file) {
-        return on_demand_segment_response(
-            &transcode,
-            &media_file,
-            kind,
-            params.audio_stream,
-            burn.as_ref(),
-            segment_name,
-            duration,
+        let transcode = state
+            .services
+            .get_transcode()
+            .await
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+
+        if let Some(duration) = on_demand_duration(kind, &media_file) {
+            return on_demand_segment_response(
+                &transcode,
+                &media_file,
+                kind,
+                params.audio_stream,
+                burn.as_ref(),
+                segment_name,
+                duration,
+            )
+            .await
+            .map(|bytes| bytes_response(bytes, "video/mp2t", &headers));
+        }
+        if burn.is_some() {
+            // A burned-in variant is only ever encoded on demand.
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+
+        let Some(output_dir) = transcode
+            .touch_session_with_audio(&file_id, kind, params.audio_stream)
+            .await
+        else {
+            warn!(
+                media_file_id = %file_id,
+                "HLS segment requested with no active transcode session: media_file_id={}",
+                file_id
+            );
+            return Err(StatusCode::NOT_FOUND);
+        };
+
+        let segment_path = output_dir.join(segment_name);
+        if !wait_for_nonempty_file(
+            &segment_path,
+            Duration::from_millis(200),
+            Duration::from_secs(15),
         )
-        .await;
-    }
-    if burn.is_some() {
-        // A burned-in variant is only ever encoded on demand.
-        return Err(StatusCode::UNPROCESSABLE_ENTITY);
-    }
-
-    let Some(output_dir) = transcode
-        .touch_session_with_audio(&file_id, kind, params.audio_stream)
         .await
-    else {
-        warn!(
-            media_file_id = %file_id,
-            "HLS segment requested with no active transcode session: media_file_id={}",
-            file_id
-        );
-        return Err(StatusCode::NOT_FOUND);
-    };
+        {
+            warn!(
+                media_file_id = %file_id,
+                segment = %segment_name,
+                "Timed out waiting for HLS segment to be generated: media_file_id={}, segment={}",
+                file_id,
+                segment_name
+            );
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
 
-    let segment_path = output_dir.join(segment_name);
-    if !wait_for_nonempty_file(
-        &segment_path,
-        Duration::from_millis(200),
-        Duration::from_secs(15),
-    )
-    .await
-    {
-        warn!(
-            media_file_id = %file_id,
-            segment = %segment_name,
-            "Timed out waiting for HLS segment to be generated: media_file_id={}, segment={}",
-            file_id,
-            segment_name
-        );
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = tokio::fs::read(&segment_path).await.map_err(|e| {
+            error!(
+                media_file_id = %file_id,
+                segment = %segment_name,
+                error = %e,
+                "Failed reading HLS segment: media_file_id={}, segment={}, error={}",
+                file_id,
+                segment_name,
+                e
+            );
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+
+        Ok(bytes_response(bytes, "video/mp2t", &headers))
     }
-
-    let bytes = tokio::fs::read(&segment_path).await.map_err(|e| {
-        error!(
-            media_file_id = %file_id,
-            segment = %segment_name,
-            error = %e,
-            "Failed reading HLS segment: media_file_id={}, segment={}, error={}",
-            file_id,
-            segment_name,
-            e
-        );
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, "video/mp2t")
-        .header(CACHE_CONTROL, "private, max-age=3600")
-        .body(Body::from(bytes))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    .await;
+    if cast { cast_scoped(result) } else { result }
 }
 
 /// How long one request waits for a segment. The first after a seek has to start `ffmpeg` and decode
@@ -595,7 +614,7 @@ async fn on_demand_segment_response(
     burn: Option<&ffmpeg::BurnIn>,
     segment_name: &str,
     duration: u32,
-) -> Result<Response, StatusCode> {
+) -> Result<Vec<u8>, StatusCode> {
     let segment = session::segment_number(segment_name)
         .filter(|segment| *segment < ffmpeg::segment_count(duration))
         .ok_or(StatusCode::NOT_FOUND)?;
@@ -653,12 +672,7 @@ async fn on_demand_segment_response(
     let bytes = tokio::fs::read(&path)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, "video/mp2t")
-        .header(CACHE_CONTROL, "private, max-age=3600")
-        .body(Body::from(bytes))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    Ok(bytes)
 }
 
 /// Poll for a file to exist and be non-empty, up to `timeout`. ffmpeg writes
@@ -1237,13 +1251,157 @@ async fn authorize_cast_grant(
         .receiver_address
         .parse()
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
-    if receiver_ip != peer.ip() {
+    // A dual-stack listener reports IPv4 receivers as `::ffff:a.b.c.d`.
+    if receiver_ip.to_canonical() != peer.ip().to_canonical() {
         return Err(StatusCode::UNAUTHORIZED);
     }
 
     crate::graphql::entities::cast::validate_cast_grant_authority(&state.services, &claims)
         .await
         .map_err(|_| StatusCode::UNAUTHORIZED)
+}
+
+/// The type `/stream` serves a file as: the same answer Cast LOAD sends (Q157).
+fn served_content_type(media_file: &MediaFileRecord) -> String {
+    crate::services::media_type::media_content_type(
+        &media_file.path,
+        None,
+        media_file.container.as_deref(),
+        media_file.video_codec.as_deref(),
+        media_file.audio_codec.as_deref(),
+    )
+}
+
+/// An in-memory body (an HLS segment) with explicit length and single-range
+/// support, so a receiver that probes or resumes a segment gets the bytes it
+/// asked for. Ranges follow `stream_media`: one range, 416 otherwise.
+fn bytes_response(bytes: Vec<u8>, content_type: &'static str, headers: &HeaderMap) -> Response {
+    let total = bytes.len() as u64;
+    let builder = Response::builder()
+        .header(CONTENT_TYPE, content_type)
+        .header(ACCEPT_RANGES, "bytes")
+        .header(CACHE_CONTROL, "private, max-age=3600");
+    let Some(value) = headers.get(RANGE) else {
+        return builder
+            .status(StatusCode::OK)
+            .header(CONTENT_LENGTH, total)
+            .body(Body::from(bytes))
+            .expect("valid segment response");
+    };
+    let parsed = value
+        .to_str()
+        .ok()
+        .and_then(|value| parse_range_header(value, total));
+    match parsed {
+        Some((start, end)) if headers.get_all(RANGE).iter().count() == 1 => {
+            let slice = bytes[start as usize..=end as usize].to_vec();
+            builder
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(CONTENT_LENGTH, slice.len())
+                .header(CONTENT_RANGE, format!("bytes {start}-{end}/{total}"))
+                .body(Body::from(slice))
+                .expect("valid partial segment response")
+        }
+        _ => builder
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(CONTENT_RANGE, format!("bytes */{total}"))
+            .header(CONTENT_LENGTH, "0")
+            .body(Body::empty())
+            .expect("valid segment range rejection"),
+    }
+}
+
+/// Marks a response to a request whose Cast grant was authorized, so
+/// [`cast_receiver_cors`] may expose it to the receiver's page.
+#[derive(Clone, Copy, Debug)]
+struct CastReceiverAccess;
+
+/// The handler result for a grant-authorized request, failures included (a
+/// receiver should be able to read a 416 or 503 it caused).
+fn cast_scoped(result: Result<Response, StatusCode>) -> Result<Response, StatusCode> {
+    let mut response = result.unwrap_or_else(IntoResponse::into_response);
+    response.extensions_mut().insert(CastReceiverAccess);
+    Ok(response)
+}
+
+/// Headers a receiver may send on a Cast media fetch. Range drives seeking.
+const CAST_ALLOWED_REQUEST_HEADERS: &str =
+    "range, if-range, accept, accept-language, content-language, content-type, cache-control";
+/// Headers the receiver's player must read to seek within and size a file.
+const CAST_EXPOSED_HEADERS: &str = "content-length, content-range, accept-ranges, content-type";
+
+/// The media file a Cast-capable URL names (`/api/media/{id}/stream` or
+/// `/api/media/{id}/hls/...`) when the query carries a grant; anything else
+/// keeps the application-wide CORS policy.
+fn cast_media_request(request: &Request) -> Option<(String, String)> {
+    let rest = request.uri().path().strip_prefix("/api/media/")?;
+    let (file_id, tail) = rest.split_once('/')?;
+    if file_id.is_empty() || !(tail == "stream" || tail.starts_with("hls/")) {
+        return None;
+    }
+    let grant = url::form_urlencoded::parse(request.uri().query()?.as_bytes())
+        .find(|(name, _)| name == "castGrant")
+        .map(|(_, value)| value.into_owned())
+        .filter(|value| !value.is_empty())?;
+    Some((file_id.to_string(), grant))
+}
+
+fn apply_cast_cors(headers: &mut HeaderMap) {
+    // No credentials ride along: the grant in the URL is the whole authority,
+    // and it only works from the receiver's own address.
+    headers.remove(ACCESS_CONTROL_ALLOW_CREDENTIALS);
+    headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    headers.insert(
+        ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static(CAST_EXPOSED_HEADERS),
+    );
+}
+
+/// Receiver CORS for Cast media (Q157). The Default Media Receiver is a web
+/// page on Google's origin that fetches manifests, segments and ranged files
+/// with XHR/fetch, so it needs CORS — but only for requests carrying a grant
+/// that is valid for this file from this peer. Preflights are answered here
+/// (the application-wide layer only knows the web app's origins); other
+/// methods are exposed only when the handler authorized the grant. Every
+/// other endpoint, and grant-less media requests, keep the app-wide policy.
+pub async fn cast_receiver_cors(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Some((file_id, grant)) = cast_media_request(&request) else {
+        return next.run(request).await;
+    };
+    if request.method() == Method::OPTIONS {
+        let Some(ConnectInfo(peer)) = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .copied()
+        else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        if let Err(status) = authorize_cast_grant(&state, &grant, &file_id, peer).await {
+            return status.into_response();
+        }
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        let headers = response.headers_mut();
+        apply_cast_cors(headers);
+        headers.insert(
+            ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, HEAD, OPTIONS"),
+        );
+        headers.insert(
+            ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static(CAST_ALLOWED_REQUEST_HEADERS),
+        );
+        headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+        return response;
+    }
+    let mut response = next.run(request).await;
+    if response.extensions().get::<CastReceiverAccess>().is_some() {
+        apply_cast_cors(response.headers_mut());
+    }
+    response
 }
 
 /// Parse one byte range. Reject multipart requests deterministically (416 at
@@ -1272,35 +1430,6 @@ pub(crate) fn parse_range_header(header: &str, file_size: u64) -> Option<(u64, u
         number(end)?.min(file_size - 1)
     };
     (start < file_size && start <= end).then_some((start, end))
-}
-
-/// Determine content type from file extension.
-fn get_content_type(path: &str) -> &'static str {
-    let ext = Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    match ext.as_str() {
-        "mp4" | "m4v" => "video/mp4",
-        "mkv" => "video/x-matroska",
-        "webm" => "video/webm",
-        "avi" => "video/x-msvideo",
-        "mov" => "video/quicktime",
-        "wmv" => "video/x-ms-wmv",
-        "mpg" | "mpeg" => "video/mpeg",
-        "ts" => "video/mp2t",
-        "m2ts" => "video/mp2t",
-        "mp3" => "audio/mpeg",
-        "flac" => "audio/flac",
-        "aac" => "audio/aac",
-        "m4a" => "audio/mp4",
-        "ogg" => "audio/ogg",
-        "opus" => "audio/opus",
-        "wav" => "audio/wav",
-        _ => "application/octet-stream",
-    }
 }
 
 /// Whether ffprobe's reported container is one a browser `<video>`/`<audio>`
@@ -1413,6 +1542,10 @@ fn needs_transcode(
         TranscodeDecision::Transcode
     }
 }
+
+#[cfg(test)]
+#[path = "media_cast_tests.rs"]
+mod cast_tests;
 
 #[cfg(test)]
 mod tests {

@@ -190,28 +190,12 @@ async fn async_main() -> anyhow::Result<()> {
         db_layer_state: Some(db_layer_state),
         ..LoggingServiceConfig::default()
     };
-    let cast_media_base_url = if let Some(url) = config.advertised_media_url.clone() {
-        url
-    } else {
-        let cast_base_host = config
-            .host
-            .clone()
-            .filter(|h| !h.trim().is_empty() && h != "0.0.0.0" && h != "::")
-            .or_else(|| local_ip_address::local_ip().ok().map(|ip| ip.to_string()))
-            .unwrap_or_else(|| "127.0.0.1".to_string());
-        let cast_base_host = cast_base_host
-            .parse::<std::net::IpAddr>()
-            .map(|address| match address {
-                std::net::IpAddr::V4(_) => address.to_string(),
-                std::net::IpAddr::V6(_) => format!("[{address}]"),
-            })
-            .unwrap_or(cast_base_host);
-        tracing::warn!(
-            cast_base_host,
-            "LIBRARIAN_ADVERTISED_MEDIA_URL is unset; Cast media URL was auto-detected and may be wrong on multi-interface hosts"
+    if config.advertised_media_url.is_none() {
+        // Never log the chosen address: it is a private network detail (Q157).
+        tracing::info!(
+            "LIBRARIAN_ADVERTISED_MEDIA_URL is unset; each Cast receiver is sent the address of the interface that routes to it"
         );
-        format!("http://{}:{}", cast_base_host, config.port)
-    };
+    }
     let auth_config = AuthConfig::from_env()?;
 
     let services = ServicesManager::builder()
@@ -241,7 +225,11 @@ async fn async_main() -> anyhow::Result<()> {
             ..TorrentServiceConfig::default()
         })
         .add_service(CastServiceConfig {
-            media_base_url: cast_media_base_url,
+            media_origin: crate::services::cast::media_origin::MediaOriginConfig {
+                advertised_media_url: config.advertised_media_url.clone(),
+                listen_host: config.host.clone(),
+                port: config.port,
+            },
             auto_discovery: config.cast_auto_discovery,
             discovery_interval_secs: config.cast_discovery_interval_secs,
             discovery_timeout_ms: config.cast_discovery_timeout_ms,

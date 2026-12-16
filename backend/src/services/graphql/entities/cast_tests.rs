@@ -255,6 +255,61 @@ async fn cast_mint_requires_the_actual_authenticated_session_authority() {
 }
 
 #[tokio::test]
+async fn cast_explains_an_unreachable_receiver_before_creating_a_session() {
+    let f = Fixture::new().await;
+    let cast = f.services.get_cast().await.unwrap();
+    let routed = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&routed);
+    // No interface reaches the receiver; the real routing table is never read.
+    cast.set_test_route(Arc::new(move |receiver| {
+        assert_eq!(
+            receiver,
+            "192.168.1.50".parse::<std::net::IpAddr>().unwrap()
+        );
+        seen.fetch_add(1, Ordering::SeqCst);
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NetworkUnreachable,
+            "synthetic: no route",
+        ))
+    }));
+    let sessions_before = CastSession::query(f.db.pool())
+        .fetch_all()
+        .await
+        .unwrap()
+        .len();
+    let response = f
+        .schema
+        .execute(
+            Request::new(format!(
+                "mutation {{ castMedia(input:{{deviceId:\"{}\",mediaFileId:\"{}\"}}) {{ success error }} }}",
+                f.claims.receiver_device_id, f.claims.media_file_id
+            ))
+            .data(AuthUser::from(f.authority.0.clone()))
+            .data(f.authority.clone())
+            .data(f.authority.subject()),
+        )
+        .await;
+    assert!(response.errors.is_empty(), "{response:?}");
+    let data = response.data.into_json().unwrap();
+    assert_eq!(data["castMedia"]["success"], false, "{data}");
+    let error = data["castMedia"]["error"].as_str().unwrap();
+    assert!(error.contains("no network route"), "{error}");
+    assert!(error.contains("LIBRARIAN_ADVERTISED_MEDIA_URL"), "{error}");
+    assert!(!error.contains("192.168"), "{error}");
+    assert_eq!(routed.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        CastSession::query(f.db.pool())
+            .fetch_all()
+            .await
+            .unwrap()
+            .len(),
+        sessions_before,
+        "no session or grant is created for an unreachable receiver"
+    );
+    f.services.stop_all().await.unwrap();
+}
+
+#[tokio::test]
 async fn rotation_preserves_cast_but_logout_revokes_the_real_session_family() {
     let f = Fixture::new().await;
     let auth = f.services.get_auth().await.unwrap();
