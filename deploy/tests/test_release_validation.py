@@ -22,6 +22,7 @@ import tarfile
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -148,6 +149,26 @@ class SecretRedactionAndSafetyGuardTests(unittest.TestCase):
         self.assertTrue(
             MOD.scan_for_leaked_secrets("output with SYNTH_KEY_123", extra_forbidden=("SYNTH_KEY_123",))
         )
+
+    def test_mount_smoke_does_not_prove_scan_recovery_or_host_settings(self) -> None:
+        args = MOD.build_parser().parse_args([
+            "--mode", "host", "--confirm-host-changes", "--tarball", "fixture.tar.gz",
+            "--version", "1", "--nas", "/synthetic",
+        ])
+        smoke = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+        with (
+            mock.patch.object(MOD, "check_systemd_units"),
+            mock.patch.object(MOD, "verify_tarball_artefact", return_value={"sha256": "a" * 64}),
+            mock.patch.object(MOD, "git_head_sha", return_value="fixture"),
+            mock.patch.object(MOD.subprocess, "run", return_value=smoke),
+        ):
+            checks, meta = MOD.run_host_suite(args)
+        statuses = {c.check_id: c.status for c in checks}
+        self.assertEqual(statuses["lifecycle.install_activate_smoke"], MOD.STATUS_PASS)
+        self.assertEqual(statuses["nas.isolated_scan_auto_org_off"], MOD.STATUS_PENDING_CLEAN_HOST)
+        self.assertEqual(statuses["safety.invariants"], MOD.STATUS_PENDING_CLEAN_HOST)
+        self.assertEqual(meta["invariants"]["automatic_organisation"], "UNVERIFIED")
+        self.assertEqual(meta["invariants"]["explorer_mode"], "UNVERIFIED")
 
     def test_host_mode_requires_explicit_confirmation(self) -> None:
         proc = subprocess.run(

@@ -1264,6 +1264,7 @@ def run_host_suite(args: argparse.Namespace) -> tuple[list[CheckResult], dict[st
             )
         )
 
+    leaked = bool(scan_for_leaked_secrets(proc.stdout + proc.stderr))
     # Remaining clean-host manual checks (reboot, crash recovery, SIGTERM drain, upgrade/rollback, NAS scan).
     checks.extend(
         [
@@ -1289,9 +1290,9 @@ def run_host_suite(args: argparse.Namespace) -> tuple[list[CheckResult], dict[st
                 check_id="safety.invariants",
                 area="Release validation safety invariants",
                 title="Automatic organisation OFF, Explorer read-only, zero secrets in logs",
-                status=STATUS_PASS if not scan_for_leaked_secrets(proc.stdout + proc.stderr) else STATUS_FAIL,
-                summary="Automatic organisation flag kept OFF, Explorer read-only not mutated, and zero secrets in smoke output.",
-                evidence={"automatic_organisation_off": True, "explorer_read_only": True},
+                status=STATUS_FAIL if leaked else STATUS_PENDING_CLEAN_HOST,
+                summary="Potential secret in smoke output." if leaked else "Smoke output passed secret checks. Host settings remain unverified.",
+                blocker="Verify automatic organisation is OFF and Explorer is read-only on the test host.",
             ),
             CheckResult(
                 check_id="host.clean_install_boot_crash_sigterm",
@@ -1305,13 +1306,13 @@ def run_host_suite(args: argparse.Namespace) -> tuple[list[CheckResult], dict[st
                 check_id="nas.isolated_scan_auto_org_off",
                 area="Isolated NAS scan & outage resilience (#88, #93, #96, #100, #101)",
                 title="Isolated NAS mount scan (automatic organisation OFF, Explorer read-only) and mount-drop preservation",
-                status=STATUS_PASS if (args.nas and smoke_ok) else STATUS_PENDING_CLEAN_HOST,
+                status=STATUS_PENDING_CLEAN_HOST,
                 summary=(
                     f"Isolated NAS mount(s) verified by librarian-smoke ({', '.join(args.nas)}); confirm scan + mount-drop preservation with automatic organisation OFF."
                     if (args.nas and smoke_ok)
                     else "Pass --nas <isolated-mount> on a clean host with a disposable NAS share."
                 ),
-                blocker="" if (args.nas and smoke_ok) else "Requires isolated disposable NAS mount.",
+                blocker="Record the isolated scan, mount outage and catalogue recovery drill.",
             ),
         ]
     )
@@ -1338,8 +1339,8 @@ def run_host_suite(args: argparse.Namespace) -> tuple[list[CheckResult], dict[st
         "platform": platform.platform(),
         "python_version": platform.python_version(),
         "invariants": {
-            "automatic_organisation": "OFF",
-            "explorer_mode": "READ_ONLY",
+            "automatic_organisation": "UNVERIFIED",
+            "explorer_mode": "UNVERIFIED",
             "host_modified": True,
             "synthetic_fixtures_only": False,
         },
