@@ -1346,6 +1346,10 @@ async fn provider_import_case() -> anyhow::Result<()> {
     h.stop().await
 }
 
+// Held, corrected and retried episode matches (#72, Q160) use this harness.
+#[path = "match_review_tests.rs"]
+mod match_review;
+
 // ---- Organisation preview (#73, Q157) ------------------------------------------------------
 
 /// Everything under `root`: relative path, size and modification time.

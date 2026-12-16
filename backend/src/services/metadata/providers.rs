@@ -1526,6 +1526,11 @@ impl MetadataService {
     }
 
     /// Get TVMaze client (no API key required)
+    #[cfg(test)]
+    pub(crate) async fn use_tvmaze_client(&self, client: Arc<TvMazeClient>) {
+        *self.tvmaze.write().await = Some(client);
+    }
+
     pub async fn get_tvmaze_client(&self) -> Result<Arc<TvMazeClient>> {
         if let Some(client) = self.tvmaze.read().await.as_ref() {
             return Ok(client.clone());

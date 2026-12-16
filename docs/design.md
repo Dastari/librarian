@@ -3323,10 +3323,33 @@ file links to its first episode). A file numbered only inside a season folder ("
 Title", "Series 2/Episode 5", "Specials/01" for season 0) takes the season from the folder and the
 show, and its year, from the show folder above ("Fallout (2024)"), so a scan matches it by its path
 when its name alone has no numbers. Show titles are compared as titles: a dot is not an extension
-("Mr. Robot"), `&` reads as `and`, and a trailing year may be dropped for a slightly lower score.
+("Mr. Robot"), `&` reads as `and`, apostrophes drop, title punctuation (`:`) becomes space, and a
+trailing year may be dropped for a slightly lower score.
 An exact title outranks a title merely contained in the parsed name, so "Fallout Special" files
 never go to "Fallout". After a provider import, a file only matches episodes of the imported show,
 files of one show reuse that import instead of searching once per file, and the local candidate
-caches are refreshed. Below the auto-link threshold a file stays unmatched with its candidates for
-review; a retried import of an existing provider show reuses it rather than adding a second title.
+caches are refreshed. A retried import of an existing provider show reuses it rather than adding a
+second title.
+
+**Held for review (#72).** Automatic matching never guesses between shows. A file is held, unlinked,
+with its candidates, and an open scan issue names them, when:
+- *Ambiguous* (`MATCH_AMBIGUOUS`): two shows fit its name equally well (within 0.01 on the name
+  score, which includes the year), or a show it fits less well ranks first only through the
+  wanted/already-owned preference. "Doctor Who" with the 1963 and 2005 shows both in the library is
+  held; "Doctor Who 2005" is not. Episodes of one show (a multi-episode file) are never ambiguous.
+  It is not sent to the provider either.
+- *Ambiguous, provider side*: the provider's show is already in the library by title (and year
+  when both are known) but not under that provider entry, such as a show added by hand. Importing
+  it would add the same show twice.
+- *Low confidence* (`MATCH_LOW_CONFIDENCE`): its name only resembles a show of the library ("The
+  Boys" and "The Bear"). Resemblance alone never links, however high the similarity. The file goes
+  to the provider, which may import the real show. If the provider places it nowhere and a
+  resembling show scores at least 0.6, the file is held with that show as its candidate.
+
+A held file is not linked, imported or organised. It counts as unmatched in the run, which then
+completes with issues. A provider that fails is a failed request (`PROVIDER_REQUEST_FAILED`), not
+"no such show": nothing is imported, and the show's remaining files wait for the next scan instead
+of each asking again. Choosing the episode (Match on the file) or any later link closes the issue.
+Each scan, or a retry, asks again: the same hold counts once more on the same issue, and an issue a
+person resolved stays resolved. Candidates with equal scores are always listed in the same order.
 

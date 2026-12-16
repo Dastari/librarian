@@ -34,4 +34,8 @@ describe("scan progress", () => {
     expect(issueLabel("ANALYSIS_RETRY_SCHEDULED")).toBe("Analysis retry scheduled");
     expect(issueLabel("STORAGE_SLOW")).toBe("Storage too slow");
   });
+  it("names the match review issue codes", () => {
+    expect(issueLabel("MATCH_AMBIGUOUS")).toBe("Needs a match: several shows fit");
+    expect(issueLabel("MATCH_LOW_CONFIDENCE")).toBe("Needs a match: no confident show");
+  });
 });

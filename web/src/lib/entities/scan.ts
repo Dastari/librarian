@@ -31,6 +31,8 @@ const ISSUE_LABEL: Record<string, string> = {
   TMDB_NOT_CONFIGURED: "TMDB not configured",
   LIBRARY_ROOT_UNAVAILABLE: "Library folder unavailable",
   PROVIDER_REQUEST_FAILED: "Provider request failed",
+  MATCH_AMBIGUOUS: "Needs a match: several shows fit",
+  MATCH_LOW_CONFIDENCE: "Needs a match: no confident show",
   ANALYSIS_RETRY_SCHEDULED: "Analysis retry scheduled",
   STORAGE_SLOW: "Storage too slow",
   STORAGE_UNAVAILABLE: "Storage unreachable",
