@@ -1229,8 +1229,11 @@ impl ReportCache {
         if age < MIN_REFRESH_INTERVAL || (!force && age < CACHE_TTL) {
             let mut report = report.clone();
             report.from_cache = true;
-            report.refresh_after_seconds =
-                MIN_REFRESH_INTERVAL.saturating_sub(age).as_secs() as i32;
+            // Round the remaining delay up so a client following it can actually refresh.
+            report.refresh_after_seconds = MIN_REFRESH_INTERVAL
+                .saturating_sub(age)
+                .as_secs_f64()
+                .ceil() as i32;
             return Some(report);
         }
         None

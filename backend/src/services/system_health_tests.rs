@@ -712,6 +712,10 @@ fn refresh_is_bounded_by_the_cache() {
         .unwrap();
     assert!(early.from_cache);
     assert_eq!(early.refresh_after_seconds, 7);
+    let last_fraction = cache
+        .reusable(start + Duration::from_millis(9_999), true)
+        .unwrap();
+    assert_eq!(last_fraction.refresh_after_seconds, 1);
     // Unforced reads reuse it for the whole time to live.
     assert!(
         cache
