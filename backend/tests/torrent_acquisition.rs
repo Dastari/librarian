@@ -82,7 +82,11 @@ fn a_season_pack_from_search_is_ready_to_play_with_organisation_off() {
         indexer.amend_last(|release| release.seeders = 99);
         // A same-episode single release with fewer seeders: the pack must win the hunt.
         let single = indexer
-            .add_release("Ready Show S01E01 1080p WEB-DL x264-OTHER", "single.mkv", 32 * 1024)
+            .add_release(
+                "Ready Show S01E01 1080p WEB-DL x264-OTHER",
+                "single.mkv",
+                32 * 1024,
+            )
             .await;
         indexer.amend_last(|release| release.seeders = 5);
 
@@ -93,7 +97,13 @@ fn a_season_pack_from_search_is_ready_to_play_with_organisation_off() {
         })
         .await;
         let mut admin = app.admin_client().await;
-        set_setting(&mut admin, "subtitles.preferred_languages", "eng", "subtitles").await;
+        set_setting(
+            &mut admin,
+            "subtitles.preferred_languages",
+            "eng",
+            "subtitles",
+        )
+        .await;
 
         let library_path = app.path("media/tv");
         std::fs::create_dir_all(&library_path).unwrap();
@@ -127,7 +137,13 @@ fn a_season_pack_from_search_is_ready_to_play_with_organisation_off() {
             }),
         )
         .await;
-        update(&mut admin, "Episode", &e03, json!({ "mediaFileId": kept_record })).await;
+        update(
+            &mut admin,
+            "Episode",
+            &e03,
+            json!({ "mediaFileId": kept_record }),
+        )
+        .await;
 
         // Discovery and selection: one search, the pack chosen over the single episode.
         let searched = admin
@@ -167,12 +183,20 @@ fn a_season_pack_from_search_is_ready_to_play_with_organisation_off() {
                 "the payload's {name} must be left exactly as downloaded"
             );
         }
-        assert!(payload.join("Subs/Ready.Show.S01E01.1080p/2_English.srt").is_file());
+        assert!(
+            payload
+                .join("Subs/Ready.Show.S01E01.1080p/2_English.srt")
+                .is_file()
+        );
         assert!(payload.join("Ready.Show.S01E02.1080p.en.srt").is_file());
         assert_eq!(live_state(&mut admin, &pack.info_hash).await, "seeding");
 
         // The file that was there is still there, unchanged, and still the third episode's.
-        assert_eq!(std::fs::read(&kept).unwrap(), kept_bytes, "never overwritten");
+        assert_eq!(
+            std::fs::read(&kept).unwrap(),
+            kept_bytes,
+            "never overwritten"
+        );
         let third_episode = episode(&mut admin, &e03).await;
         assert_eq!(third_episode["mediaFileId"], kept_record, "{third_episode}");
         assert_eq!(
@@ -188,7 +212,10 @@ fn a_season_pack_from_search_is_ready_to_play_with_organisation_off() {
                 json!({ "path": refused.to_string_lossy() }),
             )
             .await;
-        let refused_rows = refused_rows["mediaFiles"]["edges"].as_array().unwrap().clone();
+        let refused_rows = refused_rows["mediaFiles"]["edges"]
+            .as_array()
+            .unwrap()
+            .clone();
         assert_eq!(refused_rows.len(), 1, "{refused_rows:?}");
         assert_ne!(refused_rows[0]["node"]["id"], kept_record);
         assert!(refused_rows[0]["node"]["episodeId"].is_null());
@@ -217,7 +244,10 @@ fn a_season_pack_from_search_is_ready_to_play_with_organisation_off() {
             );
             let linked = episode(&mut admin, episode_id).await;
             assert_eq!(linked["wanted"], false, "{linked}");
-            assert_eq!(linked["stillUrl"], STILL, "artwork is left as it was: {linked}");
+            assert_eq!(
+                linked["stillUrl"], STILL,
+                "artwork is left as it was: {linked}"
+            );
             let file_id = linked["mediaFileId"].as_str().expect("linked").to_string();
             let file = wait_for_analysis(&mut admin, &file_id).await;
             assert_eq!(file["path"], placed.to_string_lossy().as_ref(), "{file}");
@@ -233,7 +263,10 @@ fn a_season_pack_from_search_is_ready_to_play_with_organisation_off() {
             assert!(file["duration"].as_i64().unwrap_or(0) >= 2, "{file}");
 
             let subtitle_path = season.join(format!("{name}.en.srt"));
-            assert_eq!(std::fs::read_to_string(&subtitle_path).unwrap(), SUBTITLE_TEXT);
+            assert_eq!(
+                std::fs::read_to_string(&subtitle_path).unwrap(),
+                SUBTITLE_TEXT
+            );
             let subtitle = wait_for_sidecar(&mut admin, &file_id).await;
             assert_eq!(subtitle["language"], "eng", "{subtitle}");
             assert_eq!(
@@ -268,7 +301,11 @@ fn a_season_pack_from_search_is_ready_to_play_with_organisation_off() {
         // Organisation is off: a rescan neither moves nor duplicates anything.
         let before = list_tree(&library_path);
         scan(&mut admin, &library).await;
-        assert_eq!(list_tree(&library_path), before, "a rescan must not move files");
+        assert_eq!(
+            list_tree(&library_path),
+            before,
+            "a rescan must not move files"
+        );
         assert_eq!(library_file_count(&mut admin, &library).await, 3);
 
         app.shutdown().await;
@@ -302,7 +339,10 @@ fn feed_episodes_import_onto_a_share_without_overwriting_and_play() {
                 Some("Share.Show.S01E01.1080p.WEB-DL.x264-GRP"),
                 &[
                     PayloadFile::with_contents("Share.Show.S01E01.1080p.mkv", first.clone()),
-                    PayloadFile::with_contents("Subs/2_English.srt", SUBTITLE_TEXT.as_bytes().to_vec()),
+                    PayloadFile::with_contents(
+                        "Subs/2_English.srt",
+                        SUBTITLE_TEXT.as_bytes().to_vec(),
+                    ),
                 ],
             )
             .await;
@@ -310,7 +350,10 @@ fn feed_episodes_import_onto_a_share_without_overwriting_and_play() {
             .add_release_with_files(
                 "Share Show S01E02 1080p WEB-DL x264-GRP",
                 None,
-                &[PayloadFile::with_contents("Share.Show.S01E02.1080p.mkv", second.clone())],
+                &[PayloadFile::with_contents(
+                    "Share.Show.S01E02.1080p.mkv",
+                    second.clone(),
+                )],
             )
             .await;
 
@@ -333,7 +376,13 @@ fn feed_episodes_import_onto_a_share_without_overwriting_and_play() {
         })
         .await;
         let mut admin = app.admin_client().await;
-        set_setting(&mut admin, "subtitles.preferred_languages", "eng", "subtitles").await;
+        set_setting(
+            &mut admin,
+            "subtitles.preferred_languages",
+            "eng",
+            "subtitles",
+        )
+        .await;
         let library = create_library(&mut admin, &library_path).await;
         let profile = create_profile(
             &mut admin,
@@ -374,7 +423,10 @@ fn feed_episodes_import_onto_a_share_without_overwriting_and_play() {
 
         // The stray file is untouched, the second episode is still wanted, and a conflict
         // notification is emitted.
-        assert_eq!(std::fs::read(&stray_local).unwrap(), b"somebody else's file");
+        assert_eq!(
+            std::fs::read(&stray_local).unwrap(),
+            b"somebody else's file"
+        );
         let still_wanted = episode(&mut admin, &e02).await;
         assert!(still_wanted["mediaFileId"].is_null(), "{still_wanted}");
         assert_eq!(still_wanted["wanted"], true, "{still_wanted}");
@@ -387,36 +439,58 @@ fn feed_episodes_import_onto_a_share_without_overwriting_and_play() {
         );
 
         // Both downloads are still there and seeding; the share got a copy, not a link.
-        let payload_one =
-            locate_payload(Path::new(one["savePath"].as_str().unwrap()), "Share.Show.S01E01.1080p.WEB-DL.x264-GRP");
-        assert_eq!(std::fs::read(payload_one.join("Share.Show.S01E01.1080p.mkv")).unwrap(), first);
+        let payload_one = locate_payload(
+            Path::new(one["savePath"].as_str().unwrap()),
+            "Share.Show.S01E01.1080p.WEB-DL.x264-GRP",
+        );
+        assert_eq!(
+            std::fs::read(payload_one.join("Share.Show.S01E01.1080p.mkv")).unwrap(),
+            first
+        );
         assert!(payload_one.join("Subs/2_English.srt").is_file());
-        let payload_two = locate_file(Path::new(two["savePath"].as_str().unwrap()), "Share.Show.S01E02.1080p.mkv");
+        let payload_two = locate_file(
+            Path::new(two["savePath"].as_str().unwrap()),
+            "Share.Show.S01E02.1080p.mkv",
+        );
         assert_eq!(std::fs::read(payload_two).unwrap(), second);
-        assert_eq!(live_state(&mut admin, &release_one.info_hash).await, "seeding");
-        assert_eq!(live_state(&mut admin, &release_two.info_hash).await, "seeding");
+        assert_eq!(
+            live_state(&mut admin, &release_one.info_hash).await,
+            "seeding"
+        );
+        assert_eq!(
+            live_state(&mut admin, &release_two.info_hash).await,
+            "seeding"
+        );
 
         let placed = format!("{library_path}/Share Show/Season 01/Share Show - S01E01 - One.mkv");
         let placed_local = library_local.join("Share Show/Season 01/Share Show - S01E01 - One.mkv");
         assert_eq!(std::fs::read(&placed_local).unwrap(), first);
         assert_eq!(
-            same_inode(&placed_local, &payload_one.join("Share.Show.S01E01.1080p.mkv")),
+            same_inode(
+                &placed_local,
+                &payload_one.join("Share.Show.S01E01.1080p.mkv")
+            ),
             false,
             "a share has no hard links: the library gets its own copy"
         );
         let subtitle_local =
             library_local.join("Share Show/Season 01/Share Show - S01E01 - One.en.srt");
-        assert_eq!(std::fs::read_to_string(&subtitle_local).unwrap(), SUBTITLE_TEXT);
+        assert_eq!(
+            std::fs::read_to_string(&subtitle_local).unwrap(),
+            SUBTITLE_TEXT
+        );
 
         let linked = episode(&mut admin, &e01).await;
         assert_eq!(linked["wanted"], false, "{linked}");
-        assert_eq!(linked["stillUrl"], STILL, "artwork is left as it was: {linked}");
+        assert_eq!(
+            linked["stillUrl"], STILL,
+            "artwork is left as it was: {linked}"
+        );
         let file_id = linked["mediaFileId"].as_str().expect("linked").to_string();
         let file = wait_for_analysis(&mut admin, &file_id).await;
         assert_eq!(file["path"], placed, "{file}");
         assert_eq!(
-            file["relativePath"],
-            "Share Show/Season 01/Share Show - S01E01 - One.mkv",
+            file["relativePath"], "Share Show/Season 01/Share Show - S01E01 - One.mkv",
             "{file}"
         );
         assert_eq!(file["episodeId"], e01);
@@ -509,7 +583,13 @@ fn a_single_episode_from_search_imports_and_direct_plays() {
         })
         .await;
         let mut admin = app.admin_client().await;
-        set_setting(&mut admin, "subtitles.preferred_languages", "eng", "subtitles").await;
+        set_setting(
+            &mut admin,
+            "subtitles.preferred_languages",
+            "eng",
+            "subtitles",
+        )
+        .await;
 
         let library_path = app.path("media/tv");
         std::fs::create_dir_all(&library_path).unwrap();
@@ -552,7 +632,8 @@ fn a_single_episode_from_search_imports_and_direct_plays() {
         assert_eq!(std::fs::read(&source_video).unwrap(), episode_mp4);
         assert!(payload.join("Direct.Show.S01E01.1080p.en.srt").is_file());
 
-        let placed = Path::new(&library_path).join("Direct Show/Season 01/Direct Show - S01E01 - Pilot.mp4");
+        let placed =
+            Path::new(&library_path).join("Direct Show/Season 01/Direct Show - S01E01 - Pilot.mp4");
         assert_eq!(std::fs::read(&placed).unwrap(), episode_mp4);
         assert!(same_inode(&placed, &source_video));
 
@@ -563,8 +644,7 @@ fn a_single_episode_from_search_imports_and_direct_plays() {
         let file = wait_for_analysis(&mut admin, &file_id).await;
         assert_eq!(file["path"], placed.to_string_lossy().as_ref(), "{file}");
         assert_eq!(
-            file["relativePath"],
-            "Direct Show/Season 01/Direct Show - S01E01 - Pilot.mp4",
+            file["relativePath"], "Direct Show/Season 01/Direct Show - S01E01 - Pilot.mp4",
             "{file}"
         );
         assert_eq!(file["videoCodec"], "h264", "{file}");
@@ -606,7 +686,16 @@ fn video(dir: &Path, name: &str, frequency: u32) -> Vec<u8> {
         .arg("testsrc2=size=160x90:rate=10")
         .args(["-f", "lavfi", "-i"])
         .arg(format!("sine=frequency={frequency}:sample_rate=48000"))
-        .args(["-t", "3", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast"])
+        .args([
+            "-t",
+            "3",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+        ])
         .args(["-threads", "1", "-c:a", "aac", "-b:a", "48k"])
         .arg(&path)
         .output()
@@ -628,8 +717,22 @@ fn video_mp4(dir: &Path, name: &str, frequency: u32) -> Vec<u8> {
         .args(["-f", "lavfi", "-i"])
         .arg(format!("sine=frequency={frequency}:sample_rate=48000"))
         .args([
-            "-t", "3", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast",
-            "-threads", "1", "-c:a", "aac", "-b:a", "48k", "-movflags", "+faststart",
+            "-t",
+            "3",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-threads",
+            "1",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "48k",
+            "-movflags",
+            "+faststart",
         ])
         .arg(&path)
         .output()
@@ -655,7 +758,10 @@ fn source_name<'a>(bytes: &[u8], first: &[u8], second: &[u8]) -> &'a str {
 #[cfg(unix)]
 fn same_inode(left: &Path, right: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let (left, right) = (std::fs::metadata(left).unwrap(), std::fs::metadata(right).unwrap());
+    let (left, right) = (
+        std::fs::metadata(left).unwrap(),
+        std::fs::metadata(right).unwrap(),
+    );
     left.dev() == right.dev() && left.ino() == right.ino()
 }
 
@@ -691,7 +797,12 @@ fn list_tree(root: impl AsRef<Path>) -> Vec<String> {
             if path.is_dir() {
                 walk(&path, root, out);
             } else {
-                out.push(path.strip_prefix(root).unwrap().to_string_lossy().to_string());
+                out.push(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .to_string(),
+                );
             }
         }
     }
@@ -793,7 +904,12 @@ async fn create_profile(admin: &mut GqlClient, overrides: Value) -> String {
     common::playback::create(admin, "QualityProfile", input).await
 }
 
-async fn create_show(admin: &mut GqlClient, library: &str, name: &str, profile: Option<&str>) -> String {
+async fn create_show(
+    admin: &mut GqlClient,
+    library: &str,
+    name: &str,
+    profile: Option<&str>,
+) -> String {
     let owner = admin.user_id.clone().unwrap();
     common::playback::create(
         admin,
@@ -807,7 +923,13 @@ async fn create_show(admin: &mut GqlClient, library: &str, name: &str, profile: 
     .await
 }
 
-async fn create_episode(admin: &mut GqlClient, show: &str, number: i32, title: &str, wanted: bool) -> String {
+async fn create_episode(
+    admin: &mut GqlClient,
+    show: &str,
+    number: i32,
+    title: &str,
+    wanted: bool,
+) -> String {
     common::playback::create(
         admin,
         "Episode",
@@ -911,9 +1033,10 @@ async fn wait_for_sidecar(admin: &mut GqlClient, media_file_id: &str) -> Value {
              { edges { node { id sourceType language filePath isForced } } } }",
             json!({ "id": media_file_id }),
             |data| {
-                data["subtitles"]["edges"]
-                    .as_array()
-                    .is_some_and(|rows| rows.iter().any(|row| row["node"]["sourceType"] == "sidecar"))
+                data["subtitles"]["edges"].as_array().is_some_and(|rows| {
+                    rows.iter()
+                        .any(|row| row["node"]["sourceType"] == "sidecar")
+                })
             },
         )
         .await;
@@ -967,7 +1090,10 @@ async fn auto_skip_reason(admin: &mut GqlClient, media_file_id: &str) -> Option<
 
 async fn notification_titles(admin: &mut GqlClient) -> Vec<String> {
     let data = admin
-        .query("query { notifications { edges { node { title } } } }", json!({}))
+        .query(
+            "query { notifications { edges { node { title } } } }",
+            json!({}),
+        )
         .await;
     data["notifications"]["edges"]
         .as_array()
@@ -1049,14 +1175,21 @@ async fn assert_playable(
 
     let playback_url = info["playback_url"].as_str().expect("playback_url");
     if expect_hls {
-        assert_eq!(playback_url, format!("/api/media/{file_id}/hls/playlist.m3u8"));
+        assert_eq!(
+            playback_url,
+            format!("/api/media/{file_id}/hls/playlist.m3u8")
+        );
         let playlist = http
             .get(format!("{}{playback_url}", app.base_url))
             .header("Cookie", cookie)
             .send()
             .await
             .unwrap();
-        assert_eq!(playlist.status().as_u16(), 200, "HLS playlist for {file_id}");
+        assert_eq!(
+            playlist.status().as_u16(),
+            200,
+            "HLS playlist for {file_id}"
+        );
         let body = playlist.text().await.unwrap();
         assert!(body.starts_with("#EXTM3U"), "{body}");
         let segment = body

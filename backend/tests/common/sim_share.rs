@@ -122,7 +122,12 @@ impl Storage for SimShare {
         self.local.list_dir(&self.to_local(dir)?).await
     }
 
-    fn walk(&self, root: &StoragePath, options: WalkOptions, cancel: CancellationToken) -> WalkStream {
+    fn walk(
+        &self,
+        root: &StoragePath,
+        options: WalkOptions,
+        cancel: CancellationToken,
+    ) -> WalkStream {
         let (sender, entries) = tokio::sync::mpsc::channel(256);
         let local_root = match self.to_local(root) {
             Ok(path) => path,
@@ -220,7 +225,9 @@ impl Storage for SimShare {
 
     async fn capacity(&self, _path: &StoragePath) -> StorageResult<VolumeCapacity> {
         self.local
-            .capacity(&StoragePath::new(self.backing.to_string_lossy().into_owned()))
+            .capacity(&StoragePath::new(
+                self.backing.to_string_lossy().into_owned(),
+            ))
             .await
     }
 }
