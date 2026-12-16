@@ -6,7 +6,7 @@
 //! - **NAS**: each saved file server's last test or use (`NetworkServer.status`) and each share's
 //!   last free-space reading (`StorageVolume`).
 //! - **Capacity**: the stored free-space readings (Q146), never a fresh measurement.
-//! - **Downloads and sources**: the acquisition readiness report (Q157).
+//! - **Downloads and sources**: the acquisition readiness report (Q171).
 //! - **Scheduler**: the `auto_download.enabled` setting, the service's health and the time of its
 //!   last sweep (`auto_download.status`).
 //! - **Imports**: the newest completed and failed imports (`Torrent.postProcessStatus`).
@@ -624,7 +624,7 @@ pub fn capacity_checks(volumes: &[VolumeFacts], now: DateTime<Utc>) -> Vec<Healt
 }
 
 // ===========================================================================
-// Downloads and sources (from acquisition readiness, Q157)
+// Downloads and sources (from acquisition readiness, Q171)
 // ===========================================================================
 
 fn readiness_state(level: ReadinessLevel) -> HealthState {
@@ -1480,7 +1480,7 @@ pub fn source_facts_without_credentials(
         .collect()
 }
 
-/// The client, folder and source checks of acquisition readiness (Q157), gathered from its public
+/// The client, folder and source checks of acquisition readiness (Q171), gathered from its public
 /// pieces so that, unlike `acquisition_readiness::gather`, no saved credential is decrypted.
 async fn read_downloads_and_sources(
     manager: &Arc<ServicesManager>,

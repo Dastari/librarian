@@ -1,4 +1,4 @@
-//! Recent two-factor proof for high-impact media actions (design.md Q158, issue #65):
+//! Recent two-factor proof for high-impact media actions (design.md Q168, issue #65):
 //! `beginProtectedAction` → `confirmProtectedAction` → the action with `verification`, or
 //! `cancelProtectedAction`. The rules are in [`crate::services::protected_actions`].
 //!

@@ -42,7 +42,7 @@ pub struct UsenetDownload {
     pub nzb_hash: Option<String>,
 
     /// The NZB, its address and the job folder are written only by the server's own grab: the
-    /// worker downloads, writes and later removes that folder (design.md Q158).
+    /// worker downloads, writes and later removes that folder (design.md Q172).
     #[graphql(name = "nzbUrl")]
     #[graphql_orm(write_policy = "admin.write")]
     pub nzb_url: Option<String>,
@@ -116,7 +116,7 @@ pub struct UsenetDownload {
     #[filterable(type = "string")]
     pub indexer_id: Option<String>,
 
-    /// Parent show of a season-pack grab, set with `season` (design.md Q52, Q158).
+    /// Parent show of a season-pack grab, set with `season` (design.md Q52, Q172).
     #[graphql(name = "showId")]
     #[filterable(type = "string")]
     #[graphql_orm(write_policy = "owned.link")]

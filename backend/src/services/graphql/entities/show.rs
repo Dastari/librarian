@@ -430,7 +430,7 @@ impl ShowMetadataMutations {
             .await
             .map_err(|e| async_graphql::Error::new(e.to_string()))?;
 
-        // Nothing is enrolled unless the caller says so (design.md Q157).
+        // Nothing is enrolled unless the caller says so (design.md Q175).
         let monitor_type = input.auto_download_mode.unwrap_or(AutoDownloadMode::None);
 
         match metadata

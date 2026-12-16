@@ -1,4 +1,4 @@
-//! The Usenet download worker (design.md Q158).
+//! The Usenet download worker (design.md Q172).
 //!
 //! A `UsenetDownload` row moves through
 //! `queued → downloading → verifying → (repairing) → importing → completed`, or ends `failed`
@@ -272,7 +272,7 @@ impl UsenetWorker {
     }
 
     /// Rows are written through the entity layer: `UsenetDownload` has no generated GraphQL
-    /// write roots (only the server's grab and this worker write it; design.md Q158).
+    /// write roots (only the server's grab and this worker write it; design.md Q172).
     async fn update(&self, id: &str, input: UpdateUsenetDownloadInput) -> Result<()> {
         UsenetDownload::update_by_id(&self.db, &id.to_string(), input)
             .await

@@ -63,7 +63,7 @@ const schema = z.object({
 });
 type Values = z.input<typeof schema>;
 
-/** The clients' own readiness (torrent and news servers): shown only when something needs fixing (design.md Q157, Q158). */
+/** The clients' own readiness (torrent and news servers): shown only when something needs fixing (design.md Q171, Q172). */
 const CLIENT_READINESS = ["CLIENT", "DOWNLOAD_FOLDER", "SESSION_FOLDER", "NEWS_SERVER"] as const;
 
 export function DownloadsSettings() {
@@ -85,7 +85,7 @@ function AdminDownloadsSettings() {
   const auto = useAppSettings("auto_download");
   const [trigger, { loading: triggering }] = useMutation(TriggerAutoDownloadDocument);
   const [movingDownloads, setMovingDownloads] = useState(false);
-  // Turning automatic downloads on goes through a preview of what it would search for (Q159).
+  // Turning automatic downloads on goes through a preview of what it would search for (Q177).
   const [scopeReview, setScopeReview] = useState<"enable" | "review" | null>(null);
   const downloadDir = torrent.values.get("torrent.download_dir") ?? "";
   // The download folder's disk or share and its free space (design.md Q146).

@@ -1,5 +1,5 @@
 //! `automaticDownloadScope`: what the scheduler would hunt if automatic downloads were on now
-//! (`jobs::monitoring::preview_scope`, design.md Q159). Read-only: it writes no `wanted` flag,
+//! (`jobs::monitoring::preview_scope`, design.md Q177). Read-only: it writes no `wanted` flag,
 //! searches no source and grabs nothing. Admin-only, because it spans every library.
 
 use async_graphql::{Context, Enum, InputObject, Object, SimpleObject};

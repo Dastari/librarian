@@ -73,7 +73,7 @@ pub struct TorznabSource {
     /// `fallback_capabilities` until then (or forever, if `t=caps` fails).
     capabilities: OnceLock<SourceCapabilities>,
     fallback_capabilities: SourceCapabilities,
-    /// A Newznab Usenet indexer (definition `newznab`, Q158): its releases are NZBs.
+    /// A Newznab Usenet indexer (definition `newznab`, Q172): its releases are NZBs.
     usenet: bool,
 }
 

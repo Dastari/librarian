@@ -350,7 +350,7 @@ pub enum DownloadVolume {
     Unreadable,
 }
 
-/// Why a release of `size` bytes may not be grabbed now, or `None` when it may (Q146, Q157).
+/// Why a release of `size` bytes may not be grabbed now, or `None` when it may (Q146, Q166).
 ///
 /// A grab must leave the volume its reserve (the critical floor) after everything already
 /// `committed` to it: the bytes downloads in progress still have to fetch and the space other
@@ -395,7 +395,7 @@ pub fn grab_refusal(
 }
 
 /// What the storage guard does with downloads in progress after a reading of the download
-/// folder's volume (Q157): pause them when the volume is critical or cannot be read, resume the
+/// folder's volume (Q166): pause them when the volume is critical or cannot be read, resume the
 /// ones it paused once the volume has left critical (with hysteresis, see [`level_for`]) and can
 /// be read again. Downloads a person paused are never touched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

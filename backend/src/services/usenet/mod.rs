@@ -1,4 +1,4 @@
-//! Usenet acquisition (design.md Q158): NZB → NNTP → yEnc → PAR2 → unpack → the shared import.
+//! Usenet acquisition (design.md Q172): NZB → NNTP → yEnc → PAR2 → unpack → the shared import.
 //!
 //! - [`nzb`] parses an indexer's NZB, refusing unsafe names and message ids.
 //! - [`nntp`] fetches article bodies from the configured news servers (TLS, sign-in, limits).

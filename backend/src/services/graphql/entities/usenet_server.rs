@@ -47,7 +47,7 @@ pub struct UsenetServer {
     pub username: Option<String>,
 
     /// Write-only. Sent as plaintext in create/update input; the write transform stores it as a
-    /// credential envelope and it is never read back through GraphQL (design.md Q158).
+    /// credential envelope and it is never read back through GraphQL (design.md Q172).
     #[graphql(skip)]
     #[input_only]
     #[graphql_orm(sensitive)]

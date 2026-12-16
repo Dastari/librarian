@@ -1,7 +1,7 @@
 import type { AcquisitionOutcome, AcquisitionReadinessLevel } from "@/graphql/generated/graphql";
 
 /**
- * Words for what a search really did and what a request depends on (design.md Q157). The server
+ * Words for what a search really did and what a request depends on (design.md Q171). The server
  * decides the outcome; this module is the only place that turns it into a message, so no screen
  * can promise a download the server did not schedule.
  */

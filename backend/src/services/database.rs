@@ -1405,7 +1405,7 @@ impl WriteInputTransform for AppWriteInputTransform {
                 && let Some(input) = input.downcast_mut::<CreateUsenetServerInput>()
                 && let Some(password) = input.encrypted_password.take()
             {
-                // A news server password is stored like a source's credentials (Q158).
+                // A news server password is stored like a source's credentials (Q172).
                 input.encrypted_password = Some(self.protect_server_password(ctx, password).await?);
             }
             if entity_name == "AppSetting"
@@ -4474,7 +4474,7 @@ impl MutationHook for AppMutationHook {
             {
                 // Inside the write's transaction, per row (bulk updates included): an error here
                 // rolls the whole write back, so automatic downloads are only turned on through
-                // a reviewed scope (design.md Q159).
+                // a reviewed scope (design.md Q177).
                 let before = event.before::<AppSetting>()?;
                 let after = event.after::<AppSetting>()?;
                 crate::jobs::monitoring::refuse_unreviewed_activation(before, after).map_err(

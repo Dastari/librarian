@@ -159,7 +159,10 @@ impl TestApp {
 
     pub async fn start_with(options: TestAppOptions) -> Self {
         let temp = tempfile::tempdir().expect("test temp dir");
-        let credential_key = options.credential_key.clone().unwrap_or_else(CredentialEncryption::generate_key);
+        let credential_key = options
+            .credential_key
+            .clone()
+            .unwrap_or_else(CredentialEncryption::generate_key);
         Self::start_in_temp(temp, credential_key, options).await
     }
 
@@ -1025,4 +1028,27 @@ where
         // generic "thread panicked" wrapper.
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+/// Turn automatic downloads on the only way the server allows: review the scope, then confirm it
+/// (design.md Q177). Writing `auto_download.enabled` directly is refused.
+pub async fn enable_auto_download(admin: &mut GqlClient) {
+    let scope = admin
+        .query("query S { automaticDownloadScope { token } }", json!({}))
+        .await;
+    let token = scope["automaticDownloadScope"]["token"]
+        .as_str()
+        .expect("scope token")
+        .to_string();
+    let result = admin
+        .query(
+            "mutation C($input: ConfirmAutomaticDownloadScopeInput!) { \
+             confirmAutomaticDownloadScope(input: $input) { success error } }",
+            json!({ "input": { "token": token, "enable": true } }),
+        )
+        .await;
+    assert_eq!(
+        result["confirmAutomaticDownloadScope"]["success"], true,
+        "{result}"
+    );
 }

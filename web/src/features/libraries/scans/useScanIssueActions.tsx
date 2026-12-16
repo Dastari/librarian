@@ -60,7 +60,7 @@ export function useScanIssueActions(onChanged: () => void, isAdmin: boolean): Ac
         {
           id: "keep-best", label: (rows) => plural(rows, "Keep the better copy", "Keep the better copy of {n}"), icon: IconCheck, group: "manage", priority: 0, bulk: true,
           visible: (rows) => rows.every((row) => open(row) && row.issueCode === "BYTE_IDENTICAL_DUPLICATE"),
-          // The verification dialog is the one confirmation (design.md Q158).
+          // The verification dialog is the one confirmation (design.md Q168).
           run: async (rows) => {
             const verification = await requestVerification({ action: "TRASH_DUPLICATE", targetIds: rows.map((row) => row.id), title: plural(rows, "Keep the better copy?", "Keep the better copy of {n} duplicates?"), body: "For each pair, the copy a title plays stays and the other moves to the library's .librarian-trash folder. Pairs where both copies are played are left for you.", confirmLabel: "Keep better copies" });
             return runSelectionAction(rows, "Keep the better copy", (row) => row.mediaFile?.path.split("/").pop() ?? row.issueCode, async (row) => check((await trash({ variables: { issueId: row.id, keep: "best", verification } })).data?.trashDuplicateScanIssue, "Could not settle the duplicate"), onChanged);

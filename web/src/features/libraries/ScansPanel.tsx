@@ -285,7 +285,7 @@ export function ScansPanel({ libraryId, section, scanRunId, onScanRunChange, onS
 
 /**
  * Every open duplicate in the library at once: keep the copy each title plays. The verification
- * dialog is the one confirmation; it shows how many duplicates this settles (design.md Q158).
+ * dialog is the one confirmation; it shows how many duplicates this settles (design.md Q168).
  */
 function SettleDuplicates({ libraryId, onDone }: { libraryId: string; onDone: () => void }) {
   const [settle, { loading }] = useMutation(SettleDuplicateScanIssuesDocument);

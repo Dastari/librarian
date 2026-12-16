@@ -1,4 +1,4 @@
-//! Monitoring choices and the scope of automatic downloads (design.md Q157–Q159), with a fixed
+//! Monitoring choices and the scope of automatic downloads (design.md Q175–Q177), with a fixed
 //! clock: scan defaults, enrolment modes, future cutoffs, the read-only preview and its confirmed
 //! token. Disposable SQLite databases only (one file-backed, in a temporary directory, to restart
 //! from); nothing here searches a source or grabs a torrent.

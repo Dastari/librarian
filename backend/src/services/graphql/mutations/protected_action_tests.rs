@@ -1,4 +1,4 @@
-//! Recent two-factor proof for high-impact media actions (design.md Q158, issue #65), through
+//! Recent two-factor proof for high-impact media actions (design.md Q168, issue #65), through
 //! the real schema roots, real sessions and real ORM rows in a temporary SQLite database. No
 //! network, real media or real accounts: the library paths are fixtures and nothing is deleted
 //! (the fixture has no scan service, so an accepted action stops right after the guard).

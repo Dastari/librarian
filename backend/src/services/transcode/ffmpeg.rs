@@ -168,7 +168,7 @@ pub fn build_limited_transcode_args(
 }
 
 /// Build the argument vector for an audio-only conversion: the video stream is copied
-/// untouched and only the audio is encoded to AAC (Q157). Packaged start to finish like a
+/// untouched and only the audio is encoded to AAC (Q162). Packaged start to finish like a
 /// remux, because copied video can only be cut at the source's own key frames.
 pub fn build_audio_transcode_args(
     input: &Path,
@@ -332,7 +332,7 @@ pub fn burn_lookback(start_segment: u32) -> u32 {
 
 /// A subtitle burned into a file whose length is unknown (missing or zero in the catalogue):
 /// the whole file is encoded start to finish into a growing playlist, like a packaged variant,
-/// because an on-demand playlist must list every segment up front (Q161). The playlist ends
+/// because an on-demand playlist must list every segment up front (Q164). The playlist ends
 /// with `#EXT-X-ENDLIST` when ffmpeg reaches the end of the file.
 pub fn build_packaged_burn_args(
     input: &Path,
@@ -512,7 +512,7 @@ pub fn build_on_demand_encode_args(
     let burn = burn.filter(|_| !audio_only);
     let upload = encoder.upload_filter().filter(|_| !audio_only);
     // Seeking drops a subtitle picture that began before the seek point, so the subtitle is
-    // read from a little earlier (Q161). Its own input starts `lookback` seconds sooner and the
+    // read from a little earlier (Q164). Its own input starts `lookback` seconds sooner and the
     // picture is shifted by as much for the overlay, so both stay on the file's timeline.
     let lookback = burn_lookback(start_segment);
     let subtitle_from = (start_segment * SEGMENT_SECONDS - lookback).to_string();

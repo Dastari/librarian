@@ -2,7 +2,7 @@
 
 How to take a backup, restore it on a clean machine, and what protects media and the catalogue
 when a transfer is interrupted, power is lost, a NAS goes away or a disk fills up. Issues #67,
-#68 and #69; design notes in [`design.md`](design.md) Q157. Service packaging is in
+#68 and #69; design notes in [`design.md`](design.md) Q166. Service packaging is in
 [`deployment-systemd.md`](deployment-systemd.md).
 
 ## What a backup holds, and what it does not

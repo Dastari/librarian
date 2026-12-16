@@ -18,10 +18,10 @@
 //!   wanted by itself once its air date passes).
 //! - `FUTURE`— (shows) episodes airing on or after the show's `monitorFrom` cutoff, plus any
 //!   episode flagged `wanted`; albums and audiobooks treat it as `WANTED`. Which episodes a mode
-//!   selects is decided in one place, `monitoring::show_selects_episode` (design.md Q157).
+//!   selects is decided in one place, `monitoring::show_selects_episode` (design.md Q175).
 //!
 //! A preview pass (`HuntScope::preview`) runs the same discovery but writes nothing, so Settings
-//! can show exactly what turning automatic downloads on would hunt (`monitoring`, Q159).
+//! can show exactly what turning automatic downloads on would hunt (`monitoring`, Q177).
 //!
 //! Episodes are not searched the moment they air: they wait out a grace period for releases to
 //! appear, are retried on a quick schedule for a few days, and then on the ordinary backoff (see
@@ -84,8 +84,8 @@ use super::auto_schedule::{
 };
 use super::auto_settings::AutoDownloadSettings;
 use super::auto_trail::{GrabRecord, Trail, Trigger};
-use tokio_util::sync::CancellationToken;
 use super::monitoring::{marks_selected_wanted, show_selects_episode};
+use tokio_util::sync::CancellationToken;
 
 /// App setting holding the per-target "last searched at" map (JSON object of
 /// `target key -> RFC3339 timestamp`).
@@ -559,7 +559,7 @@ async fn has_unresolved_torrent(
     filter: TorrentWhereInput,
     blocklist: &Blocklist,
 ) -> Result<bool> {
-    // The same target grabbed over Usenet (Q158) is in flight just the same.
+    // The same target grabbed over Usenet (Q172) is in flight just the same.
     let usenet = crate::graphql::entities::UsenetDownloadWhereInput {
         episode_id: filter.episode_id.clone(),
         movie_id: filter.movie_id.clone(),
@@ -1592,7 +1592,7 @@ pub async fn grab_release_with(
     if let Some(reason) = super::storage_capacity::download_refusal(&env.db, release.size).await {
         anyhow::bail!(reason);
     }
-    // Protocol dispatch (Q158): a release from a Usenet indexer is an NZB for the news servers,
+    // Protocol dispatch (Q172): a release from a Usenet indexer is an NZB for the news servers,
     // never something to hand the torrent client.
     if crate::services::usenet::grab::release_is_usenet(&env.manager, release).await {
         return grab_usenet(env, candidate, release).await;
@@ -2862,7 +2862,7 @@ pub async fn run_pass_at(
     }
 
     // Searching is pointless while the client cannot take a download: nothing is searched, so no
-    // backoff is spent and no grab is recorded as failed (Q157).
+    // backoff is spent and no grab is recorded as failed (Q171).
     if let Some(problem) = torrent_service.recheck_download_dir().await {
         warn!(
             trigger = trigger.tag(),

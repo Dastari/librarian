@@ -1,4 +1,4 @@
-//! End-to-end Usenet acquisition (design.md Q158): Newznab search → NZB → NNTP → yEnc → PAR2
+//! End-to-end Usenet acquisition (design.md Q172): Newznab search → NZB → NNTP → yEnc → PAR2
 //! repair → unpack → the shared import → episode linkage → playback, with library organisation
 //! off.
 //!
@@ -283,7 +283,7 @@ async fn world(app: &TestApp, admin: &mut GqlClient, indexer: &MockNewznab) -> W
             json!({ "input": {
                 "userId": user_id, "name": "TV", "path": library_path,
                 "libraryType": "tv", "autoScan": false,
-                // Organisation off: the import still places and links the file (Q158).
+                // Organisation off: the import still places and links the file (Q172).
                 "autoOrganize": false,
                 "namingPattern": "", "scanIntervalMinutes": 60,
                 "watchForChanges": false, "scanning": false

@@ -19,7 +19,7 @@ describe("file actions", () => {
     const { result } = renderHook(() => useFileActions());
     const remove = result.current.actions.actions.find((action) => action.id === "delete")!;
     expect(typeof remove.label === "function" ? remove.label([file]) : remove.label).toBe("Delete file");
-    // The verification dialog is the one confirmation (design.md Q158).
+    // The verification dialog is the one confirmation (design.md Q168).
     expect(remove.confirm).toBeUndefined();
     await expect(Promise.resolve().then(() => remove.run!([file], {} as never))).rejects.toThrow("Cancelled");
     expect(verification.requests).toEqual([expect.objectContaining({

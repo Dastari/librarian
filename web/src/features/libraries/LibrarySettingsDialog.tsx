@@ -103,7 +103,7 @@ export function LibrarySettingsDialog({ library, open, onOpenChange, tab: chosen
     defaultValues: valuesOf(library),
     validators: { onDynamic: schema },
     onSubmit: async ({ value, formApi }) => {
-      // Newly turning on duplicate settling is verified on its own (design.md Q158): the other
+      // Newly turning on duplicate settling is verified on its own (design.md Q168): the other
       // settings save first, with the setting as it was, then the verification turns it on.
       const enabling = value.autoResolveDuplicates && !library.autoResolveDuplicates;
       const saved = enabling ? { ...value, autoResolveDuplicates: Boolean(library.autoResolveDuplicates) } : value;

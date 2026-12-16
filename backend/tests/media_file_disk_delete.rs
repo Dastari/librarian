@@ -1,6 +1,6 @@
 //! `deleteMediaFileFromDisk` over the real API with real files in a temporary library. Deleting
 //! cannot be undone, so this pins what it deletes, what it refuses and who may ask for it: an
-//! administrator with a recent two-factor verification of the same session (design.md Q158).
+//! administrator with a recent two-factor verification of the same session (design.md Q168).
 
 mod common;
 

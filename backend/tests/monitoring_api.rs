@@ -1,5 +1,5 @@
 //! Monitoring choices and the automatic-download scope through the real GraphQL schema
-//! (design.md Q157–Q159): `setShowMonitoring`, `automaticDownloadScope` and
+//! (design.md Q175–Q177): `setShowMonitoring`, `automaticDownloadScope` and
 //! `confirmAutomaticDownloadScope`. A disposable app with no indexer and no download client:
 //! nothing here can search or grab.
 

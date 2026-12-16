@@ -12,7 +12,7 @@
 //!
 //! A job's ffmpeg runs are batched and paced by [`PlaybackPacing`]: up to
 //! [`MAX_BACKGROUND_DECODERS`] seek points per run while nothing is streaming, one at a time with
-//! a gap while something is (design.md Q159). Finished sheets and part-taken frames are reused, and
+//! a gap while something is (design.md Q165). Finished sheets and part-taken frames are reused, and
 //! a file whose cached sheets have gone is made again the next time it is played.
 
 use std::collections::{HashMap, HashSet, VecDeque};

@@ -1,4 +1,4 @@
-//! NZB parsing (design.md Q158).
+//! NZB parsing (design.md Q172).
 //!
 //! An NZB is untrusted input from an indexer. Parsing is bounded and fails closed:
 //!

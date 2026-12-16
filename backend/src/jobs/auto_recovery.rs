@@ -1,5 +1,5 @@
 //! Persisted acquisition recovery state, clock-aware search budget, and controllable clock
-//! (design.md Q160; issues #59 and #60).
+//! (design.md Q173; issues #59 and #60).
 //!
 //! All state here is persisted through the generated `AppSetting` entity (zero domain SQL, no
 //! schema migrations) so failure reasons, bounded retry counts, handled-failure markers, and the

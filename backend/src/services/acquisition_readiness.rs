@@ -1,5 +1,5 @@
 //! Acquisition readiness: whether a request for a title can really be downloaded, and what a
-//! search for it truly did (design.md Q157).
+//! search for it truly did (design.md Q171).
 //!
 //! - **Readiness** ([`gather`]) checks, for one kind of media and optionally one title: the
 //!   scheduler (`auto_download.enabled`), the sources that can search that kind (with credentials
@@ -94,7 +94,7 @@ impl AcquisitionKind {
 pub enum ReadinessArea {
     Scheduler,
     Sources,
-    /// News servers that download what Usenet indexers find (Q158).
+    /// News servers that download what Usenet indexers find (Q172).
     NewsServer,
     Client,
     DownloadFolder,
@@ -712,7 +712,7 @@ pub fn news_server_facts(
         .collect()
 }
 
-/// The news-server checks, independent of the indexers' (Q158). Only reported when a Usenet
+/// The news-server checks, independent of the indexers' (Q172). Only reported when a Usenet
 /// indexer that can search this kind is enabled. When no news server is usable, those indexers
 /// are marked as unable to download, and the check is blocking only if no other source can
 /// search.
@@ -1154,7 +1154,7 @@ pub async fn gather(
     };
     let rows = Source::query(db.pool()).fetch_all().await?;
     let mut facts = source_facts(&rows, sources_manager.as_deref(), kind);
-    // News servers are checked on their own, before the sources are counted (Q158).
+    // News servers are checked on their own, before the sources are counted (Q172).
     let servers = crate::graphql::entities::UsenetServer::query(db.pool())
         .fetch_all()
         .await?;

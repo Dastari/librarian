@@ -38,7 +38,7 @@ export function initialSelection(episodes: readonly Episode[]): Set<string> {
 }
 
 /**
- * Choose which of a show's episodes download by themselves (design.md Q157): off, chosen seasons
+ * Choose which of a show's episodes download by themselves (design.md Q175): off, chosen seasons
  * and episodes, every episode airing from now on, or everything missing. Episodes that already
  * have a file or are ignored are never included. Nothing is searched here; `onSaved` decides that.
  */

@@ -1,4 +1,4 @@
-//! Pure rules of the organisation preview (Q157). Catalogue and storage fixtures are in
+//! Pure rules of the organisation preview (Q169). Catalogue and storage fixtures are in
 //! `organize_tests.rs`, next to the placement they are checked against.
 use super::*;
 

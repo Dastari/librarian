@@ -1,4 +1,4 @@
-//! Monitoring actions (`jobs::monitoring`, design.md Q157–Q159):
+//! Monitoring actions (`jobs::monitoring`, design.md Q175–Q177):
 //!
 //! - `setShowMonitoring` enrols a show: off, chosen seasons and episodes, future episodes from now,
 //!   or everything missing. The only way a show's episodes become wanted in bulk.

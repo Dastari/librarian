@@ -1,4 +1,4 @@
-//! News server checks (design.md Q158).
+//! News server checks (design.md Q172).
 //!
 //! `testUsenetServer` checks one news server on its own: connect (TLS when set), sign in, and
 //! make one request. It is separate from `testSource`, which checks an indexer, so a broken

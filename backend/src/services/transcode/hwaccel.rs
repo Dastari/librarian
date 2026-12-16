@@ -1,5 +1,5 @@
 //! Optional hardware video encoders (VAAPI, Quick Sync, NVENC) with software fallback
-//! (`docs/design.md` Q158).
+//! (`docs/design.md` Q163).
 //!
 //! Hardware is never required. At startup the service asks `ffmpeg` which H.264 encoders it
 //! was built with, checks the render node VAAPI and Quick Sync need, and runs each candidate

@@ -7195,6 +7195,9 @@ input MovieWhereInput {
 }
 
 type Mutation {
+  setShowMonitoring(input: SetShowMonitoringInput!): SetShowMonitoringPayload!
+"""Confirm a reviewed automatic-download scope. Admin-only."""
+confirmAutomaticDownloadScope(input: ConfirmAutomaticDownloadScopeInput!): ConfirmAutomaticDownloadScopePayload!
 	"""
 	Show one of the pictures the provider lists (`artworkOptions`) and lock it, so a metadata
 	refresh keeps it.
@@ -7576,6 +7579,7 @@ type Mutation {
 	Cancel a challenge or an unused verification of this session.
 	"""
 	cancelProtectedAction(input: CancelProtectedActionInput!): CancelProtectedActionResult!
+	"""
 	Cancel an active or queued Usenet download, stopping its worker without importing, cleaning
 	its staging folder, and optionally blocklisting the release so it is not picked again.
 	"""
@@ -12800,6 +12804,11 @@ input QualityProfileWhereInput {
 }
 
 type Query {
+"""
+What automatic downloads would search for right now, with `excludeTitles` left out. Uses the
+scheduler's own eligibility rules and changes nothing. Admin-only.
+"""
+automaticDownloadScope(excludeTitles: [MonitoredTitleInput!]): AutomaticDownloadScope!
 	"""
 	True if no admin user exists yet (first-time setup required).
 	"""
@@ -22205,4 +22214,26 @@ schema {
 	query: Query
 	mutation: Mutation
 	subscription: Subscription
+}
+
+input ConfirmAutomaticDownloadScopeInput {
+  """The `token` of the scope that was reviewed."""
+  token: String!
+  """Titles the reviewer left out; they are turned off."""
+  excludeTitles: [MonitoredTitleInput!]! = []
+  """Also turn automatic downloads on."""
+  enable: Boolean! = false
+}
+
+type ConfirmAutomaticDownloadScopePayload {
+  success: Boolean!
+  error: String
+  """
+  True when the scope is no longer the one reviewed. Nothing was changed; review `scope`.
+  """
+  changed: Boolean!
+  """Titles turned off."""
+  turnedOff: Int!
+  """The scope as it is now."""
+  scope: AutomaticDownloadScope
 }

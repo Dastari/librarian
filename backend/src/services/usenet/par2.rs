@@ -1,4 +1,4 @@
-//! PAR2 verification and repair (design.md Q158).
+//! PAR2 verification and repair (design.md Q172).
 //!
 //! Reads PAR 2.0 packets (Main, File Description, IFSC, Recovery Slice), verifies each file of
 //! the recovery set by its MD5, finds the damaged or missing slices by their IFSC checksums, and

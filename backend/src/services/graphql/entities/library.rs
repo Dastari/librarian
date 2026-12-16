@@ -79,7 +79,7 @@ pub struct Library {
     /// library's recoverable trash. Pairs both played by titles are left for a person.
     ///
     /// Generic writes may keep it or turn it off; newly turning it on takes an administrator's
-    /// verification through `enableLibraryAutoResolveDuplicates` (design.md Q158).
+    /// verification through `enableLibraryAutoResolveDuplicates` (design.md Q168).
     #[graphql(name = "autoResolveDuplicates")]
     #[graphql_orm(write_policy = "library.auto_resolve")]
     pub auto_resolve_duplicates: Option<bool>,

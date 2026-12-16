@@ -1322,7 +1322,7 @@ fn hls_kind(
 }
 
 /// The browser decision for a file and its selected audio codec. An audio-only conversion is
-/// kept only when the probed video stream can be copied as it is (Q157).
+/// kept only when the probed video stream can be copied as it is (Q162).
 async fn browser_decision(
     state: &AppState,
     media_file: &MediaFileRecord,
@@ -2146,7 +2146,7 @@ enum TranscodeDecision {
     /// (e.g. HEVC/Dolby Vision), or neither stream can be kept.
     Transcode,
     /// H.264 video copied as it is, audio converted to AAC (e.g. H.264 with DTS,
-    /// AC-3 or TrueHD). Packaged like a remux (Q157).
+    /// AC-3 or TrueHD). Packaged like a remux (Q162).
     AudioTranscode,
 }
 

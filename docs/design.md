@@ -3517,7 +3517,7 @@ An unreadable value is logged and read as `software`.
   over HTTP by `tests/burn_in_playback.rs` and in Chromium by the playback acceptance run
   (`docs/playback-acceptance.md`, playback matrix).
 
-### Q159: How does the preview job keep its ffmpeg runs few and out of playback's way?
+### Q165: How does the preview job keep its ffmpeg runs few and out of playback's way?
 **Answer:** By batching seek points and bounding decoders (issue #81). Several seek points share one ffmpeg run: each is its
 own input (`-skip_frame nokey -threads 1 -noaccurate_seek -ss <t> -i <file>`) with its own `filter_complex` chain cut short
 by `trim` (one frame per storyboard tile, six per crop point), so nothing past the frames needed is decoded; storyboard
@@ -3538,7 +3538,7 @@ from the cache is queued again, reusing its recorded crop. A file with no known 
 synthetic benchmark (`storyboard_benchmark_alongside_playback`, ignored by default) compares run counts, elapsed time and
 CPU with and without a real-time stream. Direct play (no transcode session) is not seen by the pacing.
 
-### Q157: How does Librarian survive a crash, a lost NAS or a full disk, and how is a server recovered?
+### Q166: How does Librarian survive a crash, a lost NAS or a full disk, and how is a server recovered?
 
 Issues #67–#69; operator guide in [`backup-and-recovery.md`](backup-and-recovery.md).
 
@@ -3592,7 +3592,7 @@ Issues #67–#69; operator guide in [`backup-and-recovery.md`](backup-and-recove
   record for local libraries too (a dropped NAS mount leaves an empty mount point) and records
   `LIBRARY_ROOT_EMPTY`; shares already behaved so.
 
-### Q157: How does first setup stay one-time, and how are accounts recovered and looked up at scale?
+### Q167: How does first setup stay one-time, and how are accounts recovered and looked up at scale?
 
 Issues #61–#63 (account hardening).
 
@@ -3624,7 +3624,7 @@ Issues #61–#63 (account hardening).
   names; idle names are swept every window, and when full the longest-idle name that is *not* blocked is evicted
   first, so a flood of made-up names cannot reset the throttle on an account under attack.
 
-### Q158: Which media actions need recent two-factor proof, and how is it checked?
+### Q168: Which media actions need recent two-factor proof, and how is it checked?
 
 Issue #65. Deleting a file from disk (`deleteMediaFileFromDisk`), moving a duplicate to the library's recoverable
 trash (`trashDuplicateScanIssue`) and settling every duplicate in a library (`settleDuplicateScanIssues`) need an
@@ -3650,7 +3650,7 @@ enforces it; the client only collects it.
   than were confirmed.
 - **Cancellation and recovery.** `cancelProtectedAction { token }` ends a challenge or an unused proof of this session.
   A lost authenticator is handled by recovery codes; with neither, another administrator's `resetUserTwoFactor` or the
-  offline `librarian accounts recover-admin` (Q157), then enrolling again.
+  offline `librarian accounts recover-admin` (Q167), then enrolling again.
 - **Audit.** Each request, verification (with method), wrong code, cancellation, application and refusal is logged
   with the account, session id, action and target ids (at most ten listed), never a token or code. They reach the
   persisted app log like any other entry.
@@ -3674,7 +3674,7 @@ enforces it; the client only collects it.
   needs no proof. Trusted service writes go through the repository, which the field policy does not gate. Explorer
   stays read-only: it gets no move, rename or delete operations until those are separately approved.
 
-### Q157: What does an organisation dry run predict?
+### Q169: What does an organisation dry run predict?
 
 The local administrator can review named movie and TV libraries without changing their settings.
 List the library through storage (local or SMB) and read its catalogue through the entity layer
@@ -3689,7 +3689,7 @@ records or issue moves. Results describe the inventory at review time. Scanning,
 and external changes can invalidate them. There is no apply step, and automatic organisation stays
 an explicit per-library opt-in.
 
-### Q160: How is an episode identified from its path?
+### Q170: How is an episode identified from its path?
 
 The filename names the show, season and episode where it can (`S01E02`, `1x02`; a multi-episode
 file links to its first episode). A file numbered only inside a season folder ("Season 02/05 -
@@ -3726,7 +3726,7 @@ of each asking again. Choosing the episode (Match on the file) or any later link
 Each scan, or a retry, asks again: the same hold counts once more on the same issue, and an issue a
 person resolved stays resolved. Candidates with equal scores are always listed in the same order.
 
-### Q157: How does Librarian know a request can really download, and what does it say happened?
+### Q171: How does Librarian know a request can really download, and what does it say happened?
 **Answer:** By checking everything a download depends on before accepting a request, and by reporting what the search
 truly did instead of promising a download (`services/acquisition_readiness.rs`; issues #55 and #56).
 - **Readiness** (`acquisitionReadiness(input)`, admin-only, read-only) reports, for a kind of media, a library or one
@@ -3763,7 +3763,7 @@ truly did instead of promising a download (`services/acquisition_readiness.rs`; 
   probes do); feeds are counted, not matched to the title's library; albums and audiobooks are never reported as waiting
   for release.
 
-### Q158: How does a Usenet (NZB) release get from an indexer into the library?
+### Q172: How does a Usenet (NZB) release get from an indexer into the library?
 **Answer:** Through the same hunt, linkage and import as a torrent, with its own downloader
 (`services/usenet/`; issue #58).
 - **Sources and servers are separate.** A Usenet indexer is a `newznab` source (Newznab API, NZBGeek-compatible:
@@ -3805,7 +3805,7 @@ truly did instead of promising a download (`services/acquisition_readiness.rs`; 
   recovery volumes are fetched together; the import conflict-approval flow is torrent-only; RAR unpacking follows the
   shared extractor's support.
 
-### Q160: How does Librarian recover from failed or rejected releases without duplicate downloads, and prove scheduled premieres?
+### Q173: How does Librarian recover from failed or rejected releases without duplicate downloads, and prove scheduled premieres?
 **Answer:** Through persisted per-target failure and retry bounds, clock-aware search budgeting, protocol-agnostic
 recovery for both torrents and Usenet, explicit cancellation, and manual-review surfacing for ambiguous imports
 (`jobs/auto_recovery.rs`, `jobs/auto_download.rs`, `jobs/download_monitor.rs`, `services/usenet/`, `services/library_scan.rs`;
@@ -3849,14 +3849,13 @@ issues #59 and #60).
   in `app_settings` (30-day retention) rather than dedicated tables; frontend UI controls for `cancelUsenetDownload` and
   `max_retries_per_target` follow in a web slice.
 
-### System health: what does the administrator health screen check, and what do its states mean?
-*(Unnumbered: several open PRs already claim Q157–Q160; give it the next free number when it merges.)*
+### Q174: System health: what does the administrator health screen check, and what do its states mean?
 **Answer:** One admin-only screen, Settings › Health (`/settings/health`), and one admin-only query,
 `systemHealth(refresh)` (`services/system_health.rs`; issue #74), bring existing signals together. Nothing is probed or
 changed to answer it: every area reads what the server already records.
 - **Areas and their signals.** *Network shares*: each saved file server's last test or use (`NetworkServer.status`,
   `lastCheckedAt`) and each share's last free-space reading. *Free space*: the stored `StorageVolume` readings (Q146).
-  *Downloads* and *Sources*: the client, folder and source checks of acquisition readiness (Q157), gathered from its
+  *Downloads* and *Sources*: the client, folder and source checks of acquisition readiness (Q171), gathered from its
   public pieces so that no saved credential is decrypted on a refresh: a source is judged by being enabled, loaded by
   the running sources manager (which decrypted it once, at load) and its recorded health. *Automatic
   downloads*: `auto_download.enabled`, the service's own health and the last sweep in `auto_download.status`.
@@ -3906,7 +3905,7 @@ changed to answer it: every area reads what the server already records.
   names them. Imports cover torrents only; Usenet downloads are not counted yet. NAS reachability is the last recorded
   result, so a share that goes down between uses shows only once the next read or test fails.
 
-### Q157: Does importing or scanning a library ever enrol titles for automatic download?
+### Q175: Does importing or scanning a library ever enrol titles for automatic download?
 **Answer:** No. Monitoring is a choice someone makes, never a side effect of finding files or refreshing metadata.
 - **Scan-discovered titles start off.** A show, album or audiobook a library scan or identification creates gets
   `autoDownloadMode = NONE` (`library_scan::SCAN_DISCOVERED_MODE`); a movie gets `monitored = false`
@@ -3918,11 +3917,11 @@ changed to answer it: every area reads what the server already records.
   episode's stored `wanted` unchanged; it never writes `autoDownloadMode` or `monitorFrom`.
 - **`addTvShow` defaults to `NONE`** when no mode is given (it used to default to `ALL`).
 - **Existing intent is never reset.** Titles enrolled by the old behaviour stay as they are. Settings › Downloads ›
-  Monitored titles lists every monitored title with what it would search for (Q159); an administrator unticks the
+  Monitored titles lists every monitored title with what it would search for (Q177); an administrator unticks the
   ones to turn off and confirms. Turning a title off sets its mode to `NONE` (movies: `monitored = false`) and keeps
   its `wanted` flags as recorded intent.
 
-### Q158: What are a show's monitoring choices, and how are they applied?
+### Q176: What are a show's monitoring choices, and how are they applied?
 **Answer:** `setShowMonitoring(input: { showId, mode, seasons, episodeIds })` (the show's owner or an admin) is the
 only bulk enrolment. The add flow ("Download automatically") and the show's Downloads tab both open the same chooser.
 - **Off (`NONE`)**: nothing is hunted; `wanted` flags are kept as they are.
@@ -3944,7 +3943,7 @@ only bulk enrolment. The add flow ("Download automatically") and the show's Down
 - Which episodes a mode selects is decided in one place, `jobs::monitoring::show_selects_episode`, used by the hunt
   and the preview.
 
-### Q159: How is the scope of automatic downloads previewed and confirmed?
+### Q177: How is the scope of automatic downloads previewed and confirmed?
 **Answer:** `automaticDownloadScope(excludeTitles)` (admin) runs the hunt's own discovery in preview mode
 (`HuntScope::preview`): the same eligibility, timing, ignored, file, blocklist and in-flight rules, but no `wanted`
 flag is written, nothing is searched or grabbed and no backoff state changes. It returns:
@@ -3975,4 +3974,3 @@ and every other setting are unaffected; the scheduler only reads the setting. A 
 therefore leaves automatic downloads exactly as they were. Not covered: an offline backup restore (it writes rows
 below the entity layer and reproduces the state that was backed up) and the small window between the recheck and
 the write inside `confirm_scope`.
-

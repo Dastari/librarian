@@ -279,7 +279,7 @@ impl Service for AutoDownloadService {
             .await;
         });
 
-        // The Usenet queue (Q158): runs whether or not automatic downloading is on, so a manual
+        // The Usenet queue (Q172): runs whether or not automatic downloading is on, so a manual
         // or RSS grab is downloaded too, and picks up unfinished rows after a restart.
         let manager_usenet = self.manager.clone();
         let token_usenet = cancel_token.clone();

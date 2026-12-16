@@ -1,4 +1,4 @@
-//! Readiness and outcome rules (design.md Q157). Every folder is a temporary directory: nothing
+//! Readiness and outcome rules (design.md Q171). Every folder is a temporary directory: nothing
 //! here reads or writes a real download or session folder.
 
 use super::*;
@@ -568,7 +568,7 @@ fn outcomes_distinguish_every_state() {
 }
 
 // ---------------------------------------------------------------------------
-// Usenet / News server readiness (Q158)
+// Usenet / News server readiness (Q172)
 // ---------------------------------------------------------------------------
 
 fn usenet_source(name: &str) -> SourceFacts {

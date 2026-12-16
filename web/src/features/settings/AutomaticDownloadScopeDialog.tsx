@@ -50,7 +50,7 @@ export function titleDetail(title: Title): string {
 
 /**
  * What automatic downloads would search for right now, by library and title, using the scheduler's
- * own rules (design.md Q159). Opening it changes nothing. Titles can be left out; confirming turns
+ * own rules (design.md Q177). Opening it changes nothing. Titles can be left out; confirming turns
  * those off and, for `purpose="enable"`, turns automatic downloads on. The server checks that the
  * scope is still the one shown, and shows the new one instead if it is not.
  */

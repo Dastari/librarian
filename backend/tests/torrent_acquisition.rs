@@ -408,7 +408,7 @@ fn feed_episodes_import_onto_a_share_without_overwriting_and_play() {
             )
             .await;
         assert_eq!(feed["createRssFeed"]["success"], true, "{feed}");
-        set_setting(&mut admin, "auto_download.enabled", "true", "auto_download").await;
+        common::enable_auto_download(&mut admin).await;
 
         let one = wait_for_post_process(&mut admin, &release_one.info_hash).await;
         assert_eq!(one["episodeId"], e01, "{one}");

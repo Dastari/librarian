@@ -492,7 +492,7 @@ pub async fn run_loop(
 // Grabs onto a full disk
 // ===========================================================================
 
-/// Why a release of `size` bytes may not be grabbed now, or `None` (Q146, Q157). The download
+/// Why a release of `size` bytes may not be grabbed now, or `None` (Q146, Q166). The download
 /// folder's volume must keep its reserve after the release and everything already committed to
 /// it: what downloads in progress still have to fetch and what other work has reserved there
 /// (`services::space_reserve`). A download folder whose last reading failed refuses every grab.
@@ -550,7 +550,7 @@ async fn downloads_still_to_fetch(db: &Database) -> u64 {
 }
 
 // ===========================================================================
-// Downloads on a full or lost disk (Q157)
+// Downloads on a full or lost disk (Q166)
 // ===========================================================================
 
 /// The info hashes the storage guard paused, kept so they are resumed (only they) after a
@@ -655,7 +655,7 @@ pub struct GuardSummary {
 }
 
 /// Pause downloads in progress while the download folder's volume is critical or cannot be read,
-/// and resume exactly the ones paused here once it recovers (Q157). Nothing is removed: a paused
+/// and resume exactly the ones paused here once it recovers (Q166). Nothing is removed: a paused
 /// torrent keeps its data and picks up where it stopped. Uses the stored reading, so it follows
 /// the level hysteresis of the alerts.
 pub async fn guard_downloads(db: &Database, control: &dyn DownloadControl) -> Result<GuardSummary> {

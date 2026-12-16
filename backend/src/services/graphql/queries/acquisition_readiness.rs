@@ -1,5 +1,5 @@
 //! `acquisitionReadiness`: whether a request for a kind of media, a library or one title can
-//! really be downloaded, and what to fix if not (design.md Q157). Admin-only, read-only.
+//! really be downloaded, and what to fix if not (design.md Q171). Admin-only, read-only.
 
 use async_graphql::{Context, InputObject, Object};
 

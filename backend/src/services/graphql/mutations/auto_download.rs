@@ -61,7 +61,7 @@ pub struct SearchMissingPayload {
     pub queued: i32,
     /// Targets actually searched for.
     pub searched: i32,
-    /// What the search truly did (design.md Q157).
+    /// What the search truly did (design.md Q171).
     pub outcome: AcquisitionOutcome,
     /// The scheduler will search what is left again. False while automatic downloads are off,
     /// when nothing is left, and when something must be fixed first.

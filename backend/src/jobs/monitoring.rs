@@ -1,4 +1,4 @@
-//! Monitoring choices and the scope of automatic downloads (design.md Q157–Q159).
+//! Monitoring choices and the scope of automatic downloads (design.md Q175–Q177).
 //!
 //! Three things live here, and nowhere else:
 //!

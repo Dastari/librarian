@@ -3,7 +3,7 @@
 //! - [`ffmpeg`]: `ffmpeg` availability check + remux/transcode process
 //!   spawning, mirroring `library_scan.rs`'s `ffprobe` invocation pattern.
 //! - [`hwaccel`]: optional VAAPI / Quick Sync / NVENC encoders, detected and
-//!   probed at startup, with software fallback (Q158).
+//!   probed at startup, with software fallback (Q163).
 //! - [`limits`]: shared transcode slots, the request queue and HLS cache bounds (Q159).
 //! - [`session`]: in-memory (not a DB entity) bookkeeping for live HLS
 //!   sessions, keyed by `media_file_id`.

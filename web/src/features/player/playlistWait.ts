@@ -2,7 +2,7 @@
  * A growing HLS playlist (a stream copy, an audio-only conversion, or a burn-in of a file of unknown
  * length) lists only what the server has packaged so far. Given a start position beyond that, hls.js
  * and native players start at the newest segment instead, and progress then records that earlier
- * position. So a resume there waits for the playlist to reach it first (design.md Q161).
+ * position. So a resume there waits for the playlist to reach it first (design.md Q164).
  */
 
 /** How often the playlist is read again while waiting. */

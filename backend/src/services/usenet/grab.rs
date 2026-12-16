@@ -1,4 +1,4 @@
-//! Queueing a release found on a Usenet indexer (design.md Q158).
+//! Queueing a release found on a Usenet indexer (design.md Q172).
 //!
 //! The hunt hands a chosen release here when its source is a Usenet indexer. The NZB is fetched
 //! through that source's own client (the same request path, site check and response limit a

@@ -28,7 +28,7 @@ function readySummary(report: { schedulerEnabled: boolean; usableSources: number
 
 /**
  * Whether a request can really download: the scheduler, sources and their sign-ins, the download
- * client, its folders and free space, and the quality profile (design.md Q157). Blockers and
+ * client, its folders and free space, and the quality profile (design.md Q171). Blockers and
  * warnings are listed with a link to the fix; with nothing to act on it is one line. Read once
  * when shown: readiness is a check, not live data.
  */

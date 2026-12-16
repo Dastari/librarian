@@ -1,4 +1,4 @@
-//! Space promised to work that is about to write (`docs/design.md` Q157, issue #69).
+//! Space promised to work that is about to write (`docs/design.md` Q166, issue #69).
 //!
 //! The capacity job (`jobs::storage_capacity`) says how full a volume *is*. That alone lets two
 //! jobs that each fit on their own overcommit a volume together: an extraction and a copy into a

@@ -1,4 +1,4 @@
-//! Transcode plans and fallbacks against synthetic media (design.md Q157, Q158).
+//! Transcode plans and fallbacks against synthetic media (design.md Q162, Q163).
 //!
 //! Real `ffmpeg` encodes generated video, and a wrapper script stands in for hardware that is
 //! missing, fails to start, or for a stream copy ffmpeg cannot package, so every fallback runs

@@ -1,4 +1,4 @@
-//! The Usenet worker against a loopback mock news server and an in-memory database (Q158).
+//! The Usenet worker against a loopback mock news server and an in-memory database (Q172).
 //! Every release is synthetic; nothing reaches a real indexer, news server or library.
 
 use std::sync::Arc;

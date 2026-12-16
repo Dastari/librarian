@@ -1,4 +1,4 @@
-# Whether a request can really be downloaded, and what to fix if not (design.md Q157).
+# Whether a request can really be downloaded, and what to fix if not (design.md Q171).
 query AcquisitionReadiness($input: AcquisitionReadinessInput) {
   acquisitionReadiness(input: $input) {
     ready

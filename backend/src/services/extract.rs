@@ -213,7 +213,7 @@ pub enum ExtractError {
     },
 
     /// The unpacked bytes fit only once other work finishes, or the volume cannot be read now:
-    /// the extraction waits and is tried again by the next import pass (`docs/design.md` Q157).
+    /// the extraction waits and is tried again by the next import pass (`docs/design.md` Q166).
     #[error("{reason}")]
     WaitingForSpace {
         /// Archive file name.
@@ -765,7 +765,7 @@ fn check_preflight(
     )
 }
 
-/// Promise `declared_bytes` on the staging volume for the length of the extraction (Q157), so
+/// Promise `declared_bytes` on the staging volume for the length of the extraction (Q166), so
 /// overlapping extractions, imports and downloads on that disk cannot together overrun it. The
 /// staged output is temporary (removed once imported), so the volume keeps a fixed margin rather
 /// than its full critical reserve.

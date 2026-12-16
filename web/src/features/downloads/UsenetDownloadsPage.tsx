@@ -189,7 +189,7 @@ const getRowLabel = (row: UsenetDownloadRow) => row.nzbName;
 
 /**
  * Usenet downloads: bounded server-filtered table with persisted failure reasons and
- * explicit cancel / cancel-and-blocklist controls (design.md Q158, Q160).
+ * explicit cancel / cancel-and-blocklist controls (design.md Q172, Q173).
  */
 export function UsenetDownloadsPage() {
   const isAdmin = useIsAdmin();

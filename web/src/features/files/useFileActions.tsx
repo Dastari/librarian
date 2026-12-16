@@ -111,7 +111,7 @@ export function useFileActions(onChanged?: () => void, { inDialog = false }: { i
         },
         {
           id: "delete", label: (rows: readonly FileEntity[]) => rows.length === 1 ? "Delete file" : `Delete ${rows.length} files`, icon: IconTrash, group: "danger" as const, bulk: true,
-          // The verification dialog is this action's one confirmation (design.md Q158).
+          // The verification dialog is this action's one confirmation (design.md Q168).
           run: async (rows: readonly FileEntity[]) => {
             const verification = await requestVerification({
               action: "DELETE_MEDIA_FILE_FROM_DISK",

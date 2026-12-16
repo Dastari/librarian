@@ -704,7 +704,7 @@ impl LibraryScanMutations {
 
     /// Delete a media file from disk as well as from the library. It cannot be undone, so it
     /// takes an administrator, whoever owns the library, and a recent two-factor verification
-    /// of that administrator's session (design.md Q158).
+    /// of that administrator's session (design.md Q168).
     #[graphql(name = "deleteMediaFileFromDisk")]
     async fn delete_media_file_from_disk(
         &self,

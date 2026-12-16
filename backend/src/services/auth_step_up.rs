@@ -1,4 +1,4 @@
-//! Recent two-factor proof for high-impact media actions on [`AuthService`] (design.md Q158).
+//! Recent two-factor proof for high-impact media actions on [`AuthService`] (design.md Q168).
 //! The token store and its rules are in [`crate::services::protected_actions`]; this adds the
 //! account checks, the code check and the audit trail. The GraphQL layer checks targets.
 

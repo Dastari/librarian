@@ -771,7 +771,7 @@ pub struct AddAudiobookOptions {
 }
 
 /// The `wanted` flag of an episode a provider sync creates. Always `false`: importing or
-/// refreshing metadata never enrols anything for automatic download (design.md Q157).
+/// refreshing metadata never enrols anything for automatic download (design.md Q175).
 pub(crate) fn new_episode_wanted_default() -> bool {
     false
 }
@@ -3456,7 +3456,7 @@ impl MetadataService {
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("Show not found after query"))?;
             // Ensure episodes are backfilled even when show already exists. The show's monitoring
-            // choice is left exactly as it was: a rescan or a second add never changes it (Q157).
+            // choice is left exactly as it was: a rescan or a second add never changes it (Q175).
             self.sync_show_episodes_from_tvmaze(&auth_user, &existing_show.id, options.provider_id)
                 .await?;
             self.sync_show_seasons_best_effort(&auth_user, &existing_show.id, options.provider_id)
@@ -3703,7 +3703,7 @@ impl MetadataService {
 
     /// Sync episodes for a show from TVMaze using generated Episode mutations.
     ///
-    /// Monitoring intent is never decided here (design.md Q157): an episode the provider lists
+    /// Monitoring intent is never decided here (design.md Q175): an episode the provider lists
     /// for the first time is created unwanted, and an existing episode keeps its stored `wanted`
     /// flag. Whether a new episode is hunted follows from the show's mode (`ALL`, or `FUTURE` with
     /// an air time on or after `monitorFrom`), evaluated by the scheduler.

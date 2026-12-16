@@ -98,7 +98,7 @@ fn search_missing_runs_a_real_pass_when_the_service_is_registered() {
 
         // A real target with no indexers configured: nothing could ever be found, so the request
         // is refused as blocked, with the fix, instead of reading as a search that will come good
-        // (design.md Q157).
+        // (design.md Q171).
         let library_id = create_library(&mut admin, &admin_id).await;
         let show_id = create_show(&mut admin, &admin_id, &library_id, "Sweep Show").await;
 

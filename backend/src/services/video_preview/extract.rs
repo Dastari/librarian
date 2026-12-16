@@ -3,7 +3,7 @@
 //! Every input is opened with a fast seek (`-ss` before `-i`, `-noaccurate_seek`) and decodes a
 //! handful of frames (crop) or one keyframe (`-skip_frame nokey`, storyboard), so a two-hour film
 //! on a share is never read end to end. Several seek points share one ffmpeg run (a batch, design.md
-//! Q159): each is its own input with its own filter chain, cut short by `trim` so nothing past
+//! Q165): each is its own input with its own filter chain, cut short by `trim` so nothing past
 //! the frames needed is decoded. How wide a batch is comes from the caller's [`Pacing`], and every
 //! open input holds one of [`MAX_BACKGROUND_DECODERS`] process-wide slots, so background previews
 //! never run more decoders than that however they are called. Each run is single-threaded per

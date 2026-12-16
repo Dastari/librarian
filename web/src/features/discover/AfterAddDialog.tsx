@@ -57,7 +57,7 @@ function scope(added: AddedTitle): ReleaseTarget {
 export function AfterAddDialog({ added, onDone }: { added: AddedTitle | null; onDone: () => void }) {
   const [finding, setFinding] = useState(false);
   const [automating, setAutomating] = useState(false);
-  // A show asks which episodes first (design.md Q157), then searches for those that are out.
+  // A show asks which episodes first (design.md Q175), then searches for those that are out.
   const [choosingEpisodes, setChoosingEpisodes] = useState(false);
   const [updateMovie] = useMutation(EntityMovieUpdateDocument);
   const [updateBook] = useMutation(EntityAudiobookUpdateDocument);

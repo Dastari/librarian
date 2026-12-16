@@ -20,7 +20,7 @@ pub struct HealthResponse {
     pub platform: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network_paths: Option<Vec<NetworkPathHealth>>,
-    /// Hardware video encoders found on this host and the one transcodes use (Q158).
+    /// Hardware video encoders found on this host and the one transcodes use (Q163).
     /// Authenticated callers only, like the platform details.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub video_encoding: Option<HwCapability>,

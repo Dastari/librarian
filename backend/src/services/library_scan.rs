@@ -182,7 +182,7 @@ pub struct MatchCandidate {
     pub name_score: Option<f64>,
 }
 
-/// Why automatic matching held a file for a person instead of linking it (design.md Q160).
+/// Why automatic matching held a file for a person instead of linking it (design.md Q170).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchHold {
     /// Two titles fit the file as well as each other, or the library already has a title of
@@ -267,7 +267,7 @@ pub struct ManualFileTarget {
 const MANUAL_MATCH_TYPE: &str = "manual";
 
 /// Monitoring of a show, album or audiobook a scan creates from files on disk: off. Importing what
-/// is already there never enrols its missing items for automatic download (design.md Q157).
+/// is already there never enrols its missing items for automatic download (design.md Q175).
 pub(crate) const SCAN_DISCOVERED_MODE: AutoDownloadMode = AutoDownloadMode::None;
 
 /// Whether a movie a scan creates from a file on disk is monitored: no, for the same reason.
@@ -283,7 +283,7 @@ const WHOLE_BOOK_MINIMUM_COVERAGE: f64 = 0.8;
 
 /// The ranked score a candidate needs before automatic matching links a file to it.
 const AUTO_LINK_MIN_SCORE: f64 = 0.7;
-/// Two titles whose name scores are this close fit a file equally well (design.md Q160). Smaller
+/// Two titles whose name scores are this close fit a file equally well (design.md Q170). Smaller
 /// than the 0.02 a title loses for matching only without its year, so "Doctor Who" still prefers
 /// the show called exactly that to "Doctor Who (2005)".
 const TITLE_TIE_MARGIN: f64 = 0.01;
@@ -398,7 +398,7 @@ impl TorrentImportLink {
     }
 }
 
-/// Which download client a source import came from (design.md Q158). Recorded on every
+/// Which download client a source import came from (design.md Q172). Recorded on every
 /// `PendingFileMatch` and source `MediaFile` as `sourceType`, so a file is always traceable to
 /// the torrent or Usenet download that produced it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1948,7 +1948,7 @@ impl LibraryScanService {
 
     /// The year guard placement applies before moving a movie: the filename names a similar title
     /// with a different year and the match is not confident. Shared with the organisation preview
-    /// (Q157) so both refuse the same moves. Returns the parsed title and year, the matched year
+    /// (Q169) so both refuse the same moves. Returns the parsed title and year, the matched year
     /// and the title similarity.
     fn movie_year_conflict(
         media_path: &str,
@@ -2122,7 +2122,7 @@ impl LibraryScanService {
     }
 
     /// Which default pattern (pattern, is system, created at) a library without its own uses:
-    /// system first, then oldest. Shared with the organisation preview (Q157).
+    /// system first, then oldest. Shared with the organisation preview (Q169).
     fn default_pattern(
         normalized_type: &str,
         mut patterns: Vec<(String, bool, String)>,
@@ -8160,7 +8160,7 @@ impl LibraryScanService {
                 provider_id: candidate.provider_id,
                 library_id: library_uuid,
                 user_id: user_uuid,
-                // A movie found on disk is not enrolled for automatic download (Q157).
+                // A movie found on disk is not enrolled for automatic download (Q175).
                 monitored: SCAN_DISCOVERED_MOVIE_MONITORED,
             })
             .await?;
@@ -10023,7 +10023,7 @@ impl LibraryScanService {
         }
     }
 
-    /// Whether ranked candidates must go to a person rather than be linked (design.md Q160):
+    /// Whether ranked candidates must go to a person rather than be linked (design.md Q170):
     /// the best candidate could be linked, but another title fits the file's name as well
     /// (within [`TITLE_TIE_MARGIN`]) or better. Picking either would be a guess, and the
     /// wanted/owned preference in `score` is no evidence of which show a file is. Only
@@ -12205,7 +12205,7 @@ impl LibraryScanService {
     }
 
     /// Import the finished files of a Usenet download through the same pipeline as a torrent's
-    /// (design.md Q158): archives unpacked into bounded staging, the recorded wanted linkage
+    /// (design.md Q172): archives unpacked into bounded staging, the recorded wanted linkage
     /// used first, no-clobber placement, `PendingFileMatch` provenance with
     /// `sourceType = "usenet"`, and the outcome written to the row's `postProcessStatus`.
     pub async fn process_usenet_source_files(
@@ -18477,7 +18477,7 @@ fn walk_can_trim_catalogue(
     !(storage_unavailable || (remote_library && discovery_errors > 0) || full_walk_found_nothing)
 }
 
-/// Space for the bytes a placement will write (Q157, issue #69). A hard link or a rename on one
+/// Space for the bytes a placement will write (Q166, issue #69). A hard link or a rename on one
 /// volume writes nothing new; a copy onto another volume, or a copy within a share, writes the
 /// whole file, so it is reserved against the target volume first and the volume keeps its
 /// reserve. A placement that does not fit fails with a reason a person can act on, and the

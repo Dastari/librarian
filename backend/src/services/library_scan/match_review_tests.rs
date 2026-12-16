@@ -1,4 +1,4 @@
-//! Episodes the scanner must not guess at (#72, design.md Q160): equally good shows, names that
+//! Episodes the scanner must not guess at (#72, design.md Q170): equally good shows, names that
 //! only resemble a show, and provider shows the library already has. Each is held for review,
 //! with its candidates, instead of being linked, imported or organised; a correction or a retry
 //! then settles it without adding a second title. Provider calls go to a local stand-in.

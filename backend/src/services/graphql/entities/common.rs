@@ -387,7 +387,7 @@ pub enum AutoDownloadMode {
     #[graphql(name = "WANTED")]
     Wanted,
     /// Auto-download episodes that air on or after the show's `monitorFrom` cutoff, plus any
-    /// episode explicitly flagged wanted (design.md Q157). Albums and audiobooks treat it as
+    /// episode explicitly flagged wanted (design.md Q175). Albums and audiobooks treat it as
     /// `WANTED`.
     #[graphql(name = "FUTURE")]
     Future,

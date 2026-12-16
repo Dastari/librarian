@@ -1,4 +1,4 @@
-//! Recent two-factor proof for high-impact media actions (design.md Q158, issue #65).
+//! Recent two-factor proof for high-impact media actions (design.md Q168, issue #65).
 //!
 //! Deleting a file from disk or moving duplicates to the trash takes an administrator *and* a
 //! fresh code from that administrator's authenticator app (or one recovery code):

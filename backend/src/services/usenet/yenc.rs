@@ -1,4 +1,4 @@
-//! yEnc decoding with checksum verification (design.md Q158).
+//! yEnc decoding with checksum verification (design.md Q172).
 //!
 //! An article body is decoded into one part of a file: its bytes, where they go
 //! (`=ypart begin`), and whether they are intact. A part whose CRC32 does not match, whose size

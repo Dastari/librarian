@@ -24,7 +24,7 @@ export interface MediaSourceState {
   /** Full file duration; growing HLS playlists under-report it. */
   duration: number | undefined;
   hls: HlsInstance | null;
-  /** Waiting for a growing playlist to reach the start position (Q161): the seconds listed so far. */
+  /** Waiting for a growing playlist to reach the start position (Q164): the seconds listed so far. */
   preparing?: number;
   retry: () => void;
   /** Synchronous guard for pause/time events emitted by source teardown and loading. */

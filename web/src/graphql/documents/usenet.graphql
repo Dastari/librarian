@@ -1,5 +1,5 @@
 # Usenet (NZB) downloads: server-filtered, server-sorted list with linked targets,
-# counts for presets, and explicit cancellation (design.md Q158, Q160).
+# counts for presets, and explicit cancellation (design.md Q172, Q173).
 query UsenetDownloadsTable($where: UsenetDownloadWhereInput, $orderBy: [UsenetDownloadOrderByInput!], $page: PageInput) {
   usenetDownloads(where: $where, orderBy: $orderBy, page: $page) {
     edges {

@@ -1,4 +1,4 @@
-# Monitoring choices and the scope of automatic downloads (design.md Q157–Q159).
+# Monitoring choices and the scope of automatic downloads (design.md Q175–Q177).
 
 # A show's episodes, for choosing which of them download automatically.
 query ShowMonitoringEpisodes($showId: String!) {

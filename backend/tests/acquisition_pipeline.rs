@@ -905,7 +905,7 @@ fn the_scheduler_does_nothing_until_switched_on_then_grabs_and_leaves_a_trail() 
         );
         assert!(torrent_by_hash(&mut admin, &release.info_hash).await["id"].is_null());
 
-        enable_auto_download(&mut admin).await;
+        common::enable_auto_download(&mut admin).await;
 
         let data = admin
             .wait_until(
@@ -1057,7 +1057,7 @@ fn an_rss_feed_grabs_exactly_what_is_wanted() {
             bad.errors()
         );
 
-        enable_auto_download(&mut admin).await;
+        common::enable_auto_download(&mut admin).await;
 
         let data = admin
             .wait_until(
@@ -1127,7 +1127,7 @@ const AUTO_DOWNLOAD_NOTIFICATIONS: &str = "query N { notifications(where: { cate
     notificationType: { eq: \"SUCCESS\" } }) { edges { node { title notificationType message torrentId libraryId } } } }";
 
 // ---------------------------------------------------------------------------
-// Readiness and truthful outcomes (design.md Q157)
+// Readiness and truthful outcomes (design.md Q171)
 // ---------------------------------------------------------------------------
 
 const OUTCOME_FIELDS: &str = "success error queued searched outcome retryScheduled detail upcoming \
@@ -1318,7 +1318,7 @@ fn outcomes_distinguish_unavailable_filtered_waiting_and_queued() {
         assert_eq!(indexer.total_searches(), before);
 
         // With automatic downloads on, the same results promise a retry.
-        set_auto_download_setting(&mut admin, "auto_download.enabled", "true").await;
+        common::enable_auto_download(&mut admin).await;
         let result = search_outcome(&mut admin, &upcoming).await;
         assert_eq!(result["retryScheduled"], true, "{result}");
         let result = search_outcome(&mut admin, &filtered).await;
@@ -1416,29 +1416,6 @@ fn torrent_query() -> String {
         "query T($hash: String!) {{ torrents(where: {{ infoHash: {{ eq: $hash }} }}) \
          {{ edges {{ node {{ {TORRENT_FIELDS} sourceFeedId }} }} }} }}"
     )
-}
-
-/// Turn automatic downloads on the only way the server allows: review the scope, then confirm it
-/// (design.md Q159). Writing `auto_download.enabled` directly is refused.
-async fn enable_auto_download(admin: &mut GqlClient) {
-    let scope = admin
-        .query("query S { automaticDownloadScope { token } }", json!({}))
-        .await;
-    let token = scope["automaticDownloadScope"]["token"]
-        .as_str()
-        .expect("scope token")
-        .to_string();
-    let result = admin
-        .query(
-            "mutation C($input: ConfirmAutomaticDownloadScopeInput!) { \
-             confirmAutomaticDownloadScope(input: $input) { success error } }",
-            json!({ "input": { "token": token, "enable": true } }),
-        )
-        .await;
-    assert_eq!(
-        result["confirmAutomaticDownloadScope"]["success"], true,
-        "{result}"
-    );
 }
 
 async fn start_app(options: &TestAppOptions) -> TestApp {

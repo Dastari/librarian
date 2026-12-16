@@ -38,7 +38,7 @@ export const MODE_HELP: Record<AutoDownloadMode, string> = {
   ALL: "Every item without a file is searched for and downloaded once it has aired or been released.",
 };
 
-/** The four choices for a show, in the order they are offered (design.md Q157). */
+/** The four choices for a show, in the order they are offered (design.md Q175). */
 export const SHOW_MODES: Array<{ key: AutoDownloadMode; label: string; help: string }> = [
   { key: "NONE", label: "Off", help: "Nothing downloads by itself. You can still search for releases by hand." },
   { key: "WANTED", label: "Chosen episodes", help: "Only the seasons and episodes you pick below. New episodes are not added." },

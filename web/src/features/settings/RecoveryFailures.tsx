@@ -133,7 +133,7 @@ const getRowId = (row: RetryFailureRow) => row.id;
 const getRowLabel = (row: RetryFailureRow) => row.release ?? row.targetLabel;
 
 /**
- * Persisted automatic-download recovery failures (`auto_download.retry_state`, design.md Q160).
+ * Persisted automatic-download recovery failures (`auto_download.retry_state`, design.md Q173).
  * Shown only when the server has recorded failure reasons so a clean install stays uncluttered.
  */
 export function RecoveryFailures({ settings, maxRetries }: { settings: Map<string, string>; maxRetries: number }) {

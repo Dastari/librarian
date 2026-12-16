@@ -832,7 +832,7 @@ fn torrent_recovery_unavailable_filtered_corrupt_alternatives_and_bounded_retrie
         })
         .await;
         let mut admin = app.admin_client().await;
-        set_setting(&mut admin, "auto_download.enabled", "true", "auto_download").await;
+        common::enable_auto_download(&mut admin).await;
         set_setting(
             &mut admin,
             "auto_download.max_retries_per_target",
@@ -1225,7 +1225,7 @@ fn nzb_recovery_corrupt_download_retries_alternative_and_cancellation() {
             category: 5000,
             nzb: build_nzb(&[good_file_xml]),
         });
-        set_setting(&mut admin, "auto_download.enabled", "true", "auto_download").await;
+        common::enable_auto_download(&mut admin).await;
 
         // Run retry sweep: picks up failed Usenet download, persists attempt, re-hunts alternative!
         download_monitor::run_retry_sweep_at(&app.services, 15, 7, clock.now(), None)
@@ -1401,7 +1401,7 @@ fn concurrent_limits_search_budget_across_restart_and_ambiguous_import_review() 
         })
         .await;
         let mut admin = app.admin_client().await;
-        set_setting(&mut admin, "auto_download.enabled", "true", "auto_download").await;
+        common::enable_auto_download(&mut admin).await;
         set_setting(
             &mut admin,
             "auto_download.max_concurrent_grabs",
@@ -1758,7 +1758,7 @@ fn scheduled_two_episode_premiere_torrent_from_enrolment_through_playback_and_re
         })
         .await;
         let mut admin = app.admin_client().await;
-        set_setting(&mut admin, "auto_download.enabled", "true", "auto_download").await;
+        common::enable_auto_download(&mut admin).await;
         set_setting(
             &mut admin,
             "auto_download.air_grace_minutes",
@@ -2088,7 +2088,7 @@ fn scheduled_two_episode_premiere_nzb_from_enrolment_through_playback_and_restar
         })
         .await;
         let mut admin = app.admin_client().await;
-        set_setting(&mut admin, "auto_download.enabled", "true", "auto_download").await;
+        common::enable_auto_download(&mut admin).await;
         set_setting(
             &mut admin,
             "auto_download.air_grace_minutes",
