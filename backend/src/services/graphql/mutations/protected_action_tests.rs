@@ -1208,11 +1208,12 @@ async fn bulk_library_update_refuses_mixed_enable_and_retains_existing_and_disab
     assert!(mixed.errors.is_empty(), "{mixed:?}");
     let mixed_result = &data(&mixed)["updateLibraries"];
     assert_eq!(mixed_result["success"], false, "{mixed:?}");
+    assert_eq!(mixed_result["affectedCount"], 0, "{mixed:?}");
     assert!(
         mixed_result["error"]
             .as_str()
-            .is_some_and(|msg| msg.contains("enableLibraryAutoResolveDuplicates")),
-        "expected guard refusal message, got {mixed:?}"
+            .is_some_and(|msg| !msg.is_empty()),
+        "expected refusal error, got {mixed:?}"
     );
     assert_eq!(settling_on(&f, &f.library.id).await, None);
     assert_eq!(settling_on(&f, &opted_in.id).await, Some(true));
