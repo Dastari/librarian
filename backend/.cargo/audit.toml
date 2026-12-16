@@ -1,19 +1,12 @@
 [advisories]
-# Librarian configures agql-auth exclusively with HS256. The rsa crate is linked
-# for agql-auth's optional RS256/OIDC paths, but Librarian never constructs those
-# modes, so the vulnerable private-key operation is unreachable. There is no
-# patched rsa release yet. See docs/dependency-advisory-exceptions.md.
-# crypto-bigint (via jsonwebtoken's p256), ringbuf (via librqbit-utp) and zstd 0.13 (via
-# graphql-orm-backup) have no fix reachable from this repository and no reachable vulnerable
-# path; each is justified in docs/dependency-advisory-exceptions.md.
+# Remaining lockfile advisories that have no reachable fix in this repository
+# (each justified in docs/dependency-advisory-exceptions.md):
+# - RUSTSEC-2023-0071: rsa 0.9.10 appears only in the lockfile via disabled
+#   optional sqlx-mysql 0.8.6 (never compiled; agql-auth 0.29 uses rsa 0.10.0).
+# - RUSTSEC-2026-0293: ringbuf 0.4.8 via librqbit-utp 0.7.0 (elements are u8).
+# - RUSTSEC-2026-0459: libsqlite3-sys 0.30.1 via sqlx 0.8.6 (bundled SQLite < 3.54).
 ignore = [
     "RUSTSEC-2023-0071",
-    "RUSTSEC-2026-0387",
     "RUSTSEC-2026-0293",
-    "RUSTSEC-2026-0391",
-    "RUSTSEC-2026-0403",
-    "RUSTSEC-2026-0398",
-    # libsqlite3-sys 0.30 via sqlx 0.8 (bundled SQLite < 3.54); see docs/dependency-advisory-exceptions.md.
     "RUSTSEC-2026-0459",
 ]
-

@@ -217,6 +217,7 @@ pub struct AlbumSearchResultGql {
     pub score: Option<f64>,
 }
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl AlbumCustomOperations {
     /// Search albums on MusicBrainz.
@@ -301,6 +302,7 @@ pub struct AlbumOperationResult {
 #[derive(Default)]
 pub struct AlbumMetadataMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl AlbumMetadataMutations {
     /// Add an album to a library by fetching metadata from MusicBrainz.

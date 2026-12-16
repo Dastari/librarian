@@ -52,6 +52,7 @@ impl FilesystemChangeBroker {
 #[derive(Default)]
 pub struct FilesystemSubscriptions;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Subscription]
 impl FilesystemSubscriptions {
     /// Subscribe to filesystem change events (create/delete/copy/move/rename).

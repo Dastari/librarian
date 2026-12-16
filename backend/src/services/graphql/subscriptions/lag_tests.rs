@@ -48,6 +48,7 @@ async fn generated_subscription_reports_lag_then_reconciles_and_delivers_again()
     let (sender, _) = tokio::sync::broadcast::channel::<SubscriptionEvent<LibraryChangedEvent>>(2);
     db.register_event_sender(sender);
     let schema = Schema::build(LibraryQueries, EmptyMutation, LibrarySubscriptions)
+        .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
         .data(db.clone())
         .finish();
     let request = |document: &str| {

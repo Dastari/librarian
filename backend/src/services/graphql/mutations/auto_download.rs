@@ -60,6 +60,7 @@ pub struct SearchMissingPayload {
 #[derive(Default)]
 pub struct AutoDownloadMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl AutoDownloadMutations {
     /// Run one auto-download pass (candidate discovery + search + grab) right

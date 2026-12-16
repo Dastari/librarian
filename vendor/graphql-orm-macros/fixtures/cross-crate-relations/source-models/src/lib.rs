@@ -1,6 +1,7 @@
 use async_graphql::SimpleObject;
 use cross_crate_target_models::{
     Endpoint, EndpointConnection, EndpointEdge, EndpointOrderByInput, EndpointWhereInput,
+    PartitionedEndpoint,
 };
 use graphql_orm::prelude::*;
 
@@ -54,6 +55,141 @@ pub struct Session {
     #[graphql(skip)]
     #[relation(target = "Endpoint", from = ["endpoint_id", "tenant_id"], to = ["id", "tenant_id"], emit_fk = false)]
     pub endpoint: Option<Endpoint>,
+}
+
+/// Joins its target on `(endpoint_id, partition_id)`; the partition pair is a
+/// server-only key, proven by the target crate's generated metadata.
+#[derive(GraphQLEntity, serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[cfg_attr(
+    feature = "sqlite",
+    graphql_entity(
+        backend = "sqlite",
+        table = "cross_partitioned_links",
+        plural = "PartitionedLinks"
+    )
+)]
+#[cfg_attr(
+    feature = "postgres",
+    graphql_entity(
+        backend = "postgres",
+        table = "cross_partitioned_links",
+        plural = "PartitionedLinks"
+    )
+)]
+#[cfg_attr(
+    feature = "mssql",
+    graphql_entity(
+        backend = "mssql",
+        table = "cross_partitioned_links",
+        plural = "PartitionedLinks"
+    )
+)]
+pub struct PartitionedLink {
+    #[primary_key]
+    #[graphql_orm(auto_generated = false)]
+    #[sortable]
+    pub id: String,
+    pub endpoint_id: String,
+    #[graphql_orm(private)]
+    pub partition_id: String,
+    #[relation(
+        target = "PartitionedEndpoint",
+        from = ["endpoint_id", "partition_id"],
+        to = ["id", "partition_id"],
+        server_only_key(from = "partition_id", to = "partition_id"),
+        emit_fk = false
+    )]
+    pub endpoint: Option<PartitionedEndpoint>,
+}
+
+/// Asymmetric internal_key(side = "source") across crates: private source key
+/// joins to a public, already-authorized target column in another crate.
+#[derive(GraphQLEntity, serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[cfg_attr(
+    feature = "sqlite",
+    graphql_entity(
+        backend = "sqlite",
+        table = "cross_asymmetric_source_links",
+        plural = "AsymmetricSourceLinks"
+    )
+)]
+#[cfg_attr(
+    feature = "postgres",
+    graphql_entity(
+        backend = "postgres",
+        table = "cross_asymmetric_source_links",
+        plural = "AsymmetricSourceLinks"
+    )
+)]
+#[cfg_attr(
+    feature = "mssql",
+    graphql_entity(
+        backend = "mssql",
+        table = "cross_asymmetric_source_links",
+        plural = "AsymmetricSourceLinks"
+    )
+)]
+pub struct AsymmetricSourceLink {
+    #[primary_key]
+    #[graphql_orm(auto_generated = false)]
+    #[sortable]
+    pub id: String,
+    pub endpoint_id: String,
+    #[graphql_orm(private)]
+    pub tenant_id: String,
+    #[relation(
+        target = "Endpoint",
+        from = ["endpoint_id", "tenant_id"],
+        to = ["id", "tenant_id"],
+        internal_key(from = "tenant_id", to = "tenant_id", side = "source"),
+        emit_fk = false
+    )]
+    pub endpoint: Option<Endpoint>,
+}
+
+/// Asymmetric internal_key(side = "target") across crates: readable source key
+/// joins to an unreadable target column in another crate; any public alias in
+/// the target crate withdraws INTERNAL_UNREADABLE_COLUMNS certification.
+#[derive(GraphQLEntity, serde::Serialize, serde::Deserialize, Clone, Debug)]
+#[cfg_attr(
+    feature = "sqlite",
+    graphql_entity(
+        backend = "sqlite",
+        table = "cross_asymmetric_target_links",
+        plural = "AsymmetricTargetLinks"
+    )
+)]
+#[cfg_attr(
+    feature = "postgres",
+    graphql_entity(
+        backend = "postgres",
+        table = "cross_asymmetric_target_links",
+        plural = "AsymmetricTargetLinks"
+    )
+)]
+#[cfg_attr(
+    feature = "mssql",
+    graphql_entity(
+        backend = "mssql",
+        table = "cross_asymmetric_target_links",
+        plural = "AsymmetricTargetLinks"
+    )
+)]
+pub struct AsymmetricTargetLink {
+    #[primary_key]
+    #[graphql_orm(auto_generated = false)]
+    #[sortable]
+    pub id: String,
+    pub endpoint_id: String,
+    pub partition_id: String,
+    #[relation(
+        target = "PartitionedEndpoint",
+        from = ["endpoint_id", "partition_id"],
+        to = ["id", "partition_id"],
+        internal_key(from = "partition_id", to = "partition_id", side = "target"),
+        emit_fk = false
+    )]
+    pub endpoint: Option<PartitionedEndpoint>,
 }
 
 #[derive(
@@ -233,6 +369,11 @@ mod tests {
                 {
                     return Err(async_graphql::Error::new("private entity policy details"));
                 }
+                if entity == "Endpoint"
+                    && identity.is_some_and(|identity| identity.owner == "entity-failure")
+                {
+                    return Err(std::io::Error::other("private entity policy failure").into());
+                }
                 if identity.is_some_and(|identity| !identity.current) {
                     return Ok(false);
                 }
@@ -279,6 +420,44 @@ mod tests {
             name_allowed: true,
         }
     }
+    /// Explicitly unrestricted rows for every entity.
+    struct UnrestrictedRows;
+    impl RowPolicy<DefaultBackend> for UnrestrictedRows {
+        fn read_visibility<'a>(
+            &'a self,
+            _: Option<&'a Context<'_>>,
+            _: &'a Database<DefaultBackend>,
+            _: &'static str,
+            _: Option<&'static str>,
+            _: EntityAccessSurface,
+        ) -> graphql_orm::futures::future::BoxFuture<'a, async_graphql::Result<ReadVisibility>>
+        {
+            Box::pin(async { Ok(ReadVisibility::Unrestricted) })
+        }
+        fn can_read_row<'a>(
+            &'a self,
+            _: Option<&'a Context<'_>>,
+            _: &'a Database<DefaultBackend>,
+            _: &'static str,
+            _: Option<&'static str>,
+            _: EntityAccessSurface,
+            _: &'a (dyn std::any::Any + Send + Sync),
+        ) -> graphql_orm::futures::future::BoxFuture<'a, async_graphql::Result<bool>> {
+            Box::pin(async { Ok(true) })
+        }
+        fn can_write_row<'a>(
+            &'a self,
+            _: Option<&'a Context<'_>>,
+            _: &'a Database<DefaultBackend>,
+            _: &'static str,
+            _: Option<&'static str>,
+            _: EntityAccessSurface,
+            _: &'a (dyn std::any::Any + Send + Sync),
+        ) -> graphql_orm::futures::future::BoxFuture<'a, async_graphql::Result<bool>> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+
     struct CurrentRowPolicy {
         allowed: Arc<AtomicBool>,
         complete: bool,
@@ -357,12 +536,13 @@ mod tests {
             _: &'a Database<DefaultBackend>,
             _: &'static str,
             field: &'static str,
-            _: Option<&'static str>,
+            key: Option<&'static str>,
             _: Option<&'a (dyn std::any::Any + Send + Sync)>,
         ) -> graphql_orm::futures::future::BoxFuture<'a, async_graphql::Result<bool>> {
             Box::pin(async move {
                 assert_eq!(ctx.field().name(), field);
-                Ok(ctx.data_unchecked::<Identity>().name_allowed)
+                // Every selected field is asked; only the keyed one is restricted.
+                Ok(key.is_none() || ctx.data_unchecked::<Identity>().name_allowed)
             })
         }
         fn can_write_field<'a>(
@@ -478,14 +658,12 @@ mod tests {
             EmptyMutation,
             EmptySubscription,
         )
+        .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
         .data(db.clone())
-        .data("fixture-user".to_owned());
+        .data(graphql_orm::graphql::auth::AuthSubject::new("fixture-user"));
         if loader {
             builder
-                .data(DataLoader::new(
-                    RelationLoader::<Endpoint, DefaultBackend>::new(db),
-                    tokio::spawn,
-                ))
+                .data(graphql_orm::graphql::loaders::relation_data_loader::<Endpoint, DefaultBackend>(db))
                 .finish()
         } else {
             builder.finish()
@@ -510,27 +688,27 @@ mod tests {
         };
         let (db, allowed, _, mut owner) = authorized_db(false, 20).await?;
         let loader = DataLoader::with_cache(
-            RelationLoader::<Endpoint, DefaultBackend>::new(db.clone()),
+            RelationLoader::<Endpoint, DefaultBackend>::__generated(db.clone()),
             tokio::spawn,
             HashMapCache::default(),
         );
         let values = vec![SqlValue::String("a".into()), SqlValue::String("one".into())];
         loader
             .feed_one(
-                CompositeRelationQueryKey {
-                    relation: "Session::endpoint",
-                    parent_key: RelationKey::from_sql_values(&values),
-                    parent_values: values,
-                    fk_columns: vec!["\"id\"", "\"tenant_id\""],
-                    key_part_kinds: vec![RelationKeyPartKind::String; 2],
-                    where_signature: None,
-                    order_signature: None,
-                    page_signature: None,
-                    filter: None,
-                    sorts: vec![],
-                    pagination: None,
-                    auth_context: None,
-                },
+                CompositeRelationQueryKey::__generated(
+                    "Session::endpoint",
+                    RelationKey::from_sql_values(&values),
+                    values,
+                    vec!["\"id\"", "\"tenant_id\""],
+                    vec![RelationKeyPartKind::String; 2],
+                    None,
+                    None,
+                    None,
+                    None,
+                    vec![],
+                    None,
+                    None,
+                ),
                 RelationLoadResult {
                     entities: vec![preloaded("a", "two", "private cached target")],
                     total_count: 1,
@@ -549,8 +727,9 @@ mod tests {
             EmptyMutation,
             EmptySubscription,
         )
+        .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
         .data(db.clone())
-        .data("fixture-user".to_owned())
+        .data(graphql_orm::graphql::auth::AuthSubject::new("fixture-user"))
         .data(loader)
         .finish();
         let current = schema
@@ -610,8 +789,9 @@ mod tests {
         )
         .await?;
         let schema = Schema::build(SessionQueries, EmptyMutation, EmptySubscription)
+            .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
             .data(db.clone())
-            .data("fixture-user".to_owned())
+            .data(graphql_orm::graphql::auth::AuthSubject::new("fixture-user"))
             .finish();
         let response = schema
             .execute("{ session(id: \"parent\") { id link: endpoint { id name } } }")
@@ -657,12 +837,19 @@ mod tests {
             assert!(data["sessions"][1]["link"].is_null());
             assert!(data["sessions"][2]["link"].is_null());
 
-            for policy in [&entity_allowed, &row_allowed] {
+            for (policy, row_denial) in [(&entity_allowed, false), (&row_allowed, true)] {
                 policy.store(false, Ordering::SeqCst);
                 let denied = schema
                     .execute(async_graphql::Request::new(CHILD).data(identity("one")))
                     .await;
-                assert_eq!(denied.data.into_json()?["sessions"][0]["id"], "parent");
+                let data = denied.data.into_json()?;
+                assert_eq!(data["sessions"][0]["id"], "parent");
+                assert!(data["sessions"][0]["link"].is_null());
+                if row_denial {
+                    assert!(denied.errors.is_empty(), "{:?}", denied.errors);
+                    policy.store(true, Ordering::SeqCst);
+                    continue;
+                }
                 assert!(!denied.errors.is_empty());
                 assert!(
                     denied
@@ -678,7 +865,11 @@ mod tests {
                 .execute(async_graphql::Request::new(CHILD).data(identity("two")))
                 .await;
             assert!(denied_identity.data.into_json()?["sessions"][0]["link"].is_null());
-            assert_eq!(denied_identity.errors.len(), 1);
+            assert!(
+                denied_identity.errors.is_empty(),
+                "{:?}",
+                denied_identity.errors
+            );
 
             let mut field_denied = identity("one");
             field_denied.name_allowed = false;
@@ -735,6 +926,21 @@ mod tests {
                     "policy provider diagnostics must stay private"
                 );
             }
+            // A failure the provider propagated (it has a source) keeps its
+            // failure class at the relation boundary, still without its text.
+            let failed = schema
+                .execute(async_graphql::Request::new(CHILD).data(identity("entity-failure")))
+                .await;
+            assert_eq!(failed.data.into_json()?["sessions"][0]["id"], "parent");
+            assert!(!failed.errors.is_empty());
+            assert!(
+                failed
+                    .errors
+                    .iter()
+                    .all(|error| error.message == "internal error"),
+                "{:?}",
+                failed.errors
+            );
 
             // Reuse the schema/loader and all preloaded snapshots after ownership changes.
             Endpoint::update_by_id(
@@ -868,8 +1074,10 @@ mod tests {
             .await?;
         }
         // Endpoint.name declares a field policy even in this batching fixture.
-        // Keep entity-only visibility unrestricted; no row callback is needed.
+        // Endpoint's read key needs a row provider; grant explicitly
+        // unrestricted visibility so no row callback is needed.
         db.set_field_policy(CurrentFieldPolicy);
+        db.set_row_policy(UnrestrictedRows);
         let db_pool = db.pool().clone();
         let schema = Schema::build(
             Query {
@@ -889,13 +1097,11 @@ mod tests {
             EmptyMutation,
             EmptySubscription,
         )
+        .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
         .data(db.clone())
-        .data("fixture-user".to_owned())
+        .data(graphql_orm::graphql::auth::AuthSubject::new("fixture-user"))
         .data(identity("fixture-user"))
-        .data(DataLoader::new(
-            RelationLoader::<Endpoint, DefaultBackend>::new(db),
-            tokio::spawn,
-        ))
+        .data(graphql_orm::graphql::loaders::relation_data_loader::<Endpoint, DefaultBackend>(db))
         .finish();
         #[cfg(feature = "sqlite")]
         {
@@ -917,10 +1123,11 @@ mod tests {
             drop(connection);
             TARGET_SELECTS.store(0, Ordering::SeqCst);
         }
-        let response = schema.execute("{ sessions { id endpoint { id name } } activities { id endpointName endpoint { id name } } }").await;
+        let response = schema.execute("{ sessions { id endpoint { id name tenantId } } activities { id endpointName endpoint { id name } } }").await;
         assert!(response.errors.is_empty(), "{:?}", response.errors);
         let data = response.data.into_json()?;
         assert_eq!(data["sessions"][0]["endpoint"]["name"], "Current A");
+        assert_eq!(data["sessions"][0]["endpoint"]["tenantId"], "one");
         assert_eq!(data["sessions"][1]["endpoint"]["name"], "Current B");
         assert!(
             data["sessions"][2]["endpoint"].is_null(),
@@ -936,9 +1143,12 @@ mod tests {
             2,
             "one bounded target dispatch per source relation"
         );
+        // A public composite relation reveals equality on every join part.
+        // This positive model therefore declares the join column readable;
+        // the unreadable-target-key feature must reject the same relation.
         assert!(
-            !schema.sdl().contains("tenantId:"),
-            "redacted target exposes no ownership storage field"
+            schema.sdl().contains("tenantId:"),
+            "public relation keys are explicitly readable"
         );
 
         allowed.store(false, Ordering::SeqCst);
@@ -985,12 +1195,10 @@ mod tests {
             EmptyMutation,
             EmptySubscription,
         )
+        .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
         .data(db.clone())
-        .data("fixture-user".to_owned())
-        .data(DataLoader::new(
-            RelationLoader::<Endpoint, DefaultBackend>::new(db),
-            tokio::spawn,
-        ))
+        .data(graphql_orm::graphql::auth::AuthSubject::new("fixture-user"))
+        .data(graphql_orm::graphql::loaders::relation_data_loader::<Endpoint, DefaultBackend>(db))
         .finish();
         let response = schema.execute("{ sessions { id link: endpoint { ...Target } } } fragment Target on Endpoint { id name }").await;
         let data = response.data.into_json()?;

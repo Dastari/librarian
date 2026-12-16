@@ -2,7 +2,9 @@
 //! reset links (design.md Q147–Q148). Secrets live encrypted (TOTP) or hashed (recovery codes,
 //! passwords) on the `User` row in private fields; nothing here logs one.
 
-use agql_auth::{AuthMethod, ClientMetadata, TotpOptions};
+use agql_auth::{
+    AuthMethod, ClientMetadata, SessionIssueRequest, TotpOptions, TotpVerificationRequest,
+};
 use anyhow::{Result, anyhow};
 use time::{Duration, OffsetDateTime};
 use tracing::{info, warn};
@@ -181,12 +183,10 @@ impl AuthService {
         let payload = self
             .inner()
             .await?
-            .issue_verified_user_session_with_scopes(
-                user.id.clone(),
-                vec![user.role.clone()],
-                Vec::new(),
-                method,
-                ClientMetadata::default(),
+            .issue_session(
+                SessionIssueRequest::new(user.id.clone(), method)
+                    .with_roles([user.role.clone()])
+                    .with_client_metadata(ClientMetadata::default()),
             )
             .await
             .map_err(|error| anyhow!(error.to_string()))?;
@@ -297,18 +297,17 @@ impl AuthService {
             .await?
             .decrypt_envelope(encrypted)
             .map_err(|_| anyhow!("The two-factor secret could not be read"))?;
+        let code = security::compact_code(code);
         let result = self
             .inner()
             .await?
-            .verify_totp_code_with_replay_store_and_metadata(
-                &self.totp_replay,
-                user_id,
-                Some(TOTP_FACTOR),
-                &secret,
-                &security::compact_code(code),
-                TotpOptions::default(),
-                OffsetDateTime::now_utc(),
-                ClientMetadata::default(),
+            .verify_totp(
+                TotpVerificationRequest::new(&secret, &code, OffsetDateTime::now_utc())
+                    .with_principal(user_id)
+                    .with_factor_id(TOTP_FACTOR)
+                    .with_replay_store(&self.totp_replay)
+                    .with_options(TotpOptions::default())
+                    .with_client_metadata(ClientMetadata::default()),
             )
             .await;
         match result {
@@ -445,8 +444,8 @@ impl AuthService {
         )
         .await?;
         Ok(TwoFactorEnrollment {
-            secret: provisioning.secret,
-            uri: provisioning.uri,
+            secret: provisioning.secret.clone(),
+            uri: provisioning.uri.clone(),
             qr_svg,
         })
     }
@@ -677,7 +676,7 @@ impl AuthService {
             admin.username,
             target.username
         );
-        Ok((issued.token, issued.expires_at))
+        Ok((issued.token.clone(), issued.expires_at))
     }
 
     /// Use a reset link: it works once, before it expires, for an account that is still

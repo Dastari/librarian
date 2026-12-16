@@ -33,7 +33,7 @@ compile_error!("Enable one relationship-capability backend feature.");
     table = "CapabilityParents",
     plural = "CapabilityParents",
     schema_policy = "external_read_only",
-    default_sort = "Id ASC",
+    default_sort = "id ASC",
     auth = "none"
 )]
 pub struct CapabilityParent {
@@ -45,12 +45,13 @@ pub struct CapabilityParent {
     /// Optional profile identity.
     #[filterable(type = "number")]
     pub profile_id: Option<i32>,
-    /// Bounded child records.
+    /// Bounded child records; relation keys name physical columns, while
+    /// the public GraphQL fields retain PascalCase names.
     #[graphql(skip)]
     #[relation(
         target = "CapabilityChild",
         from = "id",
-        to = "ParentId",
+        to = "parent_id",
         multiple,
         emit_fk = false
     )]
@@ -60,7 +61,7 @@ pub struct CapabilityParent {
     #[relation(
         target = "CapabilityProfile",
         from = "profile_id",
-        to = "Id",
+        to = "id",
         emit_fk = false
     )]
     pub profile: Option<CapabilityProfile>,
@@ -73,7 +74,7 @@ pub struct CapabilityParent {
     table = "CapabilityChildren",
     plural = "CapabilityChildren",
     schema_policy = "external_read_only",
-    default_sort = "Id ASC",
+    default_sort = "id ASC",
     auth = "none"
 )]
 pub struct CapabilityChild {
@@ -98,7 +99,7 @@ pub struct CapabilityChild {
     table = "CapabilityProfiles",
     plural = "CapabilityProfiles",
     schema_policy = "external_read_only",
-    default_sort = "Id ASC",
+    default_sort = "id ASC",
     auth = "none"
 )]
 pub struct CapabilityProfile {
@@ -127,7 +128,7 @@ pub struct CapabilityProfile {
     table = "CompositeCapabilityParents",
     plural = "CompositeCapabilityParents",
     schema_policy = "external_read_only",
-    default_sort = "TenantId ASC, ParentId ASC",
+    default_sort = "tenant_id ASC, parent_id ASC",
     auth = "none"
 )]
 pub struct CompositeCapabilityParent {
@@ -146,7 +147,7 @@ pub struct CompositeCapabilityParent {
     #[relation(
         target = "CompositeCapabilityChild",
         from = ["tenant_id", "parent_id"],
-        to = ["TenantId", "ParentId"],
+        to = ["tenant_id", "parent_id"],
         multiple,
         emit_fk = false
     )]
@@ -160,7 +161,7 @@ pub struct CompositeCapabilityParent {
     table = "CompositeCapabilityChildren",
     plural = "CompositeCapabilityChildren",
     schema_policy = "external_read_only",
-    default_sort = "TenantId ASC, ParentId ASC, LineId ASC",
+    default_sort = "tenant_id ASC, parent_id ASC, line_id ASC",
     auth = "none"
 )]
 pub struct CompositeCapabilityChild {
@@ -185,7 +186,7 @@ macro_rules! impl_fixture_batch_loader {
     ($entity:ty) => {
         impl graphql_orm::graphql::loaders::BatchLoadEntity for $entity {
             fn batch_column() -> &'static str {
-                "Id"
+                "id"
             }
 
             fn batch_key_from_row(
@@ -536,7 +537,7 @@ mod secret_generated_results {
         #[relation(
             target = "SecretSettings",
             from = "settings_id",
-            to = "Id",
+            to = "id",
             propagate_change = "none",
             emit_fk = false
         )]
@@ -545,7 +546,7 @@ mod secret_generated_results {
         #[relation(
             target = "HiddenSettings",
             from = "hidden_settings_id",
-            to = "Id",
+            to = "id",
             propagate_change = "none",
             emit_fk = false
         )]
@@ -554,6 +555,7 @@ mod secret_generated_results {
     impl_fixture_batch_loader!(SecretSettings);
     impl_fixture_batch_loader!(HiddenSettings);
     schema_roots! {
+        max_page_limit: 2,
         query_custom_ops: [],
         entities: [PublicInventory, SecretSettings, HiddenSettings],
         generated_mutations: "none",
@@ -694,6 +696,94 @@ mod secret_generated_results {
         assert!(inventory.compile(json!({"arguments":{"Id":"inventory-one"},"fields":{"Id":true},"relationships":{"Settings":{"arguments":{},"fields":{"Id":true},"relationships":{}}}})).is_err(), "provider cannot manually request a hidden relation");
         assert!(inventory.compile_compact(json!({"arguments":{"Id":"inventory-one"},"selections":["Settings.Id"],"relationshipArguments":{},"relationshipMaximumItems":{}})).is_err(), "compact plans cannot forge a private relation path");
     }
+    #[tokio::test]
+    async fn generated_lists_execute_with_server_owned_page_limits() {
+        use graphql_orm::async_graphql::{Request, Variables};
+        use graphql_orm::graphql::orm::PaginationConfig;
+
+        let db = Database::connect_sqlite("sqlite::memory:")
+            .await
+            .unwrap()
+            .with_pagination_config(PaginationConfig::secure().with_max_limit(Some(2)));
+        let migration = db
+            .schema()
+            .plan_migration_to_entities(
+                "page-capability-test",
+                "Create inventory records",
+                &[PublicInventory::metadata()],
+            )
+            .await
+            .unwrap();
+        db.schema()
+            .apply_migration(&migration, ApplyOptions::default())
+            .await
+            .unwrap();
+        graphql_orm::sqlx::query(
+            "INSERT INTO PublicInventory (id, label, provider_token) VALUES \
+             ('one', 'One', 'fixture'), ('two', 'Two', 'fixture'), ('three', 'Three', 'fixture')",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let schema = schema_builder(db).finish();
+        let capabilities = AiGraphqlQueryCapabilityCatalog::compile(
+            "paging",
+            GraphqlExecutionTargetId::parse("paging").unwrap(),
+            &schema.sdl(),
+            graphql_orm_semantic_catalog(),
+            AiGraphqlQueryCapabilityLimits::default(),
+        )
+        .unwrap();
+
+        for (root, limit_field) in [
+            ("PublicInventoryRows", "Limit"),
+            ("PublicInventoryRowsKeyset", "limit"),
+        ] {
+            let capability = capabilities
+                .capabilities()
+                .find(|capability| capability.field_name() == root)
+                .expect(root);
+            for (maximum, expected_rows) in [(1, 1), (3, 2)] {
+                let plan = json!({
+                    "arguments": {},
+                    "relationshipArguments": {},
+                    "relationshipMaximumItems": {},
+                    "selections": ["Id"],
+                    "maximumItems": maximum,
+                });
+                let compiled = capability.compile_compact(plan.clone()).expect(root);
+                assert_eq!(
+                    compiled.variables(),
+                    &json!({"v0": {(limit_field): maximum}})
+                );
+                let response = schema
+                    .execute(
+                        Request::new(&compiled.descriptor().document)
+                            .variables(Variables::from_json(compiled.variables().clone()))
+                            .data(AuthSubject::new("reader")),
+                    )
+                    .await;
+                assert!(response.errors.is_empty(), "{root}: {:?}", response.errors);
+                assert_eq!(
+                    response.data.into_json().unwrap()[root]["Edges"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    expected_rows,
+                );
+                for forbidden in [
+                    json!({"limit": 9}),
+                    json!({"after": "cursor"}),
+                    json!({"includeTotalCount": true}),
+                ] {
+                    let mut supplied = plan.clone();
+                    supplied["arguments"]["Page"] = forbidden;
+                    assert!(capability.compile_compact(supplied).is_err());
+                }
+            }
+        }
+    }
+
     #[test]
     fn generated_descriptor_composition_tightens_disclosure_without_repairing_stale_input() {
         let semantic = graphql_orm_semantic_catalog();

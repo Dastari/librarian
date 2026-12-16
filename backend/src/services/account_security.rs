@@ -354,25 +354,53 @@ pub struct ResetLinkStore {
 
 #[async_trait]
 impl PasswordResetTokenStore for ResetLinkStore {
-    async fn insert_password_reset_token(
+    async fn replace_password_reset_token(
         &self,
         token_id: Uuid,
         user_id: &str,
         expires_at: OffsetDateTime,
-    ) -> AuthResult<()> {
-        PasswordResetToken::insert(
-            &self.db,
-            CreatePasswordResetTokenInput {
+        issued_at: OffsetDateTime,
+    ) -> AuthResult<u64> {
+        let mut transaction = MutationContext::begin(&self.db, TransactionMode::StateMachine)
+            .await
+            .map_err(store_error)?;
+        let invalidated = transaction
+            .update_where::<PasswordResetToken>(
+                PasswordResetTokenWhereInput {
+                    user_id: Some(StringFilter {
+                        eq: Some(user_id.to_string()),
+                        ..Default::default()
+                    }),
+                    consumed_at: Some(DateFilter {
+                        is_null: Some(true),
+                        ..Default::default()
+                    }),
+                    invalidated_at: Some(DateFilter {
+                        is_null: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                UpdatePasswordResetTokenInput {
+                    invalidated_at: Some(Some(rfc3339(issued_at))),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(store_error)?;
+        transaction
+            .insert::<PasswordResetToken>(CreatePasswordResetTokenInput {
                 id: token_id.to_string(),
                 user_id: user_id.to_string(),
                 created_by_user_id: self.created_by.clone(),
                 expires_at: rfc3339(expires_at),
                 consumed_at: None,
-            },
-        )
-        .await
-        .map_err(store_error)?;
-        Ok(())
+                invalidated_at: None,
+            })
+            .await
+            .map_err(store_error)?;
+        transaction.commit_and_emit().await.map_err(store_error)?;
+        Ok(u64::try_from(invalidated).unwrap_or(0))
     }
 
     async fn consume_password_reset_token(
@@ -394,6 +422,10 @@ impl PasswordResetTokenStore for ResetLinkStore {
                         is_null: Some(true),
                         ..Default::default()
                     }),
+                    invalidated_at: Some(DateFilter {
+                        is_null: Some(true),
+                        ..Default::default()
+                    }),
                     expires_at: Some(DateFilter {
                         gt: Some(rfc3339(consumed_at)),
                         ..Default::default()
@@ -410,11 +442,53 @@ impl PasswordResetTokenStore for ResetLinkStore {
         transaction.commit_and_emit().await.map_err(store_error)?;
         Ok(changed == 1)
     }
+
+    async fn invalidate_password_reset_tokens_for_user(
+        &self,
+        user_id: &str,
+        keep_token_id: Option<Uuid>,
+        invalidated_at: OffsetDateTime,
+    ) -> AuthResult<u64> {
+        let mut transaction = MutationContext::begin(&self.db, TransactionMode::StateMachine)
+            .await
+            .map_err(store_error)?;
+        let invalidated = transaction
+            .update_where::<PasswordResetToken>(
+                PasswordResetTokenWhereInput {
+                    id: keep_token_id.map(|keep| StringFilter {
+                        ne: Some(keep.to_string()),
+                        ..Default::default()
+                    }),
+                    user_id: Some(StringFilter {
+                        eq: Some(user_id.to_string()),
+                        ..Default::default()
+                    }),
+                    consumed_at: Some(DateFilter {
+                        is_null: Some(true),
+                        ..Default::default()
+                    }),
+                    invalidated_at: Some(DateFilter {
+                        is_null: Some(true),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                UpdatePasswordResetTokenInput {
+                    invalidated_at: Some(Some(rfc3339(invalidated_at))),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(store_error)?;
+        transaction.commit_and_emit().await.map_err(store_error)?;
+        Ok(u64::try_from(invalidated).unwrap_or(0))
+    }
 }
 
 /// The QR code an authenticator app scans, as SVG.
 pub fn qr_svg(uri: &str) -> anyhow::Result<String> {
-    let code = qrcode::QrCode::new(uri.as_bytes())?;
+    let code = qrcode::QrCode::new(uri.as_bytes())
+        .map_err(|error| anyhow::anyhow!("Failed to encode QR code: {error}"))?;
     Ok(code
         .render::<qrcode::render::svg::Color<'_>>()
         .min_dimensions(220, 220)

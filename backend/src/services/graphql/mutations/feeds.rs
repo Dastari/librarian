@@ -48,6 +48,7 @@ fn failed(error: impl Into<String>) -> CreateRssFeedFromSourcePayload {
 #[derive(Default)]
 pub struct FeedMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl FeedMutations {
     /// Read a feed now, whether or not it is due (and even if it is disabled). New items go into the

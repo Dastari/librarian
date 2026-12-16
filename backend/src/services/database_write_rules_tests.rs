@@ -129,6 +129,7 @@ async fn run(
 
 fn schema(db: &Database) -> Schema<Probe, Mutations, EmptySubscription> {
     Schema::build(Probe, Mutations::default(), EmptySubscription)
+        .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
         .data(db.clone())
         .finish()
 }

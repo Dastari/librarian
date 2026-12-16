@@ -38,6 +38,7 @@ fn slot_of(entity: ArtworkEntityKind, kind: ArtworkKind) -> Result<ArtworkSlot> 
 #[derive(Default)]
 pub struct ArtworkQueries;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl ArtworkQueries {
     /// Every picture a title has and what each shows, without asking any provider. Readable by

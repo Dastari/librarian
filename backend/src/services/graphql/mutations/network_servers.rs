@@ -101,6 +101,7 @@ async fn schema(
 #[derive(Default)]
 pub struct ServerConnectionMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl ServerConnectionMutations {
     /// Sign in to a server and list its shares, with a saved server's sign-in or with what was
@@ -246,6 +247,7 @@ impl ServerConnectionMutations {
 #[derive(Default)]
 pub struct ServerConnectionQueries;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl ServerConnectionQueries {
     /// The shares a saved server offers: what it lists now, with the shares remembered on it.

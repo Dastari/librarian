@@ -978,6 +978,7 @@ pub struct RematchSourceResult {
     pub error: Option<String>,
 }
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl TorrentCustomOperations {
     /// What one file of a download could be. Administrators, as for matching a library file.
@@ -1301,6 +1302,7 @@ impl Torrent {
 #[derive(Default)]
 pub struct TorrentClientMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl TorrentClientMutations {
     /// Add a torrent from a magnet link or URL

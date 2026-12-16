@@ -65,6 +65,7 @@ impl Fixture {
             Mutations::default(),
             Subscriptions::default(),
         )
+        .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
         .data(db.clone())
         .finish();
         Self {

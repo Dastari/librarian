@@ -243,6 +243,7 @@ impl NetworkPathConfigPayload {
 #[derive(Default)]
 pub struct FilesystemMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl FilesystemMutations {
     #[graphql(name = "createDirectory")]

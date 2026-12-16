@@ -24,7 +24,7 @@ axum = { version = "0.8.9", features = ["macros", "ws", "multipart"] }
 tower-http = { version = "0.7.1", features = ["cors", "trace", "fs", "compression-gzip"] }
 
 # Async runtime
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.2", features = ["full"] }
 tokio-stream = "0.1.19"
 tokio-util = { version = "0.7.20", features = ["io", "io-util"] }
 
@@ -40,82 +40,82 @@ librqbit = "9.1.0"
 sqlx = { version = "0.8.6", features = ["runtime-tokio", "tls-rustls", "uuid", "time", "json", "chrono", "rust_decimal"] }
 
 # File type detection (for artwork)
-bytes = "1.12.1"
+bytes = "1.12.2"
 
 # Serialization
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 
 # Error handling
 thiserror = "2.0.21"
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 async-trait = "0.1.92"
 
 # Auth
-agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.25.0", version = "0.25.0" }
+agql-auth = { git = "https://github.com/Dastari/agql-auth.git", tag = "v0.29.0", version = "0.29.0" }
 
 # HTTP client
 reqwest = { version = "0.13.5", features = ["json", "rustls", "cookies", "gzip", "deflate", "query", "stream"], default-features = false }
 
 # File walking
-walkdir = "2.5.0"
+walkdir = "3.1.1"
 # SMB client for libraries on a network share (docs/design.md Q85). Pure Rust, no mounts.
-smb2 = "0.43.0"
+smb2 = "0.44.0"
 # Change notification for libraries on this machine (inotify on Linux); shares use SMB2
 # CHANGE_NOTIFY through smb2 (docs/design.md Q115).
-notify = { version = "8.2.2", default-features = false }
+notify = { version = "9.0.0", default-features = false }
 
 # GraphQL ORM
 # Optional direct edge unifies this host proc-macro feature with the git patch below.
-graphql-orm-macros = { path = "../vendor/graphql-orm-macros", version = "=0.89.0", default-features = false, optional = true }
-graphql-orm = { git = "https://github.com/Dastari/graphql-orm.git", tag = "workspace-2026.11.01.1", version = "0.89.0", default-features = false }
-graphql-orm-storage = { git = "https://github.com/Dastari/graphql-orm.git", tag = "workspace-2026.11.01.1", version = "0.8.0", default-features = false, features = ["local"] }
-graphql-orm-backup = { git = "https://github.com/Dastari/graphql-orm.git", tag = "workspace-2026.11.01.1", version = "0.12.0", default-features = false, features = ["local"] }
+graphql-orm-macros = { path = "../vendor/graphql-orm-macros", version = "=0.336.0", default-features = false, optional = true }
+graphql-orm = { git = "https://github.com/Dastari/graphql-orm.git", tag = "workspace-2026.12.16.3", version = "0.336.0", default-features = false }
+graphql-orm-storage = { git = "https://github.com/Dastari/graphql-orm.git", tag = "workspace-2026.12.16.3", version = "0.36.0", default-features = false, features = ["local"] }
+graphql-orm-backup = { git = "https://github.com/Dastari/graphql-orm.git", tag = "workspace-2026.12.16.3", version = "0.45.4", default-features = false, features = ["local"] }
 
 # Utilities
-regex = "1.13.1"
+regex = "1.13.2"
 same-file = "1.0.6"
-uuid = { version = "1.29.1", features = ["v4", "serde"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
 time = { version = "0.3.55", features = ["serde", "formatting", "parsing"] }
 once_cell = "1.21.4"
 parking_lot = "0.13.0"
-url = "2.5.8"
-ipnet = "2.12.2"
+url = "2.5.9"
+ipnet = "2.12.3"
 
 # Rate limiting and retry logic
 governor = "0.10.4"
 
 # Observability
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["json", "env-filter"] }
 
 # TUI dashboard
 ratatui = "0.30.2"
 crossterm = "0.29.0"
 
 # System metrics
-sysinfo = "0.40.1"
+sysinfo = "0.40.5"
 
 # Config
 dotenvy = "0.15.7"
 dirs = "7.0.0"
 mime_guess = "2.0.5"
-chrono = { version = "0.4.45", features = ["serde"] }
+chrono = { version = "0.4.46", features = ["serde"] }
 # Subtitle files in the author's code page (old SubRip files), decoded without ffmpeg.
 encoding_rs = "0.8.44"
 chardetng = "1.0.0"
 # Lyrics tags (USLT/SYLT, LYRICS, ©lyr), read through the storage layer.
-lofty = "0.25.5"
-sha2 = "0.11.1"
+lofty = "0.26.0"
+sha2 = "0.11.3"
 hmac = "0.13.0"
 hex = "0.4.3"
 # Server self-upgrade (services::updates): release version ordering and the .tar.gz archive.
 semver = "1.0.28"
 flate2 = "1.1.11"
-qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 rust_decimal = { version = "1.43.0", features = ["serde"] }
-rust-embed = { version = "8.13.0", optional = true }
-rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
+rust-embed = { version = "8.14.0", optional = true }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs"] }
 
 # XML parsing for RSS feeds and Torznab responses
 quick-xml = "0.42.0"
@@ -126,20 +126,20 @@ scraper = "0.29.0"
 # Credential encryption
 aes-gcm = "0.11.1"
 base64 = "0.23.1"
-rand = "0.10.3"
+rand = "0.10.5"
 
 # Chromecast/Google Cast support
 rust_cast = { version = "0.21.0", path = "../vendor/rust_cast" }
 
 # mDNS device discovery
-mdns-sd = "0.21.7"
+mdns-sd = "0.23.0"
 flume = "0.12.0"
 
 # UPnP port forwarding
 igd = "0.12.1"
-local-ip-address = "0.6.13"
+local-ip-address = "0.6.15"
 # Cast discovery: SSDP searches go out of each LAN interface (IP_MULTICAST_IF).
-socket2 = "0.6.5"
+socket2 = "0.6.7"
 urlencoding = "2.1.3"
 strsim = "0.11.1"
 image = { version = "0.25.10", features = ["jpeg", "png", "webp"] }
@@ -148,8 +148,8 @@ libc = "0.2.191"
 # Archive extraction (docs/design.md "Archive Extraction").
 # Pure-Rust for zip/7z; `unrar` statically links the vendored RARLAB unrar
 # C++ source, so no external `unrar`/`7z`/`unzip` binary is required.
-zip = { version = "9.4.2", default-features = false, features = ["deflate", "deflate64", "bzip2", "zstd", "lzma", "xz", "time"] }
-sevenz-rust2 = { version = "0.25.0", default-features = false, features = ["util", "compress", "aes256", "bzip2", "ppmd"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate", "deflate64", "bzip2", "zstd", "lzma", "xz", "time"] }
+sevenz-rust2 = { version = "0.28.0", default-features = false, features = ["util", "compress", "aes256", "bzip2", "ppmd"] }
 unrar = "0.5.8"
 
 [target.'cfg(windows)'.dependencies]
@@ -162,11 +162,10 @@ assert_matches = "1.5.0"
 pretty_assertions = "1.4.1"
 # graphql-ws client for the generated-subscription contract test
 # (`tests/api_entities.rs`); already in the lock graph via axum's `ws` feature.
-tokio-tungstenite = "0.29.0"
-# TOTP codes for the two-factor sign-in tests (RFC 6238 uses HMAC-SHA1); both are already in
-# the lock graph through agql-auth.
-sha1 = "0.10.6"
-hmac-sha1-compat = { package = "hmac", version = "0.12.1" }
+tokio-tungstenite = "0.30.0"
+# TOTP codes for the two-factor sign-in tests (RFC 6238 uses HMAC-SHA1); sha1 0.11 is already in
+# the lock graph through agql-auth 0.29 and pairs with our direct hmac 0.13 dependency.
+sha1 = "0.11.0"
 # regex is already a main dependency, but we use it in tests too
 
 [patch.crates-io]
@@ -206,7 +205,7 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.pbkdf2]
 opt-level = 3
-[profile.dev.package.lz4_flex]
+[profile.dev.package.lz4rip]
 opt-level = 3
 
 [profile.release]

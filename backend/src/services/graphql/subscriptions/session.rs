@@ -23,6 +23,7 @@ pub struct SessionInvalidation {
 #[derive(Default)]
 pub struct SessionSubscriptions;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Subscription]
 impl SessionSubscriptions {
     async fn session_changed(

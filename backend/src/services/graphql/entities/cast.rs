@@ -80,6 +80,7 @@ pub struct CastMediaInput {
 #[derive(Default)]
 pub struct CastMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl CastMutations {
     #[graphql(name = "discoverCastDevices")]

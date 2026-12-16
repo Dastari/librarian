@@ -11,7 +11,7 @@ pub(crate) fn inject_second_object_failure(service: &mut BackupService) -> Resul
     let root = target.root.clone();
     service.offline_restore = Some(Arc::new(OfflineRestoreTarget {
         store: Arc::new(FailSecondObject {
-            local: LocalStorageBackend::new(&root),
+            local: local_storage_backend(&root),
             writes: AtomicUsize::new(0),
         }),
         root,

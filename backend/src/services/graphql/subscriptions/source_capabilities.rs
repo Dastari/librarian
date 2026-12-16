@@ -11,6 +11,7 @@ use crate::services::graphql::queries::source_capabilities::has_enabled_sources;
 #[derive(Default)]
 pub struct SourceCapabilitySubscriptions;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Subscription]
 impl SourceCapabilitySubscriptions {
     /// Member-safe enabled-state invalidation; never releases source IDs,

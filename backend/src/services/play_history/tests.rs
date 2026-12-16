@@ -530,6 +530,7 @@ impl Fixture {
         let third = account(&db, "member").await;
         let admin = account(&db, "admin").await;
         let schema = Schema::build(Queries::default(), Mutations::default(), EmptySubscription)
+            .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
             .data(db.clone())
             .finish();
         Self {
@@ -1184,6 +1185,7 @@ async fn devices_check_in_rename_and_sign_out() {
                 ip_address: None,
                 user_agent: None,
                 expires_at: "2099-01-01T00:00:00Z".into(),
+                session_expires_at: None,
                 last_used_at: None,
                 revoked_at: None,
                 replaced_by_token_id: None,

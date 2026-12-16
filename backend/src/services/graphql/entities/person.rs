@@ -150,6 +150,7 @@ pub struct PersonDetailsResult {
 #[derive(Default)]
 pub struct PersonMetadataMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[async_graphql::Object]
 impl PersonMetadataMutations {
     /// Read a person's biography, dates, place of birth, ids and pictures from TMDB again.

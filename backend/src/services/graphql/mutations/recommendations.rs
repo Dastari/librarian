@@ -171,6 +171,7 @@ async fn authorize(
 #[derive(Default)]
 pub struct RecommendationMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl RecommendationMutations {
     /// Queue a lookup of the best release for something missing, when its page or season is opened.

@@ -245,6 +245,7 @@ pub struct ProviderEpisode {
 #[derive(Default)]
 pub struct ShowCustomOperations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[async_graphql::Object]
 impl ShowCustomOperations {
     /// A show from TVMaze that may not be in a library, with its episodes, for its page. Cached.
@@ -403,6 +404,7 @@ pub struct TvShowOperationResult {
 #[derive(Default)]
 pub struct ShowMetadataMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl ShowMetadataMutations {
     /// Add a TV show to a library by fetching metadata from TVMaze

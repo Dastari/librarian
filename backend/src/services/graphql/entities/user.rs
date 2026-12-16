@@ -151,6 +151,7 @@ pub struct MeUser {
 #[derive(Default)]
 pub struct UserCustomOperations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl UserCustomOperations {
     /// True if no admin user exists yet (first-time setup required).

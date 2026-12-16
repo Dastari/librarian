@@ -353,6 +353,7 @@ impl Movie {
 #[derive(Default)]
 pub struct MovieCustomOperations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[async_graphql::Object]
 impl MovieCustomOperations {
     /// A movie from TMDB that may not be in a library, for its page. Cached.
@@ -747,6 +748,7 @@ pub struct MovieCollectionOperationResult {
 #[derive(Default)]
 pub struct MovieMetadataMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl MovieMetadataMutations {
     /// Add a movie to a library by fetching metadata from TMDB

@@ -80,6 +80,7 @@ async fn evaluate_and_persist(
 #[derive(Default)]
 pub struct QualityMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl QualityMutations {
     /// Resolve the effective quality profile for a media file, evaluate it,

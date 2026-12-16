@@ -1,0 +1,1151 @@
+#[doc = r" Scalar-only runtime keyset order. Each list entry must select"]
+#[doc = r" exactly one field; NULL values sort last in either direction."]
+#[derive(Default, Clone, Debug)]
+pub struct RecordKeysetOrderByInput {
+    pub id: ::std::option::Option<::graphql_orm::graphql::orm::OrderDirection>,
+}
+#[allow(clippy::all, clippy::pedantic)]
+impl ::graphql_orm::graphql::input_object::GeneratedInputFields for RecordKeysetOrderByInput {
+    const FIELDS : & 'static [:: graphql_orm :: graphql :: input_object :: InputField] = & [:: graphql_orm :: graphql :: input_object :: InputField { name : "id" , description : :: std :: option :: Option :: None , type_info : < :: std :: option :: Option < :: graphql_orm :: graphql :: orm :: OrderDirection > as :: graphql_orm :: async_graphql :: InputType > :: create_type_info , federation_fields : < :: std :: option :: Option < :: graphql_orm :: graphql :: orm :: OrderDirection > as :: graphql_orm :: async_graphql :: InputType > :: federation_fields , }] ;
+}
+#[allow(clippy::all, clippy::pedantic)]
+impl ::graphql_orm::async_graphql::InputType for RecordKeysetOrderByInput {
+    type RawValueType = Self;
+    fn type_name() -> ::std::borrow::Cow<'static, ::std::primitive::str> {
+        ::std::borrow::Cow::Borrowed("RecordKeysetOrderByInput")
+    }
+    fn create_type_info(
+        registry: &mut ::graphql_orm::async_graphql::registry::Registry,
+    ) -> ::std::string::String {
+        ::graphql_orm::graphql::input_object::create_type_info::<Self>(
+            registry,
+            "RecordKeysetOrderByInput",
+            ::std::option::Option::Some(
+                "Scalar-only runtime keyset order. Each list entry must select\nexactly one field; NULL values sort last in either direction.",
+            ),
+            <Self as ::graphql_orm::graphql::input_object::GeneratedInputFields>::FIELDS,
+        )
+    }
+    fn parse(
+        value: ::std::option::Option<::graphql_orm::async_graphql::Value>,
+    ) -> ::graphql_orm::async_graphql::InputValueResult<Self> {
+        let obj = ::graphql_orm::graphql::input_object::expect_object::<Self>(value)?;
+        ::std::result::Result::Ok(Self {
+            id: ::graphql_orm::graphql::input_object::parse_field::<
+                Self,
+                ::std::option::Option<::graphql_orm::graphql::orm::OrderDirection>,
+            >(&obj, "id")?,
+        })
+    }
+    fn to_value(&self) -> ::graphql_orm::async_graphql::Value {
+        ::graphql_orm::graphql::input_object::to_value(&[(
+            "id",
+            &self.id as &dyn ::graphql_orm::graphql::input_object::InputFieldValue,
+        )])
+    }
+    fn federation_fields() -> ::std::option::Option<::std::string::String> {
+        ::graphql_orm::graphql::input_object::federation_fields(
+            <Self as ::graphql_orm::graphql::input_object::GeneratedInputFields>::FIELDS,
+        )
+    }
+    fn as_raw_value(&self) -> ::std::option::Option<&Self::RawValueType> {
+        ::std::option::Option::Some(self)
+    }
+}
+impl ::graphql_orm::async_graphql::InputObjectType for RecordKeysetOrderByInput {}
+impl RecordKeysetOrderByInput {
+    #[doc = r" Build an ordered keyset sort from typed `(field, direction)`"]
+    #[doc = r" pairs: the first pair is the primary sort key, and the cursor's"]
+    #[doc = r" key order follows the list. The complete primary key is still"]
+    #[doc = r" appended as the tiebreak. A field that cannot be a keyset key"]
+    #[doc = r" is refused with `INVALID_INPUT`."]
+    #[allow(unreachable_patterns)]
+    pub fn ordered(
+        fields: impl ::std::iter::IntoIterator<
+            Item = (
+                RecordOrderField,
+                ::graphql_orm::graphql::orm::OrderDirection,
+            ),
+        >,
+    ) -> ::std::result::Result<::std::vec::Vec<Self>, ::graphql_orm::graphql::errors::OrmPublicError>
+    {
+        fields
+            .into_iter()
+            .map(|(field, direction)| {
+                ::std::result::Result::Ok(match field {
+                    RecordOrderField::Id => {
+                        let mut order = Self::default();
+                        order.id = ::std::option::Option::Some(direction);
+                        order
+                    }
+                    _ => {
+                        return ::std::result::Result::Err(
+                            ::graphql_orm::graphql::errors::OrmPublicError::with_message(
+                                ::graphql_orm::graphql::errors::OrmErrorCode::InvalidInput,
+                                "this field cannot be a keyset sort key",
+                            ),
+                        );
+                    }
+                })
+            })
+            .collect()
+    }
+    fn __gom_columns(
+        items: ::std::vec::Vec<Self>,
+    ) -> ::graphql_orm::async_graphql::Result<
+        ::std::vec::Vec<::graphql_orm::graphql::orm::KeysetOrderColumn>,
+    > {
+        let mut columns = ::std::vec::Vec::new();
+        for item in items {
+            let mut selected = 0;
+            if let ::std::option::Option::Some(direction) = item.id {
+                selected += 1;
+                columns.push(match direction {
+                    ::graphql_orm::graphql::orm::OrderDirection::Asc => {
+                        ::graphql_orm::graphql::orm::KeysetOrderColumn::asc("id")
+                    }
+                    ::graphql_orm::graphql::orm::OrderDirection::Desc => {
+                        ::graphql_orm::graphql::orm::KeysetOrderColumn::desc("id")
+                    }
+                });
+            }
+            if selected != 1 {
+                return ::std::result::Result::Err(
+                    ::graphql_orm::graphql::errors::OrmPublicError::new(
+                        ::graphql_orm::graphql::errors::OrmErrorCode::InvalidInput,
+                    )
+                    .into_graphql_error(),
+                );
+            }
+        }
+        ::std::result::Result::Ok(columns)
+    }
+}
+#[doc = r" Generated queries for this entity"]
+#[derive(Default)]
+pub struct RecordQueries;
+impl RecordQueries {
+    #[doc = "Aggregate Record records"]
+    async fn aggregate(
+        &self,
+        ctx: &::graphql_orm::async_graphql::Context<'_>,
+        where_input: ::std::option::Option<RecordWhereInput>,
+        group_by: ::std::vec::Vec<RecordAggregateField>,
+        metrics: ::std::vec::Vec<RecordAggregateMetricInput>,
+        group_limit: i32,
+    ) -> ::graphql_orm::async_graphql::Result<::std::vec::Vec<RecordAggregateResultRow>> {
+        ::graphql_orm::graphql::input_validation::require_generated_input_validation(ctx)?;
+        let _auth_subject =
+            ::graphql_orm::graphql::auth::enforce_resolver_auth(ctx, ::std::option::Option::None)?;
+        ::graphql_orm::graphql::orm::__ensure_entity_rls_request_context::<
+            Record,
+            ::graphql_orm::SqliteBackend,
+        >(
+            ctx,
+            <Record as ::graphql_orm::graphql::orm::Entity>::entity_name(),
+        )?;
+        ::graphql_orm::graphql::assurance::enforce_resolver_assurance(
+            ctx,
+            ::graphql_orm::graphql::orm::GraphqlOperationKind::Query,
+        )?;
+        let db = ::graphql_orm::db::request_entity_database::<Record, ::graphql_orm::SqliteBackend>(
+            ctx,
+        )?;
+        let auth_context = ctx
+            .data_opt::<::graphql_orm::graphql::orm::DbAuthContext>()
+            .cloned();
+        let mut where_input = where_input;
+        let mut __gom_statement_budget = ::graphql_orm::graphql::orm::RelationFilterBudget::new();
+        if let ::std::option::Option::Some(filter) = where_input.as_mut() {
+            filter
+                .__gom_prepare_read(ctx, 0, &mut __gom_statement_budget)
+                .await?;
+        }
+        if let ::std::option::Option::Some(filter) = where_input.as_ref() {
+            ::graphql_orm::graphql::orm::authorize_read_fields::<
+                Record,
+                ::graphql_orm::SqliteBackend,
+            >(
+                db,
+                ctx,
+                ::graphql_orm::graphql::orm::DatabaseFilter::referenced_fields(filter),
+            )
+            .await?;
+        }
+        ::graphql_orm::graphql::orm::__gom_fetch_aggregate(
+            ctx,
+            Record::aggregate(db).with_auth(auth_context.as_ref()),
+            where_input,
+            group_by,
+            metrics
+                .into_iter()
+                .map(|metric| (metric.operator, metric.field)),
+            group_limit,
+            RecordAggregateResultRow::from,
+        )?
+        .await
+    }
+    #[doc = "List Record records"]
+    async fn list(
+        &self,
+        ctx: &::graphql_orm::async_graphql::Context<'_>,
+        where_input: ::std::option::Option<RecordWhereInput>,
+        order_by: ::std::option::Option<::std::vec::Vec<RecordOrderByInput>>,
+        page: ::std::option::Option<::graphql_orm::graphql::orm::PageInput>,
+    ) -> ::graphql_orm::async_graphql::Result<RecordConnection> {
+        ::graphql_orm::graphql::input_validation::require_generated_input_validation(ctx)?;
+        let _auth_subject =
+            ::graphql_orm::graphql::auth::enforce_resolver_auth(ctx, ::std::option::Option::None)?;
+        ::graphql_orm::graphql::orm::__ensure_entity_rls_request_context::<
+            Record,
+            ::graphql_orm::SqliteBackend,
+        >(
+            ctx,
+            <Record as ::graphql_orm::graphql::orm::Entity>::entity_name(),
+        )?;
+        ::graphql_orm::graphql::assurance::enforce_resolver_assurance(
+            ctx,
+            ::graphql_orm::graphql::orm::GraphqlOperationKind::Query,
+        )?;
+        let db = ::graphql_orm::db::request_entity_database::<Record, ::graphql_orm::SqliteBackend>(
+            ctx,
+        )?;
+        let auth_context = ctx
+            .data_opt::<::graphql_orm::graphql::orm::DbAuthContext>()
+            .cloned();
+        db.ensure_entity_access(
+            ::std::option::Option::Some(ctx),
+            "Record",
+            <Record as ::graphql_orm::graphql::orm::Entity>::metadata().read_policy,
+            ::graphql_orm::graphql::orm::EntityAccessKind::Read,
+            ::graphql_orm::graphql::orm::EntityAccessSurface::GraphqlQuery,
+        )
+        .await
+        .map_err(::graphql_orm::graphql::errors::graphql_error_from_callback)?;
+        let mut where_input = where_input;
+        let mut __gom_statement_budget = ::graphql_orm::graphql::orm::RelationFilterBudget::new();
+        if let ::std::option::Option::Some(filter) = where_input.as_mut() {
+            filter
+                .__gom_prepare_read(ctx, 0, &mut __gom_statement_budget)
+                .await?;
+        }
+        if let ::std::option::Option::Some(filter) = where_input.as_ref() {
+            ::graphql_orm::graphql::orm::authorize_read_fields::<
+                Record,
+                ::graphql_orm::SqliteBackend,
+            >(
+                db,
+                ctx,
+                ::graphql_orm::graphql::orm::DatabaseFilter::referenced_fields(filter),
+            )
+            .await?;
+        }
+        let mut order_by = order_by;
+        if let ::std::option::Option::Some(orders) = order_by.as_mut() {
+            if orders.len() > ::graphql_orm::graphql::orm::MAX_ORDER_BY_TERMS {
+                return ::std::result::Result::Err(
+                    ::graphql_orm::graphql::errors::OrmPublicError::new(
+                        ::graphql_orm::graphql::errors::OrmErrorCode::InvalidInput,
+                    )
+                    .into_graphql_error(),
+                );
+            }
+            for order in orders.iter_mut() {
+                order
+                    .__gom_prepare_read(ctx, &mut __gom_statement_budget)
+                    .await?;
+            }
+            ::graphql_orm::graphql::orm::authorize_read_fields::<
+                Record,
+                ::graphql_orm::SqliteBackend,
+            >(
+                db,
+                ctx,
+                orders
+                    .iter()
+                    .flat_map(::graphql_orm::graphql::orm::DatabaseOrderBy::referenced_fields),
+            )
+            .await?;
+        }
+        let connection = ::graphql_orm::graphql::orm::__gom_fetch_list::<
+            Record,
+            ::graphql_orm::SqliteBackend,
+            _,
+            _,
+        >(
+            db,
+            ctx,
+            auth_context.as_ref(),
+            where_input.as_ref(),
+            order_by.as_deref().unwrap_or_default(),
+            page.as_ref(),
+        )
+        .await?;
+        ::std::result::Result::Ok(RecordConnection::from_generic(connection))
+    }
+    #[doc = "Search Record records"]
+    async fn search(
+        &self,
+        ctx: &::graphql_orm::async_graphql::Context<'_>,
+        search: ::graphql_orm::graphql::filters::SearchInput,
+        where_input: ::std::option::Option<RecordWhereInput>,
+        page: ::std::option::Option<::graphql_orm::graphql::orm::PageInput>,
+    ) -> ::graphql_orm::async_graphql::Result<RecordSearchConnection> {
+        ::graphql_orm::graphql::input_validation::require_generated_input_validation(ctx)?;
+        let _auth_subject =
+            ::graphql_orm::graphql::auth::enforce_resolver_auth(ctx, ::std::option::Option::None)?;
+        ::graphql_orm::graphql::orm::__ensure_entity_rls_request_context::<
+            Record,
+            ::graphql_orm::SqliteBackend,
+        >(
+            ctx,
+            <Record as ::graphql_orm::graphql::orm::Entity>::entity_name(),
+        )?;
+        ::graphql_orm::graphql::assurance::enforce_resolver_assurance(
+            ctx,
+            ::graphql_orm::graphql::orm::GraphqlOperationKind::Query,
+        )?;
+        let db = ::graphql_orm::db::request_entity_database::<Record, ::graphql_orm::SqliteBackend>(
+            ctx,
+        )?;
+        let pool = db.pool();
+        let auth_context = ctx
+            .data_opt::<::graphql_orm::graphql::orm::DbAuthContext>()
+            .cloned();
+        db.ensure_entity_access(
+            ::std::option::Option::Some(ctx),
+            "Record",
+            <Record as ::graphql_orm::graphql::orm::Entity>::metadata().read_policy,
+            ::graphql_orm::graphql::orm::EntityAccessKind::Read,
+            ::graphql_orm::graphql::orm::EntityAccessSurface::GraphqlQuery,
+        )
+        .await
+        .map_err(::graphql_orm::graphql::errors::graphql_error_from_callback)?;
+        let mut where_input = where_input;
+        let mut __gom_statement_budget = ::graphql_orm::graphql::orm::RelationFilterBudget::new();
+        if let ::std::option::Option::Some(filter) = where_input.as_mut() {
+            filter
+                .__gom_prepare_read(ctx, 0, &mut __gom_statement_budget)
+                .await?;
+        }
+        if let ::std::option::Option::Some(filter) = where_input.as_ref() {
+            ::graphql_orm::graphql::orm::authorize_read_fields::<
+                Record,
+                ::graphql_orm::SqliteBackend,
+            >(
+                db,
+                ctx,
+                ::graphql_orm::graphql::orm::DatabaseFilter::referenced_fields(filter),
+            )
+            .await?;
+        }
+        let mut query =
+            Record::search(pool, search).client_pagination_config(db.client_pagination_config());
+        if let ::std::option::Option::Some(ref filter) = where_input {
+            query = query.filter(filter.clone());
+        }
+        query = query.default_order();
+        let generic_conn = query
+            .fetch_authorized_connection(db, ctx, auth_context.as_ref(), page)
+            .await?;
+        ::std::result::Result::Ok(RecordSearchConnection::from_generic(generic_conn))
+    }
+    #[doc = "Page through Record records"]
+    async fn keyset(
+        &self,
+        ctx: &::graphql_orm::async_graphql::Context<'_>,
+        where_input: ::std::option::Option<RecordWhereInput>,
+        order_by: ::std::option::Option<::std::vec::Vec<RecordKeysetOrderByInput>>,
+        page: ::graphql_orm::graphql::pagination::KeysetPageInput,
+    ) -> ::graphql_orm::async_graphql::Result<RecordConnection> {
+        ::graphql_orm::graphql::input_validation::require_generated_input_validation(ctx)?;
+        let _auth_subject =
+            ::graphql_orm::graphql::auth::enforce_resolver_auth(ctx, ::std::option::Option::None)?;
+        ::graphql_orm::graphql::orm::__ensure_entity_rls_request_context::<
+            Record,
+            ::graphql_orm::SqliteBackend,
+        >(
+            ctx,
+            <Record as ::graphql_orm::graphql::orm::Entity>::entity_name(),
+        )?;
+        ::graphql_orm::graphql::assurance::enforce_resolver_assurance(
+            ctx,
+            ::graphql_orm::graphql::orm::GraphqlOperationKind::Query,
+        )?;
+        let db = ::graphql_orm::db::request_entity_database::<Record, ::graphql_orm::SqliteBackend>(
+            ctx,
+        )?;
+        let auth = ctx.data_opt::<::graphql_orm::graphql::orm::DbAuthContext>();
+        let mut where_input = where_input;
+        let mut __gom_statement_budget = ::graphql_orm::graphql::orm::RelationFilterBudget::new();
+        if let ::std::option::Option::Some(filter) = where_input.as_mut() {
+            filter
+                .__gom_prepare_read(ctx, 0, &mut __gom_statement_budget)
+                .await?;
+        }
+        if let ::std::option::Option::Some(filter) = where_input.as_ref() {
+            ::graphql_orm::graphql::orm::authorize_read_fields::<
+                Record,
+                ::graphql_orm::SqliteBackend,
+            >(
+                db,
+                ctx,
+                ::graphql_orm::graphql::orm::DatabaseFilter::referenced_fields(filter),
+            )
+            .await?;
+        }
+        let filter = where_input.unwrap_or_default();
+        let order = order_by
+            .map(RecordKeysetOrderByInput::__gom_columns)
+            .transpose()?;
+        let connection = ::graphql_orm::graphql::orm::EntityQuery::<
+            Record,
+            ::graphql_orm::SqliteBackend,
+        >::new()
+        .filter_with_entity_matching(&filter)
+        .fetch_authorized_keyset_ordered(db, ::std::option::Option::Some(ctx), auth, page, order)
+        .await?;
+        ::std::result::Result::Ok(RecordConnection::from_generic(connection))
+    }
+    #[doc = "Bounded forward authorization scan; continuation does not promise another visible row."]
+    async fn authorized_scan(
+        &self,
+        ctx: &::graphql_orm::async_graphql::Context<'_>,
+        where_input: ::std::option::Option<RecordWhereInput>,
+        page: ::graphql_orm::graphql::orm::AuthorizedScanInput,
+    ) -> ::graphql_orm::async_graphql::Result<RecordAuthorizedScanPage> {
+        ::graphql_orm::graphql::input_validation::require_generated_input_validation(ctx)?;
+        let _auth_subject =
+            ::graphql_orm::graphql::auth::enforce_resolver_auth(ctx, ::std::option::Option::None)?;
+        ::graphql_orm::graphql::orm::__ensure_entity_rls_request_context::<
+            Record,
+            ::graphql_orm::SqliteBackend,
+        >(
+            ctx,
+            <Record as ::graphql_orm::graphql::orm::Entity>::entity_name(),
+        )?;
+        ::graphql_orm::graphql::assurance::enforce_resolver_assurance(
+            ctx,
+            ::graphql_orm::graphql::orm::GraphqlOperationKind::Query,
+        )?;
+        let db = ::graphql_orm::db::request_entity_database::<Record, ::graphql_orm::SqliteBackend>(
+            ctx,
+        )?;
+        let auth = ctx.data_opt::<::graphql_orm::graphql::orm::DbAuthContext>();
+        let mut where_input = where_input;
+        let mut __gom_statement_budget = ::graphql_orm::graphql::orm::RelationFilterBudget::new();
+        if let ::std::option::Option::Some(filter) = where_input.as_mut() {
+            filter
+                .__gom_prepare_read(ctx, 0, &mut __gom_statement_budget)
+                .await?;
+        }
+        if let ::std::option::Option::Some(filter) = where_input.as_ref() {
+            ::graphql_orm::graphql::orm::authorize_read_fields::<
+                Record,
+                ::graphql_orm::SqliteBackend,
+            >(
+                db,
+                ctx,
+                ::graphql_orm::graphql::orm::DatabaseFilter::referenced_fields(filter),
+            )
+            .await?;
+        }
+        let result =
+            ::graphql_orm::graphql::orm::EntityQuery::<Record, ::graphql_orm::SqliteBackend>::new()
+                .filter_with_entity_matching(&where_input.unwrap_or_default())
+                .fetch_authorized_scan(db, ::std::option::Option::Some(ctx), auth, page)
+                .await?;
+        ::std::result::Result::Ok(RecordAuthorizedScanPage {
+            nodes: result.nodes,
+            page_info: result.page_info,
+        })
+    }
+    #[doc = "Read one Record record"]
+    async fn get_by_id(
+        &self,
+        ctx: &::graphql_orm::async_graphql::Context<'_>,
+        id: ::std::string::String,
+    ) -> ::graphql_orm::async_graphql::Result<::std::option::Option<Record>> {
+        use ::graphql_orm::graphql::orm::EntityQuery;
+        let _auth_subject =
+            ::graphql_orm::graphql::auth::enforce_resolver_auth(ctx, ::std::option::Option::None)?;
+        ::graphql_orm::graphql::orm::__ensure_entity_rls_request_context::<
+            Record,
+            ::graphql_orm::SqliteBackend,
+        >(
+            ctx,
+            <Record as ::graphql_orm::graphql::orm::Entity>::entity_name(),
+        )?;
+        let key = id;
+        ::graphql_orm::graphql::assurance::enforce_resolver_assurance(
+            ctx,
+            ::graphql_orm::graphql::orm::GraphqlOperationKind::Query,
+        )?;
+        let db = ::graphql_orm::db::request_entity_database::<Record, ::graphql_orm::SqliteBackend>(
+            ctx,
+        )?;
+        db.ensure_entity_access(
+            ::std::option::Option::Some(ctx),
+            "Record",
+            <Record as ::graphql_orm::graphql::orm::Entity>::metadata().read_policy,
+            ::graphql_orm::graphql::orm::EntityAccessKind::Read,
+            ::graphql_orm::graphql::orm::EntityAccessSurface::GraphqlQuery,
+        )
+        .await
+        .map_err(::graphql_orm::graphql::errors::graphql_error_from_callback)?;
+        ::graphql_orm::graphql::orm::fetch_authorized_point_row(
+            db,
+            ctx,
+            EntityQuery::<Record, ::graphql_orm::SqliteBackend>::new().where_values(
+                Record::__gom_key_where_clause(),
+                Record::__gom_key_values(&key),
+            ),
+        )
+        .await
+    }
+    #[doc = "Resolve one Record from a Federation entity representation."]
+    async fn __gom_federation_entity_0(
+        &self,
+        ctx: &::graphql_orm::async_graphql::Context<'_>,
+        __gom_federation_key_0_0: ::std::string::String,
+    ) -> ::graphql_orm::async_graphql::Result<::std::option::Option<Record>> {
+        let _auth_subject =
+            ::graphql_orm::graphql::auth::enforce_resolver_auth(ctx, ::std::option::Option::None)?;
+        ::graphql_orm::graphql::orm::__ensure_entity_rls_request_context::<
+            Record,
+            ::graphql_orm::SqliteBackend,
+        >(
+            ctx,
+            <Record as ::graphql_orm::graphql::orm::Entity>::entity_name(),
+        )?;
+        ::graphql_orm::graphql::assurance::enforce_operation_assurance(
+            ctx,
+            ::graphql_orm::graphql::orm::GraphqlOperationKind::Query,
+            "record",
+        )?;
+        for &__gom_query_root in Record::__GOM_QUERY_ROOT_FIELDS {
+            if __gom_query_root != "record" {
+                ::graphql_orm::graphql::assurance::enforce_operation_assurance(
+                    ctx,
+                    ::graphql_orm::graphql::orm::GraphqlOperationKind::Query,
+                    __gom_query_root,
+                )?;
+            }
+        }
+        ::graphql_orm::graphql::assurance::enforce_resolver_assurance(
+            ctx,
+            ::graphql_orm::graphql::orm::GraphqlOperationKind::Query,
+        )?;
+        let db = ::graphql_orm::db::request_entity_database::<Record, ::graphql_orm::SqliteBackend>(
+            ctx,
+        )?;
+        let auth_context = ctx
+            .data_opt::<::graphql_orm::graphql::orm::DbAuthContext>()
+            .cloned();
+        db.ensure_entity_access(
+            ::std::option::Option::Some(ctx),
+            "Record",
+            <Record as ::graphql_orm::graphql::orm::Entity>::metadata().read_policy,
+            ::graphql_orm::graphql::orm::EntityAccessKind::Read,
+            ::graphql_orm::graphql::orm::EntityAccessSurface::GraphqlQuery,
+        )
+        .await
+        .map_err(::graphql_orm::graphql::errors::graphql_error_from_callback)?;
+        let mut __gom_federation_values = ::std::vec::Vec::new();
+        let mut __gom_federation_parts = ::std::vec::Vec::new();
+        __gom_federation_values.push(::graphql_orm::graphql::orm::SqlValue::String(
+            __gom_federation_key_0_0.clone(),
+        ));
+        __gom_federation_parts.push(__gom_federation_key_0_0.clone());
+        let __gom_federation_loader = ctx . data :: < :: graphql_orm :: async_graphql :: dataloader :: DataLoader < :: graphql_orm :: graphql :: loaders :: FederationKeyLoader < Record , :: graphql_orm :: SqliteBackend , > , > , > () . map_err (| _ | :: graphql_orm :: async_graphql :: Error :: new ("graphql-orm Federation loader not registered; build the schema with schema_builder(database)" ,)) ? ;
+        let __gom_federation_loaded = __gom_federation_loader
+            .load_one(::graphql_orm::graphql::loaders::IsolatedLoad(
+                ::graphql_orm::graphql::loaders::FederationEntityKey {
+                    key: "Record::@key(id)",
+                    columns: ::std::vec!["id"],
+                    key_part_kinds: ::std::vec![
+                        ::graphql_orm::graphql::loaders::RelationKeyPartKind::String
+                    ],
+                    values: __gom_federation_values.clone(),
+                    representation:
+                        ::graphql_orm::graphql::loaders::RelationKey::from_projected_parts(
+                            __gom_federation_parts,
+                            &[::graphql_orm::graphql::loaders::RelationKeyPartKind::String],
+                        ),
+                    auth_context: auth_context.clone(),
+                },
+            ))
+            .await;
+        let __gom_federation_loaded =
+            ::graphql_orm::graphql::loaders::isolated_load_result(__gom_federation_loaded)
+                .map_err(::graphql_orm::graphql::errors::graphql_error_from_loader)?;
+        let entity = ::graphql_orm::graphql::orm::authorize_loaded_point_row(
+            db,
+            ctx,
+            &["id"],
+            __gom_federation_values,
+            __gom_federation_loaded.flatten(),
+        )
+        .await?;
+        ::std::result::Result::Ok(entity)
+    }
+    #[doc = "Resolve one Record from its global NodeId."]
+    async fn __gom_federation_node_id(
+        &self,
+        ctx: &::graphql_orm::async_graphql::Context<'_>,
+        __gom_node_id: ::graphql_orm::async_graphql::ID,
+    ) -> ::graphql_orm::async_graphql::Result<::std::option::Option<Record>> {
+        let _auth_subject =
+            ::graphql_orm::graphql::auth::enforce_resolver_auth(ctx, ::std::option::Option::None)?;
+        ::graphql_orm::graphql::orm::__ensure_entity_rls_request_context::<
+            Record,
+            ::graphql_orm::SqliteBackend,
+        >(
+            ctx,
+            <Record as ::graphql_orm::graphql::orm::Entity>::entity_name(),
+        )?;
+        let ::std::option::Option::Some(__gom_node_parts) =
+            ::graphql_orm::graphql::federation::decode_node_id(&__gom_node_id, "Record", 1usize)
+        else {
+            return ::std::result::Result::Ok(::std::option::Option::None);
+        };
+        let mut __gom_node_parts = __gom_node_parts.into_iter();
+        let ::std::option::Option::Some(__gom_node_part_0) =
+            __gom_node_parts.next().and_then(|part| {
+                ::graphql_orm::serde_json::from_value::<::std::string::String>(part).ok()
+            })
+        else {
+            return ::std::result::Result::Ok(::std::option::Option::None);
+        };
+        if ::graphql_orm::graphql::federation::encode_node_id(
+            "Record",
+            ::std::vec![::graphql_orm::serde_json::Value::String(
+                ::std::clone::Clone::clone(&__gom_node_part_0)
+            )],
+        )
+        .0 != __gom_node_id.0
+        {
+            return ::std::result::Result::Ok(::std::option::Option::None);
+        }
+        ::graphql_orm::graphql::assurance::enforce_operation_assurance(
+            ctx,
+            ::graphql_orm::graphql::orm::GraphqlOperationKind::Query,
+            "record",
+        )?;
+        for &__gom_query_root in Record::__GOM_QUERY_ROOT_FIELDS {
+            if __gom_query_root != "record" {
+                ::graphql_orm::graphql::assurance::enforce_operation_assurance(
+                    ctx,
+                    ::graphql_orm::graphql::orm::GraphqlOperationKind::Query,
+                    __gom_query_root,
+                )?;
+            }
+        }
+        ::graphql_orm::graphql::assurance::enforce_resolver_assurance(
+            ctx,
+            ::graphql_orm::graphql::orm::GraphqlOperationKind::Query,
+        )?;
+        let db = ::graphql_orm::db::request_entity_database::<Record, ::graphql_orm::SqliteBackend>(
+            ctx,
+        )?;
+        let auth_context = ctx
+            .data_opt::<::graphql_orm::graphql::orm::DbAuthContext>()
+            .cloned();
+        db.ensure_entity_access(
+            ::std::option::Option::Some(ctx),
+            "Record",
+            <Record as ::graphql_orm::graphql::orm::Entity>::metadata().read_policy,
+            ::graphql_orm::graphql::orm::EntityAccessKind::Read,
+            ::graphql_orm::graphql::orm::EntityAccessSurface::GraphqlQuery,
+        )
+        .await
+        .map_err(::graphql_orm::graphql::errors::graphql_error_from_callback)?;
+        let mut __gom_federation_values = ::std::vec::Vec::new();
+        let mut __gom_federation_parts = ::std::vec::Vec::new();
+        __gom_federation_values.push(::graphql_orm::graphql::orm::SqlValue::String(
+            __gom_node_part_0.clone(),
+        ));
+        __gom_federation_parts.push(__gom_node_part_0.clone());
+        let __gom_federation_loader = ctx . data :: < :: graphql_orm :: async_graphql :: dataloader :: DataLoader < :: graphql_orm :: graphql :: loaders :: FederationKeyLoader < Record , :: graphql_orm :: SqliteBackend , > , > , > () . map_err (| _ | :: graphql_orm :: async_graphql :: Error :: new ("graphql-orm Federation loader not registered; build the schema with schema_builder(database)" ,)) ? ;
+        let __gom_federation_loaded = __gom_federation_loader
+            .load_one(::graphql_orm::graphql::loaders::IsolatedLoad(
+                ::graphql_orm::graphql::loaders::FederationEntityKey {
+                    key: "Record::@key(NodeId)",
+                    columns: ::std::vec!["id"],
+                    key_part_kinds: ::std::vec![
+                        ::graphql_orm::graphql::loaders::RelationKeyPartKind::String
+                    ],
+                    values: __gom_federation_values.clone(),
+                    representation:
+                        ::graphql_orm::graphql::loaders::RelationKey::from_projected_parts(
+                            __gom_federation_parts,
+                            &[::graphql_orm::graphql::loaders::RelationKeyPartKind::String],
+                        ),
+                    auth_context: auth_context.clone(),
+                },
+            ))
+            .await;
+        let __gom_federation_loaded =
+            ::graphql_orm::graphql::loaders::isolated_load_result(__gom_federation_loaded)
+                .map_err(::graphql_orm::graphql::errors::graphql_error_from_loader)?;
+        let entity = ::graphql_orm::graphql::orm::authorize_loaded_point_row(
+            db,
+            ctx,
+            &["id"],
+            __gom_federation_values,
+            __gom_federation_loaded.flatten(),
+        )
+        .await?;
+        ::std::result::Result::Ok(entity)
+    }
+}
+#[doc = r" Generated mutations for this entity"]
+#[derive(Default)]
+pub struct RecordMutations;
+impl RecordMutations {
+    #[doc = "Create one Record record"]
+    async fn create(
+        &self,
+        ctx: &::graphql_orm::async_graphql::Context<'_>,
+        input: GraphQLCreateRecordInput,
+    ) -> ::graphql_orm::async_graphql::Result<RecordResult> {
+        let __gom_outcome = ::graphql_orm::graphql::errors::MutationOutcomeTracker::new();
+        let (__gom_write , entity , db) = match { enum __GomRecordCreateAdapter { } # [allow (unused_imports)] use :: std :: convert :: { identity as __gom_tx , identity as __gom_key } ; impl :: graphql_orm :: __private :: write_pipeline :: GeneratedCreate < :: graphql_orm :: SqliteBackend > for __GomRecordCreateAdapter { type Row = Record ; type Input = CreateRecordInput ; type Key = RecordKey ; const __GOM_INSERT_SQL : & 'static str = "INSERT INTO records (id, title) VALUES (?, ?)" ; const __GOM_CREATE_MUTATION_FIELDS : & 'static [& 'static str] = & ["id" , "title"] ; const __GOM_CREATE_FIELDS : & 'static [:: graphql_orm :: graphql :: orm :: GeneratedCreateField < Self :: Input >] = Record :: __GOM_CREATE_FIELDS ; # [allow (unused_variables)] fn __gom_create_client_supplied (input : & Self :: Input ,) -> :: graphql_orm :: async_graphql :: Result < :: std :: collections :: HashSet < & 'static str > > { let __gom_client_supplied : :: std :: collections :: HashSet < & 'static str > = { let input = & input ; let fields : & [:: std :: option :: Option < & 'static str >] = & [] ; fields . iter () . flatten () . copied () . collect () } ; :: std :: result :: Result :: Ok (__gom_client_supplied) } # [allow (unused_mut , unused_variables , unused_imports)] fn __gom_build_create_insert (input : & Self :: Input ,) -> :: graphql_orm :: async_graphql :: Result < :: graphql_orm :: __private :: write_pipeline :: GeneratedCreateInsert < Self :: Key > , > { use :: graphql_orm :: graphql :: orm :: SqlValue ; let created_pk = input . id . clone () ; let mut bind_values : :: std :: vec :: Vec < :: graphql_orm :: graphql :: orm :: SqlValue > = :: std :: vec :: Vec :: new () ; bind_values . push (:: graphql_orm :: graphql :: orm :: SqlValue :: String ((& input . id) . to_string ())) ; bind_values . push (:: graphql_orm :: graphql :: orm :: SqlValue :: String ((& input . title) . to_string ())) ; :: std :: result :: Result :: Ok (:: graphql_orm :: __private :: write_pipeline :: GeneratedCreateInsert { key : created_pk , values : bind_values , }) } fn __gom_create_input_key_id (created_pk : & Self :: Key) -> (:: std :: string :: String , impl :: std :: marker :: Send) { ((* created_pk) . to_string () , ()) } fn __gom_created_row_key_id (entity : & Self :: Row) -> (:: std :: string :: String , impl :: std :: marker :: Send) { (entity . id . to_string () , ()) } fn __gom_read_created_row < 'a > (__gom_tx : & 'a mut :: graphql_orm :: graphql :: orm :: MutationContext < '_ , :: graphql_orm :: SqliteBackend > , __gom_key : & 'a Self :: Key ,) -> impl :: std :: future :: Future < Output = :: graphql_orm :: Result < :: std :: option :: Option < Self :: Row > > > + :: std :: marker :: Send + 'a { :: graphql_orm :: __private :: repository_write :: __fetch_by_bound_id :: < Record , :: graphql_orm :: SqliteBackend , > (:: graphql_orm :: __private :: GeneratedCallToken :: __generated_code_only () , __gom_tx , < Record as :: graphql_orm :: __private :: repository_write :: GeneratedSingleKeyRepository > :: __gom_bind_id (__gom_key) , :: graphql_orm :: __private :: repository_write :: RowLockMode :: CreatedRowReadback ,) } fn __gom_queue_create_event < 'a > (entity : & 'a Self :: Row , __gom_tx : & 'a mut :: graphql_orm :: graphql :: orm :: MutationContext < '_ , :: graphql_orm :: SqliteBackend > ,) -> impl :: std :: future :: Future < Output = :: graphql_orm :: Result < () > > + :: std :: marker :: Send + 'a { < Record as :: graphql_orm :: __private :: repository_write :: GeneratedSingleKeyRepository > :: __gom_queue_change (__gom_tx , :: graphql_orm :: graphql :: orm :: ChangeAction :: Created , entity ,) } } :: graphql_orm :: __private :: write_pipeline :: __run_generated_create :: < __GomRecordCreateAdapter , :: graphql_orm :: SqliteBackend > (ctx , & [] , | | input . into () , & __gom_outcome ,) } . await { :: std :: result :: Result :: Ok (__gom_ok) => __gom_ok , :: std :: result :: Result :: Err (__gom_err) => { return __gom_outcome . finish_for :: < Record , _ , :: graphql_orm :: SqliteBackend > (ctx , :: std :: result :: Result :: Err (__gom_err)) ; } } ;
+        let pool = db.pool();
+        let result = {
+            let entity = match db
+                .__release_graphql_mutation_output(
+                    ctx,
+                    "record",
+                    ::std::option::Option::Some(entity),
+                    Record::__gom_key_where_clause(),
+                    Record::__gom_subscription_key_values,
+                )
+                .await
+            {
+                ::std::result::Result::Ok(__gom_entity) => __gom_entity,
+                ::std::result::Result::Err(__gom_err) => {
+                    return __gom_outcome.finish_for::<Record, _, ::graphql_orm::SqliteBackend>(
+                        ctx,
+                        ::std::result::Result::Err(__gom_err),
+                    );
+                }
+            };
+            RecordResult {
+                success: true,
+                error: ::std::option::Option::None,
+                entity,
+            }
+        };
+        ::std::result::Result::Ok(result)
+    }
+    #[doc = "Create or update one Record record"]
+    async fn upsert(
+        &self,
+        ctx: &::graphql_orm::async_graphql::Context<'_>,
+        input: GraphQLCreateRecordInput,
+    ) -> ::graphql_orm::async_graphql::Result<UpsertRecordResult> {
+        let __gom_outcome = ::graphql_orm::graphql::errors::MutationOutcomeTracker::new();
+        let (__gom_write, __gom_upsert) = match {
+            enum __GomRecordUpsertAdapter {}
+            #[allow(unused_imports)]
+            use ::std::convert::identity as __gom_tx;
+            impl
+                ::graphql_orm::__private::write_pipeline::GeneratedUpsert<
+                    ::graphql_orm::SqliteBackend,
+                > for __GomRecordUpsertAdapter
+            {
+                type Row = Record;
+                type BoundKeys = ();
+                #[allow(unused_variables)]
+                fn __gom_upsert_client_supplied(
+                    input: &CreateRecordInput,
+                ) -> ::graphql_orm::async_graphql::Result<::std::collections::HashSet<&'static str>>
+                {
+                    let __gom_client_supplied: ::std::collections::HashSet<&'static str> = {
+                        let input = &input;
+                        let fields: &[::std::option::Option<&'static str>] = &[];
+                        fields.iter().flatten().copied().collect()
+                    };
+                    ::std::result::Result::Ok(__gom_client_supplied)
+                }
+                fn __gom_resolve_principal_keys(
+                    _: &::graphql_orm::async_graphql::Context<'_>,
+                ) -> ::graphql_orm::async_graphql::Result<()> {
+                    ::std::result::Result::Ok(())
+                }
+            }
+            ::graphql_orm::__private::write_pipeline::__run_generated_upsert::<
+                __GomRecordUpsertAdapter,
+                ::graphql_orm::SqliteBackend,
+            >(
+                ctx,
+                &[],
+                || input.into(),
+                |_| ::std::result::Result::Ok(()),
+                &__gom_outcome,
+            )
+        }
+        .await
+        {
+            ::std::result::Result::Ok(__gom_ok) => __gom_ok,
+            ::std::result::Result::Err(__gom_err) => {
+                return __gom_outcome.finish_for::<Record, _, ::graphql_orm::SqliteBackend>(
+                    ctx,
+                    ::std::result::Result::Err(__gom_err),
+                );
+            }
+        };
+        let (mut result, db) = match __gom_upsert {
+            ::graphql_orm::__private::write_pipeline::GeneratedUpsertOutcome::Unchanged {
+                row: existing,
+                db,
+            } => (UpsertRecordResult::unchanged(existing), db),
+            ::graphql_orm::__private::write_pipeline::GeneratedUpsertOutcome::Written {
+                action,
+                row: entity,
+                db,
+            } => (UpsertRecordResult::ok(action, entity), db),
+        };
+        result.entity = match db
+            .__release_graphql_mutation_output(
+                ctx,
+                "record",
+                result.entity.take(),
+                Record::__gom_key_where_clause(),
+                Record::__gom_subscription_key_values,
+            )
+            .await
+        {
+            ::std::result::Result::Ok(__gom_entity) => __gom_entity,
+            ::std::result::Result::Err(__gom_err) => {
+                return __gom_outcome.finish_for::<Record, _, ::graphql_orm::SqliteBackend>(
+                    ctx,
+                    ::std::result::Result::Err(__gom_err),
+                );
+            }
+        };
+        ::std::result::Result::Ok(result)
+    }
+    #[doc = "Update one Record record"]
+    async fn update(
+        &self,
+        ctx: &::graphql_orm::async_graphql::Context<'_>,
+        id: ::std::string::String,
+        input: GraphQLUpdateRecordInput,
+    ) -> ::graphql_orm::async_graphql::Result<RecordResult> {
+        let __gom_outcome = ::graphql_orm::graphql::errors::MutationOutcomeTracker::new();
+        let __gom_expected_version: ::std::option::Option<i64> = ::std::option::Option::None;
+        match ::graphql_orm::graphql::orm::__run_generated_update::<
+            Record,
+            ::graphql_orm::SqliteBackend,
+        >(
+            ctx,
+            &[],
+            || Record::__gom_key_values(&id).remove(0),
+            || ::std::convert::Into::into(input),
+            __gom_expected_version,
+            &__gom_outcome,
+        )
+        .await
+        {
+            ::std::result::Result::Err(__gom_err) => __gom_outcome
+                .finish_for::<Record, _, ::graphql_orm::SqliteBackend>(
+                    ctx,
+                    ::std::result::Result::Err(__gom_err),
+                ),
+            ::std::result::Result::Ok(
+                ::graphql_orm::graphql::orm::GeneratedUpdateOutcome::NotFound,
+            ) => ::std::result::Result::Ok(RecordResult::__gom_refusal(
+                ::graphql_orm::graphql::errors::OrmErrorCode::NotFound,
+                "Entity not found",
+            )),
+            ::std::result::Result::Ok(
+                ::graphql_orm::graphql::orm::GeneratedUpdateOutcome::NoFields,
+            ) => ::std::result::Result::Ok(RecordResult::__gom_refusal(
+                ::graphql_orm::graphql::errors::OrmErrorCode::InvalidInput,
+                "No fields to update",
+            )),
+            ::std::result::Result::Ok(
+                ::graphql_orm::graphql::orm::GeneratedUpdateOutcome::ReadbackMissing,
+            ) => ::std::result::Result::Ok(RecordResult::__gom_refusal(
+                ::graphql_orm::graphql::errors::OrmErrorCode::NotFound,
+                "Entity not found after update",
+            )),
+            ::std::result::Result::Ok(
+                ::graphql_orm::graphql::orm::GeneratedUpdateOutcome::WriteFailed(error),
+            ) => ::std::result::Result::Ok(RecordResult::__gom_from_graphql_error(error)),
+            ::std::result::Result::Ok(
+                ::graphql_orm::graphql::orm::GeneratedUpdateOutcome::Updated { row: entity, db },
+            ) => {
+                let pool = db.pool();
+                let mut result = RecordResult::ok(entity);
+                result.entity = match db
+                    .__release_graphql_mutation_output(
+                        ctx,
+                        "record",
+                        result.entity.take(),
+                        Record::__gom_key_where_clause(),
+                        Record::__gom_subscription_key_values,
+                    )
+                    .await
+                {
+                    ::std::result::Result::Ok(__gom_entity) => __gom_entity,
+                    ::std::result::Result::Err(__gom_err) => {
+                        return __gom_outcome
+                            .finish_for::<Record, _, ::graphql_orm::SqliteBackend>(
+                                ctx,
+                                ::std::result::Result::Err(__gom_err),
+                            );
+                    }
+                };
+                ::std::result::Result::Ok(result)
+            }
+        }
+    }
+    #[doc = "Delete one Record record"]
+    async fn delete(
+        &self,
+        ctx: &::graphql_orm::async_graphql::Context<'_>,
+        id: ::std::string::String,
+    ) -> ::graphql_orm::async_graphql::Result<RecordResult> {
+        let __gom_outcome = ::graphql_orm::graphql::errors::MutationOutcomeTracker::new();
+        let __gom_expected_version: ::std::option::Option<i64> = ::std::option::Option::None;
+        match ::graphql_orm::graphql::orm::__run_generated_delete::<
+            Record,
+            ::graphql_orm::SqliteBackend,
+        >(
+            ctx,
+            &[],
+            || Record::__gom_key_values(&id).remove(0),
+            __gom_expected_version,
+            &__gom_outcome,
+        )
+        .await
+        {
+            ::std::result::Result::Err(__gom_err) => __gom_outcome
+                .finish_for::<Record, _, ::graphql_orm::SqliteBackend>(
+                    ctx,
+                    ::std::result::Result::Err(__gom_err),
+                ),
+            ::std::result::Result::Ok(
+                ::graphql_orm::graphql::orm::GeneratedDeleteOutcome::NotFound,
+            ) => ::std::result::Result::Ok(RecordResult::__gom_refusal(
+                ::graphql_orm::graphql::errors::OrmErrorCode::NotFound,
+                "Entity not found",
+            )),
+            ::std::result::Result::Ok(
+                ::graphql_orm::graphql::orm::GeneratedDeleteOutcome::WriteFailed(error),
+            ) => ::std::result::Result::Ok(RecordResult::__gom_from_graphql_error(error)),
+            ::std::result::Result::Ok(
+                ::graphql_orm::graphql::orm::GeneratedDeleteOutcome::Deleted { row: entity, db },
+            ) => {
+                let pool = db.pool();
+                ::std::result::Result::Ok(RecordResult::__gom_deleted())
+            }
+        }
+    }
+    #[doc = "Update matching Record records"]
+    async fn update_many(
+        &self,
+        ctx: &::graphql_orm::async_graphql::Context<'_>,
+        where_input: ::std::option::Option<RecordWhereInput>,
+        input: GraphQLUpdateRecordInput,
+    ) -> ::graphql_orm::async_graphql::Result<UpdateRecordsResult> {
+        let __gom_outcome = ::graphql_orm::graphql::errors::MutationOutcomeTracker::new();
+        match ::graphql_orm::graphql::orm::__run_generated_bulk_update::<
+            Record,
+            ::graphql_orm::SqliteBackend,
+        >(ctx, &[], where_input, input.into(), &__gom_outcome)
+        .await
+        {
+            ::std::result::Result::Err(__gom_err) => __gom_outcome
+                .finish_for::<Record, _, ::graphql_orm::SqliteBackend>(
+                    ctx,
+                    ::std::result::Result::Err(__gom_err),
+                ),
+            ::std::result::Result::Ok(
+                ::graphql_orm::graphql::orm::GeneratedBulkWriteOutcome::EmptyFilter(message),
+            ) => ::std::result::Result::Ok(UpdateRecordsResult::__gom_refusal(
+                ::graphql_orm::graphql::errors::OrmErrorCode::InvalidInput,
+                message,
+            )),
+            ::std::result::Result::Ok(
+                ::graphql_orm::graphql::orm::GeneratedBulkWriteOutcome::Refused(error),
+            ) => ::std::result::Result::Ok(UpdateRecordsResult::from_graphql_error(error)),
+            ::std::result::Result::Ok(
+                ::graphql_orm::graphql::orm::GeneratedBulkWriteOutcome::Committed {
+                    count: affected_count,
+                    rows: notification_rows,
+                    db,
+                },
+            ) => {
+                let _ = (&notification_rows, db);
+                #[allow(unused_mut)]
+                let mut result = UpdateRecordsResult::ok(affected_count);
+                ::std::result::Result::Ok(result)
+            }
+        }
+    }
+    #[doc = "Delete matching Record records"]
+    async fn delete_many(
+        &self,
+        ctx: &::graphql_orm::async_graphql::Context<'_>,
+        where_input: ::std::option::Option<RecordWhereInput>,
+    ) -> ::graphql_orm::async_graphql::Result<DeleteRecordsResult> {
+        let __gom_outcome = ::graphql_orm::graphql::errors::MutationOutcomeTracker::new();
+        match ::graphql_orm::graphql::orm::__run_generated_bulk_delete::<
+            Record,
+            ::graphql_orm::SqliteBackend,
+        >(ctx, &[], where_input, true, &__gom_outcome)
+        .await
+        {
+            ::std::result::Result::Err(__gom_err) => __gom_outcome
+                .finish_for::<Record, _, ::graphql_orm::SqliteBackend>(
+                    ctx,
+                    ::std::result::Result::Err(__gom_err),
+                ),
+            ::std::result::Result::Ok(
+                ::graphql_orm::graphql::orm::GeneratedBulkWriteOutcome::EmptyFilter(message),
+            ) => ::std::result::Result::Ok(DeleteRecordsResult::__gom_refusal(
+                ::graphql_orm::graphql::errors::OrmErrorCode::InvalidInput,
+                message,
+            )),
+            ::std::result::Result::Ok(
+                ::graphql_orm::graphql::orm::GeneratedBulkWriteOutcome::Refused(error),
+            ) => ::std::result::Result::Ok(DeleteRecordsResult::from_graphql_error(error)),
+            ::std::result::Result::Ok(
+                ::graphql_orm::graphql::orm::GeneratedBulkWriteOutcome::Committed {
+                    count: deleted_count,
+                    rows: notification_rows,
+                    db,
+                },
+            ) => {
+                let _ = (&notification_rows, db);
+                #[allow(unused_mut)]
+                let mut result = DeleteRecordsResult::ok(deleted_count);
+                ::std::result::Result::Ok(result)
+            }
+        }
+    }
+}
+#[doc = r" Generated subscriptions for this entity"]
+#[derive(Default)]
+pub struct RecordSubscriptions;
+impl RecordSubscriptions {
+    #[doc = "Observe changes to Record records Payload selections support persisted subscribable scalars only; relation/computed/custom selections are rejected. Subscriber authority is rechecked on an event-independent jittered timer: definite denial ends with FORBIDDEN and host failures with SUBSCRIPTION_CONTINUITY_LOST. Per-event denials silently suppress events. Select exactly one root occurrence per operation. Refresh authorized queries for richer data."]
+    async fn on_changed(
+        &self,
+        ctx: &::graphql_orm::async_graphql::Context<'_>,
+        _filter: ::std::option::Option<::graphql_orm::graphql::orm::SubscriptionFilterInput>,
+        key: ::std::option::Option<RecordKey>,
+        keys: ::std::option::Option<::std::vec::Vec<RecordKey>>,
+    ) -> ::graphql_orm::async_graphql::Result<
+        impl ::graphql_orm::futures::Stream<
+            Item = ::graphql_orm::async_graphql::Result<
+                ::graphql_orm::graphql::subscriptions::ChangedPayload<RecordChangedEvent>,
+            >,
+        >,
+    > {
+        struct __GomRecordChangedSubscriptionAdapter;
+        impl
+            ::graphql_orm::graphql::subscriptions::ChangedSubscriptionAdapter<
+                ::graphql_orm::SqliteBackend,
+            > for __GomRecordChangedSubscriptionAdapter
+        {
+            type Event = RecordChangedEvent;
+            type Row = Record;
+            type Key = RecordKey;
+            type Payload = RecordChangedEvent;
+            const ENTITY_NAME: &'static str = "Record";
+            const ENTITY_FIELD: &'static str = "record";
+            const KEY_ONLY_DELETES: bool = false;
+            fn key_values(
+                key: &Self::Key,
+            ) -> ::std::vec::Vec<::graphql_orm::graphql::orm::SqlValue> {
+                Record::__gom_key_values(key)
+            }
+            fn row_key_values(
+                row: &Self::Row,
+            ) -> ::std::vec::Vec<::graphql_orm::graphql::orm::SqlValue> {
+                Record::__gom_subscription_key_values(row)
+            }
+            fn event_key(event: &Self::Event) -> &Self::Key {
+                &event.id
+            }
+            fn view(
+                event: &Self::Event,
+            ) -> ::graphql_orm::graphql::subscriptions::ChangedEventView<'_, Self::Row>
+            {
+                ::graphql_orm::graphql::subscriptions::ChangedEventView {
+                    action: event.action,
+                    kind: event.change_kind,
+                    source_entity: event.source_entity.as_deref(),
+                    source_id: event.source_id.as_deref(),
+                    path: &event.path,
+                    entity: event.entity.as_ref(),
+                }
+            }
+            fn payload(
+                event: &Self::Event,
+                row: ::std::option::Option<Self::Row>,
+            ) -> Self::Payload {
+                let (source_entity, source_id, path) = if row.is_some() {
+                    (
+                        event.source_entity.clone(),
+                        event.source_id.clone(),
+                        event.path.clone(),
+                    )
+                } else {
+                    (
+                        ::std::option::Option::None,
+                        ::std::option::Option::None,
+                        ::std::vec::Vec::new(),
+                    )
+                };
+                let __gom_event = RecordChangedEvent {
+                    action: event.action,
+                    change_kind: event.change_kind,
+                    id: event.id.clone(),
+                    source_entity,
+                    source_id,
+                    path,
+                    entity: row,
+                };
+                __gom_event
+            }
+            fn started_payload() -> ::std::option::Option<Self::Payload> {
+                ::std::option::Option::None
+            }
+            fn authorize_resolver(
+                ctx: &::graphql_orm::async_graphql::Context<'_>,
+            ) -> ::graphql_orm::async_graphql::Result<()> {
+                let _auth_subject = ::graphql_orm::graphql::auth::enforce_resolver_auth(
+                    ctx,
+                    ::std::option::Option::None,
+                )?;
+                ::graphql_orm::graphql::orm::__ensure_entity_rls_request_context::<
+                    Record,
+                    ::graphql_orm::SqliteBackend,
+                >(
+                    ctx,
+                    <Record as ::graphql_orm::graphql::orm::Entity>::entity_name(),
+                )?;
+                ::graphql_orm::graphql::assurance::enforce_resolver_assurance(
+                    ctx,
+                    ::graphql_orm::graphql::orm::GraphqlOperationKind::Subscription,
+                )
+            }
+            fn authorize_operation(
+                ctx: &::graphql_orm::async_graphql::Context<'_>,
+            ) -> ::graphql_orm::async_graphql::Result<()> {
+                Record::__gom_authorize_changed_operation(ctx)
+            }
+        }
+        ::graphql_orm::graphql::subscriptions::open_generated_changed::<
+            ::graphql_orm::SqliteBackend,
+            __GomRecordChangedSubscriptionAdapter,
+        >(ctx, _filter, key, keys, false)
+        .await
+    }
+}

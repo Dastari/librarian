@@ -1292,6 +1292,7 @@ pub(super) async fn session_token(db: &Database, owner: &User, revoked: bool) ->
             ip_address: None,
             user_agent: None,
             expires_at: "2099-01-01T00:00:00Z".to_string(),
+            session_expires_at: None,
             last_used_at: None,
             revoked_at: revoked.then(|| "2026-01-01T00:00:00Z".to_string()),
             replaced_by_token_id: None,

@@ -27,52 +27,58 @@ pub(crate) fn expand(parsed: MutationResultInput) -> proc_macro2::TokenStream {
     let struct_name = &parsed.name;
 
     if let Some((field_name, field_type)) = parsed.field {
-        quote! {
-            #[derive(Debug, Clone, ::graphql_orm::async_graphql::SimpleObject)]
+        let result_object = crate::wrapper_object::wrapper_object(quote! {
+            #[derive(Debug, Clone)]
             pub struct #struct_name {
                 pub success: bool,
-                pub error: Option<String>,
-                pub #field_name: Option<#field_type>,
+                pub error: ::core::option::Option<::std::string::String>,
+                pub #field_name: ::core::option::Option<#field_type>,
             }
+        });
+        quote! {
+            #result_object
 
             impl #struct_name {
                 pub fn ok(#field_name: #field_type) -> Self {
                     Self {
                         success: true,
-                        error: None,
-                        #field_name: Some(#field_name),
+                        error: ::core::option::Option::None,
+                        #field_name: ::core::option::Option::Some(#field_name),
                     }
                 }
 
-                pub fn err(msg: impl Into<String>) -> Self {
+                pub fn err(msg: impl ::core::convert::Into<::std::string::String>) -> Self {
                     Self {
                         success: false,
-                        error: Some(msg.into()),
-                        #field_name: None,
+                        error: ::core::option::Option::Some(msg.into()),
+                        #field_name: ::core::option::Option::None,
                     }
                 }
             }
         }
     } else {
-        quote! {
-            #[derive(Debug, Clone, ::graphql_orm::async_graphql::SimpleObject)]
+        let result_object = crate::wrapper_object::wrapper_object(quote! {
+            #[derive(Debug, Clone)]
             pub struct #struct_name {
                 pub success: bool,
-                pub error: Option<String>,
+                pub error: ::core::option::Option<::std::string::String>,
             }
+        });
+        quote! {
+            #result_object
 
             impl #struct_name {
                 pub fn ok() -> Self {
                     Self {
                         success: true,
-                        error: None,
+                        error: ::core::option::Option::None,
                     }
                 }
 
-                pub fn err(msg: impl Into<String>) -> Self {
+                pub fn err(msg: impl ::core::convert::Into<::std::string::String>) -> Self {
                     Self {
                         success: false,
-                        error: Some(msg.into()),
+                        error: ::core::option::Option::Some(msg.into()),
                     }
                 }
             }

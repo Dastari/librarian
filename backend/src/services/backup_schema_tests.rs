@@ -239,13 +239,14 @@ async fn restore_independently_rejects_physical_and_logical_descriptor_changes_b
     .into_iter()
     .enumerate()
     {
+        let mut empty_source: Vec<graphql_orm_backup::BackupTableExport> = Vec::new();
         let error = adapter
             .restore_full(
                 GraphqlOrmBackupSchema {
                     schema_hash: incompatible.clone(),
                     ..target.clone()
                 },
-                Vec::new(),
+                &mut empty_source,
                 RestoreContext::empty_database(),
             )
             .await
@@ -260,7 +261,11 @@ async fn restore_independently_rejects_physical_and_logical_descriptor_changes_b
         // adapter.restore_full, so the complete identity must survive there too.
         let mut altered = original.clone();
         altered.graphql_orm_schema_hash = incompatible;
-        graphql_orm_backup::set_manifest_checksum(&mut altered).unwrap();
+        let authenticator = source
+            .repository
+            .manifest_authenticator()
+            .expect("test backup repository must carry manifest authentication");
+        graphql_orm_backup::authenticate_manifest(authenticator, &mut altered).unwrap();
         source
             .repository
             .put_blob(
@@ -418,8 +423,12 @@ async fn legacy_descriptor_only_snapshot_cannot_authorize_a_physical_schema_migr
     .unwrap();
     legacy.database_backend = "Sqlite".into();
     legacy.graphql_orm_schema_hash = db.schema_snapshot("test", &entity_metadata()).schema_hash;
-    // Model a genuine, checksum-valid old-format snapshot, not corrupt data.
-    graphql_orm_backup::set_manifest_checksum(&mut legacy).unwrap();
+    // Model a genuine, authenticated old-format snapshot, not corrupt data.
+    let authenticator = service
+        .repository
+        .manifest_authenticator()
+        .expect("test backup repository must carry manifest authentication");
+    graphql_orm_backup::authenticate_manifest(authenticator, &mut legacy).unwrap();
     service
         .repository
         .put_blob(

@@ -59,12 +59,12 @@ fn starts_uppercase_ascii(name: &str) -> bool {
 fn backend_uses_shared_graphql_orm_and_agql_auth_dependencies() {
     let cargo_toml = read(backend_root().join("Cargo.toml"));
     let monorepo_url = "https://github.com/Dastari/graphql-orm.git";
-    let monorepo_tag = "workspace-2026.11.01.1";
+    let monorepo_tag = "workspace-2026.12.16.3";
 
     for (package, version) in [
-        ("graphql-orm", "0.89.0"),
-        ("graphql-orm-storage", "0.8.0"),
-        ("graphql-orm-backup", "0.12.0"),
+        ("graphql-orm", "0.336.0"),
+        ("graphql-orm-storage", "0.36.0"),
+        ("graphql-orm-backup", "0.45.4"),
     ] {
         let dependency = cargo_toml
             .lines()

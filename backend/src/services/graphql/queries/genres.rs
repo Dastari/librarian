@@ -65,6 +65,7 @@ async fn visible_titles(
     Ok((movies, shows))
 }
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl GenreQueries {
     /// The library's largest genres, each with its newest titles. Readable by the library's

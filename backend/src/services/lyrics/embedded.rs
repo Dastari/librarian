@@ -8,7 +8,7 @@
 use std::io::Seek;
 
 use anyhow::{Context, Result};
-use lofty::config::ParseOptions;
+use lofty::config::{ParseOptions, ParsingMode};
 use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::id3::v2::{Frame, SyncTextContentType, SynchronizedTextFrame, TimestampFormat};
 use lofty::mpeg::MpegFile;
@@ -71,7 +71,11 @@ fn read_blocking<R: std::io::Read + Seek>(reader: R) -> Result<Option<EmbeddedLy
                     continue;
                 }
                 if let Frame::Binary(binary) = frame
-                    && let Ok(sylt) = SynchronizedTextFrame::parse(&binary.data, frame.flags())
+                    && let Ok(sylt) = SynchronizedTextFrame::parse(
+                        &binary.data,
+                        ParsingMode::Relaxed,
+                        frame.flags(),
+                    )
                     && let Some(text) = sylt_to_lrc(&sylt)
                 {
                     found.language = std::str::from_utf8(&sylt.language)

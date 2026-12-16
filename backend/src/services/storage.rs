@@ -26,6 +26,19 @@ pub struct ObjectStorageService {
     storage: StorageService,
 }
 
+/// Open a local storage backend using the platform-appropriate constructor
+/// (Unix enforces symlink boundaries; Windows uses the host-controlled root constructor).
+pub(crate) fn local_storage_backend(root: impl Into<PathBuf>) -> LocalStorageBackend {
+    #[cfg(not(windows))]
+    {
+        LocalStorageBackend::new(root)
+    }
+    #[cfg(windows)]
+    {
+        LocalStorageBackend::new_trusted_windows_root(root)
+    }
+}
+
 impl ObjectStorageService {
     pub fn new(config: ObjectStorageServiceConfig) -> Result<Self> {
         let backend = StorageBackend::from_str(&config.backend).with_context(|| {
@@ -37,7 +50,7 @@ impl ObjectStorageService {
 
         let storage = match backend {
             StorageBackend::Local => {
-                StorageService::new(Arc::new(LocalStorageBackend::new(config.local_path)))
+                StorageService::new(Arc::new(local_storage_backend(config.local_path)))
             }
             StorageBackend::S3 | StorageBackend::AzureBlob | _ => {
                 anyhow::bail!(

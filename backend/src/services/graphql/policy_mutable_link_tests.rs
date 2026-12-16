@@ -446,6 +446,7 @@ async fn generated_update_persists_link_and_unlink_and_rejects_foreign_link_atom
     let second = library(&db, &member, "graphql-second").await;
     let foreign = library(&db, &other, "graphql-foreign").await;
     let schema = Schema::build(TorrentQueries, TorrentMutations, EmptySubscription)
+        .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
         .data(db.clone())
         .finish();
     let document = "mutation($id:String!,$input:UpdateTorrentInput!){updateTorrent(id:$id,input:$input){success error torrent{id libraryId userId}}}";

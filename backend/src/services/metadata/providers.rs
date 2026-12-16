@@ -5229,6 +5229,7 @@ mod timestamp_notification_tests {
             MovieMutations,
             async_graphql::EmptySubscription,
         )
+        .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
         .data(db.clone())
         .finish();
         let actor = AuthUser::system_admin_for(&owner.id);

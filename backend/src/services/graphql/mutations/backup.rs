@@ -34,6 +34,7 @@ pub struct VerifyBackupSnapshotResultGql {
 /// Restore is deliberately not a mutation. A live server cannot restore into itself:
 /// recovery needs an offline, empty staging database and object root, so it is the
 /// `librarian backup restore` command (see `run_backup_restore` in `lib.rs`).
+#[graphql_orm::graphql_orm_root_fields]
 #[Object(name = "BackupMutation")]
 impl BackupMutations {
     #[graphql(name = "createFullBackup", guard = "RoleGuard::new(\"Admin\")")]

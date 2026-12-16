@@ -60,6 +60,7 @@ fn count(value: usize) -> i32 {
 #[derive(Default)]
 pub struct DownloadsMoveQueries;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl DownloadsMoveQueries {
     /// Compare the torrents in the download folder with a folder they were copied to, before
@@ -99,6 +100,7 @@ impl DownloadsMoveQueries {
 #[derive(Default)]
 pub struct DownloadsMoveMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl DownloadsMoveMutations {
     /// Move the download folder after its files were copied there: every torrent keeps seeding

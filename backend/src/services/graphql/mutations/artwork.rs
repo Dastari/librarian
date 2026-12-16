@@ -60,6 +60,7 @@ async fn changeable(
 #[derive(Default)]
 pub struct ArtworkMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object(name = "ArtworkMutation")]
 impl ArtworkMutations {
     /// Show one of the pictures the provider lists (`artworkOptions`) and lock it, so a metadata

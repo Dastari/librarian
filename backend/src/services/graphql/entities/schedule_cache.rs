@@ -112,6 +112,7 @@ pub struct ShowcaseArtwork {
     pub poster_url: String,
 }
 
+#[graphql_orm::graphql_orm_root_fields]
 #[async_graphql::Object]
 impl ScheduleCacheCustomOperations {
     /// Small public poster selection from the TV guide for the sign-in scene.

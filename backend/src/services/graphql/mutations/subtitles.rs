@@ -131,6 +131,7 @@ pub struct FetchLyricsPayload {
 #[derive(Default)]
 pub struct SubtitleActionMutations;
 
+#[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl SubtitleActionMutations {
     /// Search OpenSubtitles for a file's subtitles, in `languages` or the preferred ones.
