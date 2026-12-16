@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
     read_policy = "admin.read",
     write_policy = "admin.write",
     index = "session_id",
-    index = "user_id"
+    index = "user_id",
+    index = "token_hash"
 )]
 pub struct RefreshToken {
     #[graphql(name = "id")]
@@ -28,7 +29,10 @@ pub struct RefreshToken {
     #[filterable(type = "string")]
     pub user_id: String,
 
-    #[graphql_orm(private)]
+    /// SHA-256 of the refresh token. Private, but filterable so the trusted credential store
+    /// finds a token with one indexed read. `credential.private` is granted to no GraphQL
+    /// caller, so a GraphQL filter on it is refused (only repository reads use it).
+    #[graphql_orm(private, filter = true, read_policy = "credential.private")]
     #[filterable(type = "string")]
     pub token_hash: String,
 

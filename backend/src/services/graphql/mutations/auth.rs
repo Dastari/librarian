@@ -372,7 +372,9 @@ impl AuthMutations {
                     "Registration requires a valid invite token".to_string()
                 } else if detail.to_ascii_lowercase().contains("already") {
                     "An account with those details already exists".to_string()
-                } else if detail.to_ascii_lowercase().contains("password") {
+                } else if detail.to_ascii_lowercase().contains("password")
+                    || detail == "Use at least 10 characters"
+                {
                     "The registration request does not meet password requirements".to_string()
                 } else {
                     internal_message("auth.register", &e)

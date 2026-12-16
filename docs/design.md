@@ -3300,3 +3300,35 @@ in the URL (Chrome on desktop and Android only); (2) "Play on" a Librarian app: 
 browser) holds a live connection to the server, so a phone anywhere can tell it what to play, as Plex and Spotify
 Connect do; (3) a small helper on the home network that relays discovery and control for DLNA, which browsers
 cannot speak.
+
+### Q157: How does first setup stay one-time, and how are accounts recovered and looked up at scale?
+
+Issues #61–#63 (account hardening).
+
+- **First setup happens once.** Creating the first administrator also writes the `AppSetting`
+  `auth.setup_completed_at`, in the same serialised (`StateMachine`) transaction that inserts the account. Setup is
+  open only while there is neither that marker nor any account. Disabling, demoting or deleting every administrator
+  never re-opens public registration; two first registrations racing each other leave one administrator and one
+  "invite required" error. Upgraded installs with accounts but no marker are treated as set up and get the marker
+  backfilled at startup. When no active administrator exists the server logs a warning that names the recovery
+  command.
+- **Operator recovery** is offline and needs the server's shell and signing secret: stop the server and run
+  `librarian accounts recover-admin --account <username-or-email>`. It makes that one account an active
+  administrator, turns its two-factor sign-in off, ends its sessions (the User update hook), records setup as
+  complete and prints a one-time `/reset-password?token=…` path (24 hours, single use, never logged). An unknown or
+  ambiguous name is refused.
+- **Invites** (`createInviteLink`) follow the reset links' rules: one use and seven days unless the administrator
+  says otherwise (at most 100 uses and 365 days). The token handed out is `<invite id>.<secret>`; only
+  `sha256:` of the secret is stored, and redemption is one primary-key read and a constant-time comparison. Older
+  tokens without the id are compared only against active, unexpired invites. Redemption is a conditional update on
+  the validated `useCount` and `isActive` inside the registration transaction, so simultaneous uses of a one-use
+  invite admit one account. Deleting an invite (Settings › Users › Revoke) or clearing `isActive` stops it at once.
+- **Reset links** check and hash the new password before the link is spent (a rejected password does not burn it);
+  of simultaneous uses exactly one succeeds, and a successful reset deletes every link row for the account.
+- **Bounded lookups.** Sign-in names are looked up with an indexed exact match on `users.username`/`users.email`
+  (as typed and lower case), then, only when that misses, one bounded case-insensitive match for rows stored in mixed
+  case; at most eight rows are read. Refresh tokens are found by an indexed `token_hash` filter that only the trusted
+  credential store uses (the field stays private). Both are additive indexes.
+- **Login throttling is bounded.** The per-name limiter keeps at most `max_attempts` timestamps per name and 10,000
+  names; idle names are swept every window, and when full the longest-idle name that is *not* blocked is evicted
+  first, so a flood of made-up names cannot reset the throttle on an account under attack.
