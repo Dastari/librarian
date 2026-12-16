@@ -319,6 +319,67 @@ impl BurnIn {
     }
 }
 
+/// How far before a seek point a burned-in subtitle is read, in seconds, so a picture that is
+/// already showing there is drawn too. A picture shown for longer than this before the seek
+/// point is lost until the next one, as before; reading further would cost more reading of the
+/// source on every seek.
+pub const BURN_LOOKBACK_SECONDS: u32 = 10;
+
+/// The subtitle lookback of a run starting at `start_segment`: none at the very start.
+pub fn burn_lookback(start_segment: u32) -> u32 {
+    (start_segment * SEGMENT_SECONDS).min(BURN_LOOKBACK_SECONDS)
+}
+
+/// A subtitle burned into a file whose length is unknown (missing or zero in the catalogue):
+/// the whole file is encoded start to finish into a growing playlist, like a packaged variant,
+/// because an on-demand playlist must list every segment up front (Q161). The playlist ends
+/// with `#EXT-X-ENDLIST` when ffmpeg reaches the end of the file.
+pub fn build_packaged_burn_args(
+    input: &Path,
+    output_dir: &Path,
+    audio_stream: Option<i32>,
+    burn: &BurnIn,
+    limit: Option<&OutputLimit>,
+) -> Vec<String> {
+    let mut args = build_on_demand_encode_args(
+        input,
+        output_dir,
+        &OnDemandEncode {
+            start_segment: 0,
+            audio_stream,
+            audio_only: false,
+            burn: Some(burn),
+            limit,
+            encoder: &VideoEncoder::Software,
+        },
+    );
+    // Written where the playlist route reads it, as an event playlist that grows.
+    if let Some(last) = args.last_mut() {
+        *last = playlist_path(output_dir).to_string_lossy().into_owned();
+    }
+    if let Some(at) = args.iter().position(|arg| arg == "-hls_segment_filename") {
+        args.splice(
+            at..at,
+            ["-hls_playlist_type".to_owned(), "event".to_owned()],
+        );
+    }
+    args
+}
+
+/// Start [`build_packaged_burn_args`].
+pub fn spawn_packaged_burn(
+    ffmpeg_path: &str,
+    input: &Path,
+    output_dir: &Path,
+    session_id: &str,
+    audio_stream: Option<i32>,
+    burn: &BurnIn,
+    limit: Option<&OutputLimit>,
+) -> Result<Child> {
+    let args = build_packaged_burn_args(input, output_dir, audio_stream, burn, limit);
+    spawn_ffmpeg(ffmpeg_path, &args, session_id)
+}
+
 /// Re-encode from `start_segment` to the end of the file. The output keeps the file's own
 /// timeline, so a segment is the same wherever the encoder started: a later seek can reuse it.
 pub fn build_on_demand_transcode_args(
@@ -450,12 +511,25 @@ pub fn build_on_demand_encode_args(
     args.push(input.to_string_lossy().into_owned());
     let burn = burn.filter(|_| !audio_only);
     let upload = encoder.upload_filter().filter(|_| !audio_only);
-    if let Some(BurnIn::VobSub(index_file)) = burn {
-        args.extend(["-ss".to_owned(), offset.clone(), "-i".to_owned()]);
-        args.push(index_file.to_string_lossy().into_owned());
+    // Seeking drops a subtitle picture that began before the seek point, so the subtitle is
+    // read from a little earlier (Q161). Its own input starts `lookback` seconds sooner and the
+    // picture is shifted by as much for the overlay, so both stay on the file's timeline.
+    let lookback = burn_lookback(start_segment);
+    let subtitle_from = (start_segment * SEGMENT_SECONDS - lookback).to_string();
+    match burn {
+        Some(BurnIn::VobSub(index_file)) => {
+            args.extend(["-ss".to_owned(), subtitle_from, "-i".to_owned()]);
+            args.push(index_file.to_string_lossy().into_owned());
+        }
+        Some(BurnIn::Stream(_)) if lookback > 0 => {
+            args.extend(["-ss".to_owned(), subtitle_from, "-i".to_owned()]);
+            args.push(input.to_string_lossy().into_owned());
+        }
+        _ => {}
     }
     if let Some(burn) = burn {
         let subtitle = match burn {
+            BurnIn::Stream(index) if lookback > 0 => format!("[1:{index}]"),
             BurnIn::Stream(index) => format!("[0:{index}]"),
             BurnIn::VobSub(_) => "[1:s:0]".to_owned(),
         };
@@ -467,9 +541,16 @@ pub fn build_on_demand_encode_args(
         let upload = upload
             .map(|filter| format!(",{filter}"))
             .unwrap_or_default();
+        let graph = if lookback > 0 {
+            format!(
+                "[0:v:0]setpts=PTS+{lookback}/TB[picture];[picture]{subtitle}overlay=eof_action=pass,setpts=PTS-{lookback}/TB{scale}{upload}[burned]"
+            )
+        } else {
+            format!("[0:v:0]{subtitle}overlay=eof_action=pass{scale}{upload}[burned]")
+        };
         args.extend([
             "-filter_complex".to_owned(),
-            format!("[0:v:0]{subtitle}overlay=eof_action=pass{scale}{upload}[burned]"),
+            graph,
             "-map".to_owned(),
             "[burned]".to_owned(),
             "-map".to_owned(),
@@ -1013,7 +1094,20 @@ mod tests {
             Some(&BurnIn::Stream(4)),
         );
         let joined = args.join(" ");
-        assert!(joined.starts_with("-y -ss 12 -i /in.mkv -filter_complex [0:v:0][0:4]overlay=eof_action=pass[burned] -map [burned] -map 0:1"), "{joined}");
+        // From segment 2 (12 s) the subtitle is read from 10 s earlier and shifted back onto
+        // the picture, so a picture already showing at 12 s is drawn.
+        assert!(joined.starts_with("-y -ss 12 -i /in.mkv -ss 2 -i /in.mkv -filter_complex [0:v:0]setpts=PTS+10/TB[picture];[picture][1:4]overlay=eof_action=pass,setpts=PTS-10/TB[burned] -map [burned] -map 0:1"), "{joined}");
+        // Never further back than the start of the file.
+        let early = build_on_demand_transcode_args_with_burn(
+            Path::new("/in.mkv"),
+            Path::new("/out"),
+            1,
+            None,
+            false,
+            Some(&BurnIn::Stream(4)),
+        )
+        .join(" ");
+        assert!(early.starts_with("-y -ss 6 -i /in.mkv -ss 0 -i /in.mkv -filter_complex [0:v:0]setpts=PTS+6/TB[picture];[picture][1:4]overlay"), "{early}");
         let vobsub = build_on_demand_transcode_args_with_burn(
             Path::new("/in.mkv"),
             Path::new("/out"),
@@ -1026,6 +1120,38 @@ mod tests {
         assert!(vobsub.starts_with("-y -ss 0 -i /in.mkv -ss 0 -i /m/Film.idx -filter_complex [0:v:0][1:s:0]overlay=eof_action=pass[burned] -map [burned] -map 0:a:0?"), "{vobsub}");
         // Still no subtitle stream in the output.
         assert!(vobsub.contains(" -sn "));
+        let vobsub_seek = build_on_demand_transcode_args_with_burn(
+            Path::new("/in.mkv"),
+            Path::new("/out"),
+            5,
+            None,
+            false,
+            Some(&BurnIn::VobSub(PathBuf::from("/m/Film.idx"))),
+        )
+        .join(" ");
+        assert!(vobsub_seek.starts_with("-y -ss 30 -i /in.mkv -ss 20 -i /m/Film.idx -filter_complex [0:v:0]setpts=PTS+10/TB[picture];[picture][1:s:0]overlay=eof_action=pass,setpts=PTS-10/TB[burned]"), "{vobsub_seek}");
+    }
+
+    #[test]
+    fn unknown_length_burn_in_is_packaged_start_to_finish() {
+        let args = build_packaged_burn_args(
+            Path::new("/in.mkv"),
+            Path::new("/out"),
+            Some(1),
+            &BurnIn::Stream(3),
+            None,
+        );
+        let joined = args.join(" ");
+        assert!(joined.starts_with("-y -ss 0 -i /in.mkv -filter_complex [0:v:0][0:3]overlay=eof_action=pass[burned] -map [burned] -map 0:1"), "{joined}");
+        assert_eq!(after(&args, "-hls_playlist_type").as_deref(), Some("event"));
+        assert_eq!(after(&args, "-start_number").as_deref(), Some("0"));
+        assert_eq!(after(&args, "-output_ts_offset").as_deref(), Some("0"));
+        assert!(args.contains(&"libx264".to_owned()));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some(Path::new("/out").join(PLAYLIST_FILENAME).to_str().unwrap())
+        );
+        assert!(!joined.contains(ENCODER_PLAYLIST_FILENAME));
     }
 
     use super::*;
@@ -1264,7 +1390,7 @@ mod tests {
         .join(" ");
         assert!(
             burned.contains(
-                "-filter_complex [0:v:0][0:4]overlay=eof_action=pass,format=nv12,hwupload[burned]"
+                "-filter_complex [0:v:0]setpts=PTS+10/TB[picture];[picture][1:4]overlay=eof_action=pass,setpts=PTS-10/TB,format=nv12,hwupload[burned]"
             ),
             "{burned}"
         );
@@ -1349,7 +1475,7 @@ mod tests {
         .join(" ");
         assert!(
             burned_limited_hw.contains(
-                "overlay=eof_action=pass,scale=-2:'min(ih,720)',format=nv12,hwupload[burned]"
+                "overlay=eof_action=pass,setpts=PTS-10/TB,scale=-2:'min(ih,720)',format=nv12,hwupload[burned]"
             ),
             "{burned_limited_hw}"
         );

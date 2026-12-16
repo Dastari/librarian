@@ -369,3 +369,45 @@ qualified during a `--serve --lan-ip` run, record per model and firmware:
   Rust compiler at a time. The cgroup OOM-kill counter remained unchanged. No
   live database was copied, migrated or reset; normal application services stayed
   stopped. Superseded copied test binaries were removed while evidence was retained.
+
+## Supported playback matrix — 2026-12-17
+
+This matrix records the playback behaviors verified by automated synthetic-media
+suites on this host alongside the browser engines and physical devices that
+still require manual verification. All automated runs used disposable synthetic
+FFmpeg fixtures (no live library, NAS, credentials or running production
+services) with `Google Chrome for Testing 160.0.8195.19` and
+`ffmpeg 4.4.2-0ubuntu0.22.04.1`.
+
+### Verified automated playback coverage
+
+| Capability | Delivery / path | Verification layer | Actual result (2026-12-17) |
+| --- | --- | --- | --- |
+| Direct play & byte-range seek | MP4 `GET /api/media/:id/stream` (`206 Partial Content`) | Rust `playback_acceptance` + Chromium desktop (`1440×900`) | **PASS** — real decode, keyboard seek, 3× `206` byte-range responses (`1.65s`, `1.99s`) |
+| Remux HLS playback & seek | Packaged HLS (`copy` video/audio) | Rust `playback_acceptance` + Chromium desktop | **PASS** — real decode and keyboard seek (`1.97s`) |
+| Audio-only conversion & slow packaged resume | Packaged HLS (`copy` video, AAC audio, `-re` real-time FFmpeg) | Rust `transcode_plans` + `burn_in_playback` + Chromium desktop | **PASS** — 21.2× lower CPU than full encode (`0.25` vs `5.36` CPU-s on 30s 720p); saved `36s` resume waits across 20 playlist polls without overwriting progress (`36s`), fetches `seg_006.ts` at `43.6s`, plays from `36.52s` (`44.47s`) |
+| Full transcode VOD HLS & progress resume | On-demand segmented HLS (`libx264` + AAC) | Rust `playback_acceptance` + Chromium desktop | **PASS** — decode, keyboard seek (`1.94s`), progress resume at `15s` (`1.64s`) |
+| Slow seek `503 Retry-After` recovery | Backend `503 Retry-After: 2` on slow segment/playlist waits + frontend bounded HLS retry (`playlistWait` / `useMediaSource`) | Rust `burn_in_playback` + Vitest (`useMediaSource`, `playlistWait`) + Chromium desktop | **PASS** — Rust slow packaged seg 6 recovered in 3 attempts (`503/2s`, `503/2s`, `200`, peak 1 FFmpeg); Chromium recovered paused seek at `25s` after 5× `503` then `200`, playing `195` frames (`11.08s`); persistent `404` terminates cleanly and manual `Retry` recovers (`10.02s`) |
+| Paused subtitle offset & track reattachment | Direct play & transcoded HLS + WebVTT (`?offsetMs=`) | Rust `burn_in_playback` + Vitest (`VideoPlayerMenus`) + Chromium desktop | **PASS** — offset (`±250ms`) and simulated scan track reattachment keep `paused: true` and `position: 5s` on both direct (`5.60s`) and transcoded HLS (`5.67s`), then decode on explicit Play |
+| Paused audio track replacement | Remux, transcoded HLS, and slow packaged beyond packaged frontier | Chromium desktop | **PASS** — audio language switch keeps pause and position (`10s` on transcode in `2.50s`; `30.46s` after `37.96s` wait on slow packaged in `40.35s`) |
+| Burned-in picture subtitles (known duration) | On-demand HLS with `BURN_LOOKBACK_SECONDS = 10` (`hdmv_pgs_subtitle`) | Rust `burn_in_playback` + Chromium desktop | **PASS** — 392/392 frames matched expected cues across seeks (`seg 3/2/0/1/4/5`), peak 1 FFmpeg; Chromium draws cue while paused at `10s` (`before: false` → drawn) then plays `50` frames (`3.85s`) |
+| Burned-in picture subtitles (unknown duration: `0` or `None`) | Packaged growing event HLS (`build_packaged_burn_args`) | Rust `burn_in_playback` + Chromium desktop | **PASS** — both `duration=0` (`733.8ms`) and `duration=None` (`738.6ms`) grow to `#EXT-X-ENDLIST` with 392/392 cue-matched frames; Chromium starts during growth (`duration: 12.17s`) and plays to `ended: true` at `36.20s` (`16.05s`); shutdown cancels FFmpeg within `594.2ms` (`0` children left); bitmap `.vtt` and text `burnSubtitle` return `415` |
+| Autoplay refusal & focus | Strict Chromium `--autoplay-policy=document-user-activation-required` | Vitest (`VideoPlayerMenus`) + Chromium desktop | **PASS** — refused autoplay leaves focused paused player at `0s` with Play button; clicking Play decodes (`3.62s`) |
+| Explicit error & `Retry` recovery | Direct video `503`, audio `503`, missing file, persistent HLS `404` | Chromium desktop | **PASS** — actionable missing-file status (`1.32s`); `Retry` restores decode on video (`1.98s`), audio (`1.00s`), and HLS (`10.02s`) |
+| Episode / audio / audiobook continuity | Home resume, natural next, audio queue, rapid replacement checkpoints | Chromium desktop | **PASS** — all 4 continuity cases passed (`1.79s`–`2.46s`) |
+| Touch viewports (`390×844` & `834×1112`) | Chromium touch emulation on transcoded HLS + controls fit + audio sheet/dock | Vitest (`VideoPlayerMenus` touch `pointerout`) + Chromium touch | **PASS** — tap Pause, tap seek bar (`18.12s`, stayed paused), tap Play (`116` / `119` frames), zero control overflow, audio sheet/dock transport (`1.78s`–`2.77s`) |
+
+### Browser engine & platform status (automated vs manual)
+
+| Engine / Platform | Status | Scope & limitations |
+| --- | --- | --- |
+| Desktop Chromium (`160.0.8195.19`, `1440×900`, default + strict autoplay) | **Automated — PASS (30/30)** | Full real-media suite via `web/e2e/playback-browser.mjs` against production `web/dist` and real backend (`3m16s`, `0` leftover processes). Logs archived under `~/.cache/librarian/verification/playback/`. |
+| Mobile/Tablet Chromium touch emulation (`390×844`, `834×1112`, `hasTouch: true`) | **Automated — PASS (6/6)** | Touch decode, pause, seek bar tap, control fit, and Now Playing sheet/dock included in the 30/30 run above. Emulation only; does not replace physical mobile browsers. |
+| Backend Rust HTTP & FFmpeg suites | **Automated — PASS (64/64)** | `cargo test --lib -- transcode api::media` (54), `burn_in_playback` (3), `media_playback` (1), `transcode_plans` (6), `cargo fmt --check` clean. |
+| Frontend Vitest + TypeScript + Vite build | **Automated — PASS (178 files)** | `1,291 passed` (`1` existing skipped) across 178 Vitest files (`VideoPlayerMenus`, `useMediaSource`, `playlistWait`, and existing suites), `tsc --noEmit` clean, and `vite build` clean. |
+| Desktop Firefox (Gecko) | **Manual check required — NOT RUN** | No Firefox Playwright binary provisioned on this host. Verify MSE/hls.js playback, paused reattach, subtitle offset, and autoplay policy manually. |
+| Desktop Safari (WebKit / macOS) | **Manual check required — NOT RUN** | No WebKit binary or macOS host available here. Verify native HLS vs `hls.js`, unknown-duration event playlist EOS, and WebVTT cue rendering manually. |
+| iOS / iPadOS Safari | **Manual check required — NOT RUN** | Native HLS, touch scrubber, fullscreen/notch safe areas, background/lock-screen resume, and AirPlay require physical device testing. |
+| Android Chrome / Android TV WebView | **Manual check required — NOT RUN** | Hardware codec decode, D-pad remote scrubbing, and native volume binding require physical device testing. |
+| Physical Google Cast receiver (LAN) | **Manual check required — NOT RUN** | Requires `--serve --lan-ip <RFC1918>` with a confirmed awake LAN TV; see the physical LAN receiver handoff section above. |
+| Long-form / 4K / HDR / audible multi-track | **Manual check required — NOT RUN** | Synthetic fixtures are short low-resolution streams; audible language clarity and multi-hour transcodes require real-world manual checks. |

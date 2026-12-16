@@ -535,7 +535,7 @@ impl TranscodeService {
         kind: TranscodeKind,
         audio_stream: Option<i32>,
     ) -> Result<PathBuf> {
-        self.get_or_start_session_limited(media_file_id, input_path, kind, audio_stream, None)
+        self.get_or_start_session_limited(media_file_id, input_path, kind, audio_stream, None, None)
             .await
     }
 
@@ -547,6 +547,7 @@ impl TranscodeService {
         input_path: &Path,
         kind: TranscodeKind,
         audio_stream: Option<i32>,
+        burn: Option<&ffmpeg::BurnIn>,
         limit: Option<&ffmpeg::OutputLimit>,
     ) -> Result<PathBuf> {
         anyhow::ensure!(
@@ -554,7 +555,9 @@ impl TranscodeService {
             "negative audio stream index"
         );
         let limit = limit.filter(|_| kind == TranscodeKind::Transcode);
+        anyhow::ensure!(burn.is_none() || kind == TranscodeKind::Transcode, "burn-in requires transcoding");
         let key = SessionKey::new(media_file_id, kind, audio_stream)
+            .with_burn(burn.map(ffmpeg::BurnIn::key))
             .with_limit(limit.map(ffmpeg::OutputLimit::key));
         let start_lock = self.start_lock(&key).await;
         let _start = start_lock.lock().await;
@@ -569,15 +572,27 @@ impl TranscodeService {
             .await
             .with_context(|| format!("failed to create HLS output dir {}", output_dir.display()))?;
 
-        let mut child = match ffmpeg::spawn_hls_with_audio(
-            &self.config.ffmpeg_path,
-            input_path,
-            &output_dir,
-            &session_id,
-            kind,
-            audio_stream,
-            limit,
-        ) {
+        let spawned = match burn {
+            Some(burn) => ffmpeg::spawn_packaged_burn(
+                &self.config.ffmpeg_path,
+                input_path,
+                &output_dir,
+                &session_id,
+                audio_stream,
+                burn,
+                limit,
+            ),
+            None => ffmpeg::spawn_hls_with_audio(
+                &self.config.ffmpeg_path,
+                input_path,
+                &output_dir,
+                &session_id,
+                kind,
+                audio_stream,
+                limit,
+            ),
+        };
+        let mut child = match spawned {
             Ok(child) => child,
             Err(error) => {
                 let _ = tokio::fs::remove_dir_all(&output_dir).await;
@@ -600,6 +615,7 @@ impl TranscodeService {
             session_id = %session_id,
             kind = ?kind,
             audio_stream = ?audio_stream,
+            burn = ?key.burn,
             output_dir = %output_dir.display(),
             "Transcode: started HLS session"
         );
@@ -614,6 +630,7 @@ impl TranscodeService {
         );
         session.audio_stream = audio_stream;
         session.limit = limit.map(ffmpeg::OutputLimit::key);
+        session.burn = key.burn.clone();
         self.sessions.insert(session).await;
         Ok(output_dir)
     }
@@ -869,23 +886,27 @@ impl TranscodeService {
             kind,
             audio_stream,
             None,
+            None,
             timeout,
         )
         .await
     }
 
     /// [`Self::wait_for_packaged_playlist`] for a variant that may carry a Cast `OutputLimit`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn wait_for_packaged_playlist_limited(
         &self,
         media_file_id: &str,
         input_path: &Path,
         kind: TranscodeKind,
         audio_stream: Option<i32>,
+        burn: Option<&ffmpeg::BurnIn>,
         limit: Option<&ffmpeg::OutputLimit>,
         timeout: Duration,
     ) -> Result<Option<PathBuf>> {
         let key_limit = limit.filter(|_| kind == TranscodeKind::Transcode);
         let key = SessionKey::new(media_file_id, kind, audio_stream)
+            .with_burn(burn.map(ffmpeg::BurnIn::key))
             .with_limit(key_limit.map(ffmpeg::OutputLimit::key));
         let started = tokio::time::Instant::now();
         loop {
@@ -905,7 +926,9 @@ impl TranscodeService {
             }
             match state.run {
                 RunState::Failed if !state.fallback_used => {
-                    let Some(fallback) = ffmpeg::packaged_fallback(kind) else {
+                    let Some(fallback) =
+                        ffmpeg::packaged_fallback(kind).filter(|_| key.burn.is_none())
+                    else {
                         anyhow::bail!(
                             "ffmpeg failed before writing the HLS {} playlist for media file {media_file_id}",
                             kind.as_str()
@@ -1025,6 +1048,25 @@ impl TranscodeService {
                     .with_limit(limit.map(ffmpeg::OutputLimit::key)),
             )
             .await
+    }
+
+    /// The state of a packaged variant's run, after bumping its `last_accessed` like
+    /// [`Self::touch_session_with_audio`]: where its output is and whether `ffmpeg` is still
+    /// writing it. `None` if no such session is open. The segment route uses it to tell a
+    /// segment still to come from one that never will (Q161).
+    pub async fn packaged_progress(
+        &self,
+        media_file_id: &str,
+        kind: TranscodeKind,
+        audio_stream: Option<i32>,
+        burn: Option<&ffmpeg::BurnIn>,
+        limit: Option<&ffmpeg::OutputLimit>,
+    ) -> Option<(PathBuf, RunState)> {
+        let key = SessionKey::new(media_file_id, kind, audio_stream)
+            .with_burn(burn.map(ffmpeg::BurnIn::key)).with_limit(limit.filter(|_| kind == TranscodeKind::Transcode).map(ffmpeg::OutputLimit::key));
+        let dir = self.sessions.touch_variant(&key).await?;
+        let state = self.sessions.run_state(&key).await?;
+        Some((dir, state))
     }
 
     /// Convert a previously authorized, canonical subtitle source to WebVTT.

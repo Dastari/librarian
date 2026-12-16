@@ -305,6 +305,9 @@ try:
     wrapper = run / "bin/ffmpeg"
     wrapper.write_text("#!/usr/bin/env bash\nset -euo pipefail\n"
         + f"printf '%s\\n' \"$BASHPID\" > {shlex.quote(str(group / 'cgroup.procs'))}\n"
+        + "case \" $* \" in\n"
+        + f"  *\"/media/movies/slow-\"*) exec {shlex.quote(tools['ffmpeg'])} -re \"$@\";;\n"
+        + "esac\n"
         + f"exec {shlex.quote(tools['ffmpeg'])} \"$@\"\n")
     wrapper.chmod(0o700)
     build_env = dict(os.environ, SQLX_OFFLINE="true")
@@ -450,6 +453,8 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, async () => {
         # somewhere other than HOME/.cache. No other runner options are inherited.
         if "PLAYWRIGHT_BROWSERS_PATH" in os.environ:
             browser_env["PLAYWRIGHT_BROWSERS_PATH"] = os.environ["PLAYWRIGHT_BROWSERS_PATH"]
+        if "PLAYBACK_CHROMIUM_PATH" in os.environ:
+            browser_env["PLAYBACK_CHROMIUM_PATH"] = os.environ["PLAYBACK_CHROMIUM_PATH"]
         browser = OwnedProcess([tools["node"], str(web / "e2e/playback-browser.mjs"), str(run / "ready.json")],
             web, browser_env, run / "logs/browser.log")
         children.append(browser)

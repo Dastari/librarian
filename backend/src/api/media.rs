@@ -40,7 +40,7 @@ use crate::services::library_storage::{
 };
 use crate::services::transcode::ffmpeg::{self, MAX_SUBTITLE_BYTES, SubtitleError};
 use crate::services::transcode::service::{ProgressiveStreamError, busy_reason, is_unavailable};
-use crate::services::transcode::session::{self, sanitize_segment_name};
+use crate::services::transcode::session::{self, RunState, sanitize_segment_name};
 use crate::services::transcode::{TranscodeBusy, TranscodeKind, TranscodeService};
 
 /// Create media routes
@@ -596,9 +596,6 @@ async fn media_info(
     // Burning a subtitle in means encoding every picture.
     let burn = selected_burn(&state, &media_file, params.burn_subtitle.as_deref()).await?;
     if burn.is_some() {
-        if media_file.duration.is_none_or(|duration| duration <= 0) {
-            return Err(StatusCode::UNPROCESSABLE_ENTITY);
-        }
         transcode_decision = TranscodeDecision::Transcode;
     }
     let needs_hls = transcode_decision != TranscodeDecision::None;
@@ -744,6 +741,7 @@ async fn hls_playlist(
                 &input,
                 kind,
                 params.audio_stream,
+                burn.as_ref(),
                 limit.as_ref(),
             )
             .await
@@ -774,6 +772,7 @@ async fn hls_playlist(
                 &input,
                 kind,
                 params.audio_stream,
+                burn.as_ref(),
                 limit.as_ref(),
                 Duration::from_secs(20),
             )
@@ -788,7 +787,7 @@ async fn hls_playlist(
                     "Timed out waiting for HLS playlist to be generated: media_file_id={}",
                     file_id
                 );
-                return Err(StatusCode::SERVICE_UNAVAILABLE);
+                return retry_soon_response(PACKAGED_SEGMENT_RETRY_AFTER_SECS);
             }
             Err(error) => {
                 if let Some(busy) = busy_reason(&error) {
@@ -904,31 +903,47 @@ async fn hls_segment(
             )
             .await;
         }
-        if burn.is_some() {
-            // A burned-in variant is only ever encoded on demand.
-            return Err(StatusCode::UNPROCESSABLE_ENTITY);
-        }
+    let Some((output_dir, _)) = transcode
+        .packaged_progress(&file_id, kind, params.audio_stream, burn.as_ref(), limit.as_ref())
+        .await
+    else {
+        warn!(
+            media_file_id = %file_id,
+            "HLS segment requested with no active transcode session: media_file_id={}",
+            file_id
+        );
+        return Err(StatusCode::NOT_FOUND);
+    };
 
-        let Some(output_dir) = transcode
-            .touch_session_limited(&file_id, kind, params.audio_stream, limit.as_ref())
-            .await
-        else {
+    let segment_path = output_dir.join(segment_name);
+    match wait_for_packaged_segment(
+        &transcode,
+        &file_id,
+        kind,
+        params.audio_stream,
+        burn.as_ref(),
+        limit.as_ref(),
+        segment_name,
+        PACKAGED_SEGMENT_WAIT,
+    )
+    .await
+    {
+        PackagedSegment::Ready => {}
+        PackagedSegment::Never => {
+            // The run ended without it (past the end of the file, or ffmpeg failed): asking
+            // again would never succeed, so the player is told at once rather than retrying.
             warn!(
                 media_file_id = %file_id,
-                "HLS segment requested with no active transcode session: media_file_id={}",
-                file_id
+                segment = %segment_name,
+                "HLS segment will not be written; the packaging run ended without it: media_file_id={}, segment={}",
+                file_id,
+                segment_name
             );
             return Err(StatusCode::NOT_FOUND);
-        };
-
-        let segment_path = output_dir.join(segment_name);
-        if !wait_for_nonempty_file(
-            &segment_path,
-            Duration::from_millis(200),
-            Duration::from_secs(15),
-        )
-        .await
-        {
+        }
+        PackagedSegment::NotYet => {
+            // Still being packaged (slow input, or far ahead of the encoder): the player asks
+            // again shortly and joins the same run, which no retry restarts or duplicates.
             warn!(
                 media_file_id = %file_id,
                 segment = %segment_name,
@@ -936,8 +951,9 @@ async fn hls_segment(
                 file_id,
                 segment_name
             );
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
+            return retry_soon_response(PACKAGED_SEGMENT_RETRY_AFTER_SECS);
         }
+    }
 
         let bytes = tokio::fs::read(&segment_path).await.map_err(|e| {
             error!(
@@ -961,6 +977,74 @@ async fn hls_segment(
 /// How long one request waits for a segment. The first after a seek has to start `ffmpeg` and decode
 /// up to that point; a client that gives up sooner simply asks again and joins the same encode.
 const ON_DEMAND_SEGMENT_WAIT: Duration = Duration::from_secs(40);
+
+/// How long one request waits for a packaged segment that hasn't been written yet.
+const PACKAGED_SEGMENT_WAIT: Duration = Duration::from_secs(15);
+
+/// `Retry-After` for a packaged segment still on its way.
+const PACKAGED_SEGMENT_RETRY_AFTER_SECS: u64 = 2;
+
+/// How often a waiting packaged-segment request looks again.
+const PACKAGED_SEGMENT_POLL: Duration = Duration::from_millis(200);
+
+/// What became of a packaged segment a request waited for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackagedSegment {
+    /// Complete on disk.
+    Ready,
+    /// The run is still going and may yet write it.
+    NotYet,
+    /// The run ended (or the session went) without it.
+    Never,
+}
+
+/// Wait up to `timeout` for a packaged segment to be complete. A segment is complete once the
+/// playlist lists it, or once its run has ended and it is on disk: ffmpeg writes a packaged
+/// segment in place, so a file that merely exists may still be growing. Each look is cheap
+/// (the playlist and one stat); a client that goes away drops this future and stops looking.
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_packaged_segment(
+    transcode: &TranscodeService,
+    media_file_id: &str,
+    kind: TranscodeKind,
+    audio_stream: Option<i32>,
+    burn: Option<&ffmpeg::BurnIn>,
+    limit: Option<&ffmpeg::OutputLimit>,
+    segment_name: &str,
+    timeout: Duration,
+) -> PackagedSegment {
+    let started = tokio::time::Instant::now();
+    loop {
+        let Some((dir, run)) = transcode
+            .packaged_progress(media_file_id, kind, audio_stream, burn, limit)
+            .await
+        else {
+            return PackagedSegment::Never;
+        };
+        let segment = dir.join(segment_name);
+        let written = tokio::fs::metadata(&segment)
+            .await
+            .is_ok_and(|metadata| metadata.len() > 0);
+        let ended = matches!(run, RunState::Finished | RunState::Failed | RunState::Idle);
+        if written && (ended || playlist_lists(&dir, segment_name).await) {
+            return PackagedSegment::Ready;
+        }
+        if ended {
+            return PackagedSegment::Never;
+        }
+        if started.elapsed() >= timeout {
+            return PackagedSegment::NotYet;
+        }
+        tokio::time::sleep(PACKAGED_SEGMENT_POLL).await;
+    }
+}
+
+/// Whether a packaged session's playlist lists `segment_name` (then it is complete).
+async fn playlist_lists(dir: &Path, segment_name: &str) -> bool {
+    tokio::fs::read_to_string(ffmpeg::playlist_path(dir))
+        .await
+        .is_ok_and(|playlist| playlist.lines().any(|line| line.trim() == segment_name))
+}
 
 /// The length to list for a variant encoded on demand; `None` for one packaged start to finish.
 fn on_demand_duration(kind: TranscodeKind, media_file: &MediaFileRecord) -> Option<u32> {
@@ -1054,7 +1138,7 @@ async fn on_demand_segment_response(
             media_file.id,
             segment
         );
-        return Err(StatusCode::SERVICE_UNAVAILABLE);
+        return retry_soon_response(PACKAGED_SEGMENT_RETRY_AFTER_SECS);
     }
     let bytes = match tokio::fs::read(&path).await {
         Ok(bytes) => bytes,
