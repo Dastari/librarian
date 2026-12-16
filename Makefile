@@ -2,7 +2,7 @@
 # Common commands for development and deployment
 
 .PHONY: help dev dev-backend dev-web live-web build-web lint-web test-web \
-        build docker-up docker-down docker-logs clean test lint distro \
+        build docker-up docker-down docker-logs clean test test-deploy lint distro \
         security security-backend security-web \
         build-backend-debug build-backend-release build-windows-debug build-windows-release \
         windows-installer \
@@ -47,6 +47,7 @@ help:
 	@echo "  make build-windows-debug  - Build Windows debug exe from WSL (no embedded frontend)"
 	@echo "  make build-windows-release - Build Windows release exe from WSL (embedded frontend)"
 	@echo "  make test           - Run all tests"
+	@echo "  make test-deploy    - Test the systemd service packaging in deploy/"
 	@echo "  make lint           - Run linters"
 	@echo "  make distro         - Build distro artifacts (Linux + Windows)"
 	@echo "  make windows-installer - Build Windows installer artifacts only"
@@ -195,10 +196,14 @@ windows-package-only:
 # Testing
 # =============================================================================
 
-test: test-backend test-web
+test: test-backend test-web test-deploy
 
 test-backend:
 	cd backend && cargo test --locked
+
+# Production service packaging (deploy/): runs against stand-ins, changes nothing on the host.
+test-deploy:
+	python3 -m unittest discover -s deploy/tests -v
 
 
 # =============================================================================
