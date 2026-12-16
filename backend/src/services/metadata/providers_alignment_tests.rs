@@ -752,11 +752,12 @@ async fn generated_schema_exposes_new_relations_without_duplicate_fields() {
         ),
     ] {
         let declaration = format!("type {entity} {{");
+        // The type ends at its own closing line: field descriptions may contain braces.
         let body = sdl
             .split_once(&declaration)
             .unwrap_or_else(|| panic!("missing {entity}"))
             .1
-            .split_once('}')
+            .split_once("\n}")
             .unwrap()
             .0;
         for field in fields {
