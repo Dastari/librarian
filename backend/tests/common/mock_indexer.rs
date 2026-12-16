@@ -52,10 +52,12 @@ pub struct MockRelease {
 }
 
 /// A file inside a release's payload: a path relative to the torrent root and
-/// a size. Contents are deterministic filler.
+/// a size. Contents are deterministic filler unless [`PayloadFile::with_contents`] is used.
 pub struct PayloadFile {
     pub relative_path: String,
     pub size_bytes: usize,
+    /// Real bytes (a playable video, a subtitle) instead of filler.
+    pub contents: Option<Vec<u8>>,
 }
 
 impl PayloadFile {
@@ -63,6 +65,16 @@ impl PayloadFile {
         Self {
             relative_path: relative_path.to_string(),
             size_bytes,
+            contents: None,
+        }
+    }
+
+    /// A file with exactly these bytes, for releases that must survive analysis and playback.
+    pub fn with_contents(relative_path: &str, contents: Vec<u8>) -> Self {
+        Self {
+            relative_path: relative_path.to_string(),
+            size_bytes: contents.len(),
+            contents: Some(contents),
         }
     }
 }
@@ -349,6 +361,64 @@ impl MockIndexer {
         self.register(title, &dir).await
     }
 
+    /// Register a release whose payload is a corrupt ZIP archive (downloads cleanly over
+    /// BitTorrent, then fails archive extraction during import).
+    pub async fn add_corrupt_zip_release(
+        &self,
+        title: &str,
+        folder: &str,
+        zip_name: &str,
+    ) -> MockRelease {
+        let payload_root = self.seed_root.join(sanitize(title));
+        let dir = payload_root.join(folder);
+        std::fs::create_dir_all(&dir).expect("payload folder");
+        // Valid ZIP magic prefix followed by truncated/corrupt bytes.
+        let mut corrupt = b"PK\x03\x04".to_vec();
+        corrupt.extend_from_slice(&filler(99, 2048));
+        std::fs::write(dir.join(zip_name), corrupt).expect("write corrupt zip");
+        self.register(title, &dir).await
+    }
+
+    /// Register a release whose `.torrent` download returns corrupt non-bencode bytes (or 404 if
+    /// `bytes` is `None`), exercising grab failure and fallback to eligible alternatives.
+    pub fn add_broken_torrent_release(
+        &self,
+        title: &str,
+        info_hash: &str,
+        bytes: Option<Vec<u8>>,
+        seeders: u32,
+    ) -> MockRelease {
+        let info_hash = info_hash.to_ascii_lowercase();
+        if let Some(body) = bytes {
+            self.state
+                .torrent_files
+                .lock()
+                .insert(info_hash.clone(), body);
+        }
+        let release = MockRelease {
+            title: title.to_string(),
+            magnet: format!(
+                "magnet:?xt=urn:btih:{info_hash}&dn={}&tr={}/announce",
+                urlencoding::encode(title),
+                self.base_url
+            ),
+            torrent_url: format!("{}/download/{info_hash}", self.base_url),
+            info_hash,
+            size_bytes: 64 * 1024,
+            seeders,
+            leechers: 1,
+            category: 5000,
+            age_days: 0,
+        };
+        self.state.releases.lock().push(release.clone());
+        release
+    }
+
+    /// Remove all currently advertised releases (used to model late availability).
+    pub fn clear_releases(&self) {
+        self.state.releases.lock().clear();
+    }
+
     /// Advertise `magnet:` links rather than `.torrent` URLs, so a test can
     /// exercise the magnet path the app takes for most real indexers.
     pub fn advertise_magnets(&self) {
@@ -409,7 +479,11 @@ fn write_payload_file(root: &Path, file: &PayloadFile, seed: u32) -> usize {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("payload parent dir");
     }
-    std::fs::write(&path, filler(seed.wrapping_add(7), file.size_bytes)).expect("write payload");
+    match &file.contents {
+        Some(contents) => std::fs::write(&path, contents).expect("write payload"),
+        None => std::fs::write(&path, filler(seed.wrapping_add(7), file.size_bytes))
+            .expect("write payload"),
+    }
     file.size_bytes
 }
 

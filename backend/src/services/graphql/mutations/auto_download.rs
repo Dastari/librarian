@@ -243,7 +243,7 @@ impl AutoDownloadMutations {
         match service.search_missing(scope.clone()).await {
             Ok(summary) => {
                 let settings = AutoDownloadSettings::load(db).await;
-                let upcoming = count_upcoming(db, &scope, &settings, chrono::Utc::now())
+                let upcoming = count_upcoming(db, &scope, &settings, service.clock().now())
                     .await
                     .unwrap_or(0);
                 Ok(SearchMissingPayload::from_summary(

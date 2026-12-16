@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use async_graphql::{Context, Object, Result, SimpleObject};
 
 use crate::db::Database;
-use crate::graphql::entities::{UpdateUsenetServerInput, UsenetServer};
+use crate::graphql::entities::{
+    UpdateUsenetDownloadInput, UpdateUsenetServerInput, UsenetDownload, UsenetServer,
+};
 use crate::services::ServicesManager;
 use crate::services::graphql::auth::AuthExt;
 use crate::services::usenet::{nntp, worker};
@@ -25,11 +27,95 @@ pub struct UsenetServerTestResult {
     pub elapsed_ms: i64,
 }
 
+#[derive(SimpleObject, Clone, Debug)]
+#[graphql(name = "CancelUsenetDownloadResult", rename_fields = "camelCase")]
+pub struct CancelUsenetDownloadResult {
+    pub success: bool,
+    pub error: Option<String>,
+    pub blocklisted: bool,
+}
+
 #[derive(Default)]
 pub struct UsenetMutations;
 
 #[Object]
 impl UsenetMutations {
+    /// Cancel an active or queued Usenet download, stopping its worker without importing, cleaning
+    /// its staging folder, and optionally blocklisting the release so it is not picked again.
+    #[graphql(name = "cancelUsenetDownload")]
+    async fn cancel_usenet_download(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(name = "id")] id: String,
+        #[graphql(name = "blocklist")] blocklist: Option<bool>,
+    ) -> Result<CancelUsenetDownloadResult> {
+        let auth = ctx.require_auth()?;
+        let db = ctx.data::<Database>()?;
+        let Some(row) = UsenetDownload::get(db.pool(), &id).await? else {
+            return Ok(CancelUsenetDownloadResult {
+                success: false,
+                error: Some("Usenet download not found".to_string()),
+                blocklisted: false,
+            });
+        };
+        if !auth.is_admin() && row.user_id != auth.user_id {
+            return Ok(CancelUsenetDownloadResult {
+                success: false,
+                error: Some("Usenet download not found".to_string()),
+                blocklisted: false,
+            });
+        }
+        if row.state == worker::STATE_COMPLETED {
+            return Ok(CancelUsenetDownloadResult {
+                success: false,
+                error: Some("Completed Usenet download cannot be cancelled".to_string()),
+                blocklisted: false,
+            });
+        }
+        // Signal any running worker pass first so in-flight fetches stop immediately.
+        worker::cancel_active_job(&row.id);
+        UsenetDownload::update_by_id(
+            db,
+            &row.id,
+            UpdateUsenetDownloadInput {
+                state: Some(worker::STATE_CANCELLED.to_string()),
+                download_speed: Some(Some(0)),
+                eta_seconds: Some(None),
+                error_message: Some(Some("Cancelled by user".to_string())),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+        let blocklist_requested = blocklist.unwrap_or(false);
+        let mut blocklisted = false;
+        if blocklist_requested && row.source_guid.is_some() {
+            worker::blocklist_failed_release(db, &row, "cancelled by user").await;
+            blocklisted = true;
+        }
+
+        // Wait for any active worker step on this row to unwind before removing its job folder.
+        let lock = worker::job_lock(&row.id);
+        let _guard = lock.lock().await;
+        if let Ok(dir) = worker::job_dir(row.download_path.as_deref()) {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+        }
+
+        tracing::info!(
+            download_id = %row.id,
+            name = %row.nzb_name,
+            blocklisted,
+            "Usenet download '{}' cancelled by user",
+            row.nzb_name
+        );
+
+        Ok(CancelUsenetDownloadResult {
+            success: true,
+            error: None,
+            blocklisted,
+        })
+    }
+
     /// Connect to one news server, sign in and make one request. Administrators only.
     #[graphql(name = "testUsenetServer")]
     async fn test_usenet_server(

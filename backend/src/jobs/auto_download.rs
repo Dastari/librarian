@@ -70,6 +70,7 @@ use crate::services::torrent::inspect;
 use crate::services::torrent::judge::{self, ContentsVerdict, WantedItems};
 use crate::services::torrent::partial::WantedFiles;
 
+use super::auto_recovery::{PersistedSearchBudget, RetryStateMap, is_permanent_grab_error};
 use super::auto_schedule::{
     Expectation, SearchState, Timing, backoff_at, backoff_elapsed, classify_episode,
     classify_release, grab_budget, home_release_instant, movie_timing, next_search_at,
@@ -77,6 +78,7 @@ use super::auto_schedule::{
 };
 use super::auto_settings::AutoDownloadSettings;
 use super::auto_trail::{GrabRecord, Trail, Trigger};
+use tokio_util::sync::CancellationToken;
 
 /// App setting holding the per-target "last searched at" map (JSON object of
 /// `target key -> RFC3339 timestamp`).
@@ -163,6 +165,9 @@ pub struct WantedCandidate {
 pub struct HuntScope {
     pub library_id: Option<String>,
     pub show_id: Option<String>,
+    /// Optional single episode to re-hunt (used by targeted retries so one failed episode does
+    /// not re-search unrelated episodes of the same show).
+    pub episode_id: Option<String>,
     pub season: Option<i32>,
     pub movie_id: Option<String>,
     pub album_id: Option<String>,
@@ -189,6 +194,7 @@ impl HuntScope {
     /// Whether the scope names at least one concrete item.
     pub fn has_target(&self) -> bool {
         self.show_id.is_some()
+            || self.episode_id.is_some()
             || self.movie_id.is_some()
             || self.album_id.is_some()
             || self.artist_id.is_some()
@@ -197,7 +203,8 @@ impl HuntScope {
     }
 
     fn wants_shows(&self) -> bool {
-        self.show_id.is_some() || !self.names_other_kind(self.show_id.is_some())
+        let named = self.show_id.is_some() || self.episode_id.is_some();
+        named || !self.names_other_kind(named)
     }
 
     fn wants_movies(&self) -> bool {
@@ -217,6 +224,7 @@ impl HuntScope {
     /// which case this kind must be skipped entirely.
     fn names_other_kind(&self, this_kind_named: bool) -> bool {
         let any_named = self.show_id.is_some()
+            || self.episode_id.is_some()
             || self.movie_id.is_some()
             || self.album_id.is_some()
             || self.artist_id.is_some()
@@ -322,7 +330,11 @@ pub struct Blocklist {
 impl Blocklist {
     /// Load every entry that has not expired.
     pub async fn load(db: &Database) -> Result<Self> {
-        let now = Utc::now();
+        Self::load_at(db, Utc::now()).await
+    }
+
+    /// Load every entry that has not expired as of `now`.
+    pub async fn load_at(db: &Database, now: DateTime<Utc>) -> Result<Self> {
         let rows = ReleaseBlocklist::query(db.pool())
             .filter(ReleaseBlocklistWhereInput::default())
             .fetch_all()
@@ -354,8 +366,21 @@ impl Blocklist {
         self.info_hashes.insert(info_hash.to_ascii_lowercase());
     }
 
+    pub(crate) fn block_release(&mut self, info_hash: Option<&str>, guid: Option<&str>) {
+        if let Some(hash) = info_hash {
+            self.info_hashes.insert(hash.to_ascii_lowercase());
+        }
+        if let Some(guid) = guid {
+            self.guids.insert(guid.to_ascii_lowercase());
+        }
+    }
+
     pub fn blocks_info_hash(&self, info_hash: &str) -> bool {
         self.info_hashes.contains(&info_hash.to_ascii_lowercase())
+    }
+
+    pub fn blocks_guid(&self, guid: &str) -> bool {
+        self.guids.contains(&guid.to_ascii_lowercase())
     }
 
     pub fn blocks(&self, release: &SourceRelease) -> bool {
@@ -418,7 +443,18 @@ pub(crate) async fn save_time_map(
     description: &str,
     state: &SearchState,
 ) -> Result<()> {
-    let cutoff = Utc::now() - chrono::Duration::days(SEARCH_STATE_RETENTION_DAYS);
+    save_time_map_at(db, key, description, state, Utc::now()).await
+}
+
+/// [`save_time_map`] pruned relative to `now`.
+pub(crate) async fn save_time_map_at(
+    db: &Database,
+    key: &str,
+    description: &str,
+    state: &SearchState,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let cutoff = now - chrono::Duration::days(SEARCH_STATE_RETENTION_DAYS);
     let pruned: SearchState = state
         .iter()
         .filter(|(_, timestamp)| {
@@ -464,14 +500,33 @@ pub(crate) async fn load_search_state(db: &Database) -> SearchState {
     load_time_map(db, SEARCH_STATE_SETTING).await
 }
 
-pub(crate) async fn save_search_state(db: &Database, state: &SearchState) -> Result<()> {
-    save_time_map(
+pub(crate) async fn save_search_state_at(
+    db: &Database,
+    state: &SearchState,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    save_time_map_at(
         db,
         SEARCH_STATE_SETTING,
         "Auto-download hunt: last search time per wanted target",
         state,
+        now,
     )
     .await
+}
+
+/// Clear a target's stored search backoff after a download fails so a subsequent retry is not
+/// delayed behind the previous attempt's backoff window.
+pub(crate) async fn clear_search_backoff_at(
+    db: &Database,
+    key: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let mut state = load_search_state(db).await;
+    if state.remove(key).is_some() {
+        save_search_state_at(db, &state, now).await?;
+    }
+    Ok(())
 }
 
 // ===========================================================================
@@ -509,14 +564,99 @@ async fn has_unresolved_torrent(
         .filter(usenet)
         .fetch_all()
         .await?;
-    Ok(downloads.iter().any(usenet_unresolved))
+    Ok(downloads
+        .iter()
+        .any(|download| usenet_unresolved(download, blocklist)))
 }
 
-/// Whether a Usenet download still stands for its target: it has not failed (a failed one's
-/// release is blocklisted by the worker, so the re-hunt picks another).
-fn usenet_unresolved(download: &crate::graphql::entities::UsenetDownload) -> bool {
+/// Whether a Usenet download still stands for its target: it has not failed, was not cancelled,
+/// and its release is not blocklisted.
+fn usenet_unresolved(
+    download: &crate::graphql::entities::UsenetDownload,
+    blocklist: &Blocklist,
+) -> bool {
     download.state != crate::services::usenet::worker::STATE_FAILED
+        && download.state != crate::services::usenet::worker::STATE_CANCELLED
         && download.post_process_status.as_deref() != Some("failed")
+        && !download
+            .source_guid
+            .as_deref()
+            .is_some_and(|guid| blocklist.blocks_guid(guid))
+}
+
+/// Guard before grabbing: returns true if an unresolved Torrent or UsenetDownload already exists
+/// for `linkage` (preventing duplicate active jobs across protocols and restarts).
+async fn has_active_job_for_linkage(
+    db: &Database,
+    linkage: &CandidateLinkage,
+    blocklist: &Blocklist,
+) -> Result<bool> {
+    if let Some(episode_id) = &linkage.episode_id {
+        if has_unresolved_torrent(
+            db,
+            TorrentWhereInput {
+                episode_id: Some(string_eq(episode_id)),
+                ..Default::default()
+            },
+            blocklist,
+        )
+        .await?
+        {
+            return Ok(true);
+        }
+    }
+    if let (Some(show_id), Some(season)) = (&linkage.show_id, linkage.season) {
+        if has_unresolved_torrent(
+            db,
+            TorrentWhereInput {
+                show_id: Some(string_eq(show_id)),
+                season: Some(IntFilter {
+                    eq: Some(season),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            blocklist,
+        )
+        .await?
+        {
+            return Ok(true);
+        }
+    }
+    if let Some(movie_id) = &linkage.movie_id {
+        return has_unresolved_torrent(
+            db,
+            TorrentWhereInput {
+                movie_id: Some(string_eq(movie_id)),
+                ..Default::default()
+            },
+            blocklist,
+        )
+        .await;
+    }
+    if let Some(track_id) = &linkage.track_id {
+        return has_unresolved_torrent(
+            db,
+            TorrentWhereInput {
+                track_id: Some(string_eq(track_id)),
+                ..Default::default()
+            },
+            blocklist,
+        )
+        .await;
+    }
+    if let Some(audiobook_id) = &linkage.audiobook_id {
+        return has_unresolved_torrent(
+            db,
+            TorrentWhereInput {
+                audiobook_id: Some(string_eq(audiobook_id)),
+                ..Default::default()
+            },
+            blocklist,
+        )
+        .await;
+    }
+    Ok(false)
 }
 
 /// Timing of an item with a single release date (movies, albums, audiobooks): searchable from
@@ -759,6 +899,9 @@ async fn discover_episode_candidates(
         if let Some(season) = scope.season {
             targets.retain(|episode| episode.season == season);
         }
+        if let Some(episode_id) = &scope.episode_id {
+            targets.retain(|episode| episode.id == *episode_id);
+        }
         if targets.is_empty() {
             continue;
         }
@@ -839,11 +982,13 @@ async fn discover_episode_candidates(
                 ));
             }
 
-            if should_hunt_season_pack(
-                season_targets.len(),
-                aired_in_season,
-                quality_profile.allow_season_packs,
-            ) {
+            if scope.episode_id.is_none()
+                && should_hunt_season_pack(
+                    season_targets.len(),
+                    aired_in_season,
+                    quality_profile.allow_season_packs,
+                )
+            {
                 out.push(season_pack_candidate(
                     &show,
                     season,
@@ -1303,6 +1448,10 @@ pub async fn count_upcoming(
                         && !is_ignored(episode.ignored)
                         && (mode == AutoDownloadMode::All || episode.wanted)
                         && scope.season.is_none_or(|season| episode.season == season)
+                        && scope
+                            .episode_id
+                            .as_deref()
+                            .is_none_or(|id| episode.id == id)
                         && not_yet(classify_episode(
                             episode.air_date.as_deref(),
                             episode.air_stamp.as_deref(),
@@ -1647,9 +1796,28 @@ struct HuntContext {
     only_missing_files: bool,
     /// Whether at least one enabled news server can download NZB releases.
     usenet_ready: bool,
+    /// Maximum automatic failure retries per target before stopping.
+    max_retries_per_target: u32,
+    /// Effective UTC clock for this pass.
+    now: DateTime<Utc>,
+    /// Persisted per-target failure reasons and bounded retry attempts.
+    retry_state: RetryStateMap,
+    retry_dirty: bool,
+    /// Persisted clock-aware hourly search budget.
+    search_budget: PersistedSearchBudget,
+    /// Optional cancellation signal (e.g. shutdown or cancelled pass).
+    cancel: Option<CancellationToken>,
     /// Search keys not searched after all (the hourly budget was used up): their backoff is not
     /// spent, so they are tried again on the next tick.
     unsearched: Vec<String>,
+}
+
+impl HuntContext {
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
 }
 
 /// What searching the sources for one candidate turned up.
@@ -2052,29 +2220,37 @@ pub fn contents_wanted(candidate: &WantedCandidate) -> Option<WantedItems> {
     })
 }
 
-/// Of the best few ranked releases, the one whose files hold the most of what is missing; one
-/// whose files are another title's or hold none of it is turned down. A release that could not be
-/// read is taken by its name only if none could be. With "only the missing files" on, the files
-/// to download come with it. `Err` says why every one was turned down.
-async fn choose_by_contents(
+/// Maximum distinct releases attempted for one target inside a single hunt pass.
+const MAX_GRAB_ATTEMPTS_PER_PASS: usize = 3;
+
+/// Order eligible releases to attempt for `candidate`.
+///
+/// For season packs, inspects up to [`INSPECT_PER_TARGET`] releases and ranks verified packs
+/// before unread packs (e.g. NZBs or uninspectable packs); returns `Err` when every inspected
+/// pack was turned down by its files. For single-item targets, returns every ranked release so an
+/// unavailable or corrupt top release can fall through to eligible alternatives.
+async fn choose_candidates_by_contents(
     ctx: &HuntContext,
     candidate: &WantedCandidate,
     ranked: Vec<scoring::ScoredRelease>,
-) -> Result<(scoring::ScoredRelease, Option<WantedFiles>), String> {
+) -> Result<Vec<(scoring::ScoredRelease, Option<WantedFiles>)>, String> {
     let Some(items) = contents_wanted(candidate) else {
-        return ranked
-            .into_iter()
-            .next()
-            .map(|best| (best, None))
-            .ok_or_else(|| "nothing usable".to_string());
+        let out: Vec<_> = ranked.into_iter().map(|scored| (scored, None)).collect();
+        if out.is_empty() {
+            return Err("nothing usable".to_string());
+        }
+        return Ok(out);
     };
-    let mut checked: Option<(scoring::ScoredRelease, ContentsVerdict)> = None;
-    let mut unread: Option<scoring::ScoredRelease> = None;
+    let mut checked: Vec<(scoring::ScoredRelease, ContentsVerdict)> = Vec::new();
+    let mut unread: Vec<scoring::ScoredRelease> = Vec::new();
     let mut turned_down: Vec<String> = Vec::new();
     for scored in ranked.into_iter().take(INSPECT_PER_TARGET) {
+        if ctx.is_cancelled() {
+            break;
+        }
         // An NZB has no torrent metadata to read: it is taken on its title, like an unread pack.
         if crate::services::usenet::grab::is_usenet_release(&ctx.sources, &scored.release) {
-            unread.get_or_insert(scored);
+            unread.push(scored);
             continue;
         }
         match inspect::inspect_release(
@@ -2098,17 +2274,7 @@ async fn choose_by_contents(
                     turned_down.push(format!("'{}' {why}", scored.release.title));
                     continue;
                 }
-                // More of what is missing wins; between equals, bundled subtitles are the
-                // tiebreak (Q114), never a reason to turn one down.
-                let better = checked.as_ref().is_none_or(|(_, best)| {
-                    verdict.covers.len() > best.covers.len()
-                        || (verdict.covers.len() == best.covers.len()
-                            && !verdict.subtitle_languages.is_empty()
-                            && best.subtitle_languages.is_empty())
-                });
-                if better {
-                    checked = Some((scored, verdict));
-                }
+                checked.push((scored, verdict));
             }
             inspect::Inspection::Unavailable(why) => {
                 tracing::debug!(
@@ -2117,11 +2283,19 @@ async fn choose_by_contents(
                     "Auto-download: could not look into '{}': {why}",
                     scored.release.title
                 );
-                unread.get_or_insert(scored);
+                unread.push(scored);
             }
         }
     }
-    if let Some((scored, verdict)) = checked {
+    // More of what is missing wins; between equals, bundled subtitles are the tiebreak (Q114).
+    checked.sort_by(|(_, a), (_, b)| {
+        b.covers
+            .len()
+            .cmp(&a.covers.len())
+            .then_with(|| (!b.subtitle_languages.is_empty()).cmp(&!a.subtitle_languages.is_empty()))
+    });
+    let mut choices: Vec<(scoring::ScoredRelease, Option<WantedFiles>)> = Vec::new();
+    for (scored, verdict) in checked {
         if let Some(note) = &verdict.note {
             info!(
                 candidate = %candidate.label,
@@ -2132,10 +2306,13 @@ async fn choose_by_contents(
         }
         let files = (ctx.only_missing_files && !verdict.files.is_empty())
             .then(|| WantedFiles::exactly(verdict.files));
-        return Ok((scored, files));
+        choices.push((scored, files));
     }
-    if let Some(scored) = unread {
-        return Ok((scored, None));
+    for scored in unread {
+        choices.push((scored, None));
+    }
+    if !choices.is_empty() {
+        return Ok(choices);
     }
     Err(format!(
         "{} release(s) turned down by their files: {}",
@@ -2144,49 +2321,120 @@ async fn choose_by_contents(
     ))
 }
 
-/// The releases to choose from for a candidate. The air-time pass (Q113) tries the owner's feed
-/// catalogue first and asks the indexers only when it holds nothing acceptable, and only inside the
-/// hourly search budget (`None` when that is used up). Every other trigger searches as before.
+/// Record a permanently broken release on `ReleaseBlocklist` (idempotently) and in memory so
+/// neither this pass nor a pass after restart tries it again.
+async fn blocklist_broken_grab(
+    ctx: &mut HuntContext,
+    candidate: &WantedCandidate,
+    release: &SourceRelease,
+    reason: &str,
+) {
+    let info_hash = release
+        .info_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string);
+    let guid = crate::services::usenet::grab::storable_guid(&release.guid);
+    if info_hash.is_none() && guid.is_none() {
+        return;
+    }
+    if ctx.blocklist.blocks(release) {
+        return;
+    }
+    ctx.blocklist
+        .block_release(info_hash.as_deref(), guid.as_deref());
+    let result = ReleaseBlocklist::insert(
+        &ctx.env.db,
+        crate::graphql::entities::CreateReleaseBlocklistInput {
+            info_hash,
+            guid,
+            title: release.title.clone(),
+            source_id: release.source_id.clone(),
+            reason: format!(
+                "grab_failed: {}",
+                crate::services::redact::redact_text(reason)
+            ),
+            show_id: candidate.linkage.show_id.clone(),
+            movie_id: candidate.linkage.movie_id.clone(),
+            album_id: candidate.linkage.album_id.clone(),
+            audiobook_id: candidate.linkage.audiobook_id.clone(),
+            expires_at: None,
+        },
+    )
+    .await;
+    if let Err(error) = result {
+        warn!(
+            candidate = %candidate.label,
+            release = %release.title,
+            error = %error,
+            "Auto-download: could not persist blocklist row for failed grab"
+        );
+    }
+}
+
+/// The releases to choose from for a candidate.
+///
+/// The air-time pass (Q113) tries the owner's feed catalogue first and asks the indexers only when
+/// it holds nothing acceptable. Every automatic pass (`Sweep`, `AirTime`, `Retry`) respects the
+/// persisted clock-aware hourly search budget (`None` when exhausted); a manual search requested
+/// by a person is exempt.
 async fn collect_for_trigger(
-    ctx: &HuntContext,
+    ctx: &mut HuntContext,
     candidate: &WantedCandidate,
     quality_profile: &QualityProfile,
 ) -> Option<Collected> {
-    if ctx.trigger != Trigger::AirTime {
+    let requests = candidate.queries.len().max(1) as u32;
+    if ctx.trigger == Trigger::Manual {
         return Some(collect_releases(ctx, candidate).await);
     }
-    let mut collected =
-        super::recommend::catalogue_for_candidate(&ctx.env.db, candidate, &ctx.blocklist).await;
-    // Feeds list everything: a title must say which episode or year it is.
-    if !collected.releases.is_empty()
-        && rank_for_candidate(candidate, &collected, quality_profile, true).is_ok()
-    {
-        tracing::debug!(
-            candidate = %candidate.label,
-            "Auto-download: the feed catalogue already lists a release for {}; no search needed",
-            candidate.label
-        );
+    if ctx.trigger == Trigger::AirTime {
+        let mut collected =
+            super::recommend::catalogue_for_candidate(&ctx.env.db, candidate, &ctx.blocklist).await;
+        // Feeds list everything: a title must say which episode or year it is.
+        if !collected.releases.is_empty()
+            && rank_for_candidate(candidate, &collected, quality_profile, true).is_ok()
+        {
+            tracing::debug!(
+                candidate = %candidate.label,
+                "Auto-download: the feed catalogue already lists a release for {}; no search needed",
+                candidate.label
+            );
+            return Some(collected);
+        }
+        if !ctx
+            .search_budget
+            .try_take(requests, ctx.fetches_per_hour, ctx.now)
+        {
+            return None;
+        }
+        super::recommend::merge_collected(&mut collected, collect_releases(ctx, candidate).await);
         return Some(collected);
     }
-    let requests = candidate.queries.len().max(1) as u32;
-    if !super::recommend::take_search_budget(requests, ctx.fetches_per_hour) {
+    if !ctx
+        .search_budget
+        .try_take(requests, ctx.fetches_per_hour, ctx.now)
+    {
         return None;
     }
-    super::recommend::merge_collected(&mut collected, collect_releases(ctx, candidate).await);
-    Some(collected)
+    Some(collect_releases(ctx, candidate).await)
 }
 
-/// Search for and grab the best release for one candidate.
-/// Returns `Ok(true)` when a release was grabbed.
+/// Search for and grab the best release for one candidate, retrying eligible ranked alternatives
+/// if the top release fails to grab. Returns `Ok(true)` when a release was grabbed.
 async fn try_candidate(
     ctx: &mut HuntContext,
     candidate: &WantedCandidate,
     summary: &mut AutoDownloadRunSummary,
     next_search: Option<DateTime<Utc>>,
 ) -> Result<bool> {
+    if ctx.is_cancelled() {
+        ctx.unsearched.push(candidate.search_key.clone());
+        return Ok(false);
+    }
     let quality_profile = resolve_candidate_profile(ctx, candidate).await;
     let Some(collected) = collect_for_trigger(ctx, candidate, &quality_profile).await else {
-        // Out of the hourly budget: not searched, so it is searched again on the next tick.
+        // Out of the hourly budget: not searched, so it is searched again once the budget frees up.
         ctx.unsearched.push(candidate.search_key.clone());
         summary.budget_skipped += 1;
         tracing::debug!(
@@ -2221,13 +2469,14 @@ async fn try_candidate(
                 candidate.label
             );
             ctx.trail
-                .waiting(
+                .waiting_at(
                     &candidate.library_id,
                     &candidate.label,
                     &why,
                     next_search,
                     &ctx.trigger,
-                    opens_notification(candidate, &ctx.trigger, Utc::now()),
+                    opens_notification(candidate, &ctx.trigger, ctx.now),
+                    ctx.now,
                 )
                 .await;
             return Ok(false);
@@ -2236,8 +2485,8 @@ async fn try_candidate(
 
     // A pack is looked into before it is grabbed: its files must be the show's and hold what is
     // missing (Q100).
-    let (best, wanted_files) = match choose_by_contents(ctx, candidate, ranked).await {
-        Ok(choice) => choice,
+    let choices = match choose_candidates_by_contents(ctx, candidate, ranked).await {
+        Ok(choices) => choices,
         Err(why) => {
             summary.filtered += 1;
             summary.note_reason(&candidate.label, &why);
@@ -2248,136 +2497,225 @@ async fn try_candidate(
                 candidate.label
             );
             ctx.trail
-                .waiting(
+                .waiting_at(
                     &candidate.library_id,
                     &candidate.label,
                     &why,
                     next_search,
                     &ctx.trigger,
-                    opens_notification(candidate, &ctx.trigger, Utc::now()),
+                    opens_notification(candidate, &ctx.trigger, ctx.now),
+                    ctx.now,
                 )
                 .await;
             return Ok(false);
         }
     };
-    let release = best.release;
-    if release.magnet_uri.is_none() && release.link.is_none() {
-        warn!(
-            candidate = %candidate.label,
-            release = %release.title,
-            "Auto-download: best release had neither a magnet URI nor a download link; skipping"
-        );
-        summary.filtered += 1;
-        summary.note_reason(
-            &candidate.label,
-            &format!("'{}' has no magnet or download link", release.title),
-        );
-        ctx.trail
-            .waiting(
-                &candidate.library_id,
-                &candidate.label,
-                &format!("'{}' has no magnet or download link", release.title),
-                next_search,
-                &ctx.trigger,
-                true,
-            )
-            .await;
-        return Ok(false);
-    }
 
-    // The download folder's disk is critically low and this would not fit (Q146): wait, without
-    // counting it as a failed grab.
-    if let Some(reason) = super::storage_capacity::download_refusal(&ctx.env.db, release.size).await
-    {
-        summary.storage_refused += 1;
-        summary.note_reason(&candidate.label, &reason);
-        info!(
+    // Guard against duplicate active grabs across protocols (torrent + Usenet) before queueing.
+    if has_active_job_for_linkage(&ctx.env.db, &candidate.linkage, &ctx.blocklist).await? {
+        summary.already_queued += 1;
+        tracing::debug!(
             candidate = %candidate.label,
-            release = %release.title,
-            "Auto-download: not grabbing '{}' for {}: {reason}",
-            release.title,
+            "Auto-download: skipping grab for {}, an active download already exists",
             candidate.label
         );
-        ctx.trail
-            .waiting(
-                &candidate.library_id,
-                &candidate.label,
-                &reason,
-                next_search,
-                &ctx.trigger,
-                true,
-            )
-            .await;
         return Ok(false);
     }
 
-    match grab_release_with(&ctx.env, candidate, &release, None, wanted_files).await {
-        Ok(Some(grabbed)) => {
-            summary.grabbed += 1;
-            ctx.budget = ctx.budget.saturating_sub(1);
+    let is_automatic = ctx.trigger != Trigger::Manual;
+    let max_attempts = if is_automatic {
+        let remaining = ctx
+            .retry_state
+            .remaining_attempts(&candidate.search_key, ctx.max_retries_per_target)
+            as usize;
+        remaining.clamp(1, MAX_GRAB_ATTEMPTS_PER_PASS)
+    } else {
+        MAX_GRAB_ATTEMPTS_PER_PASS
+    };
+
+    let mut grab_attempts = 0usize;
+    let mut had_storage_refusal = false;
+    let mut had_missing_link = false;
+
+    for (best, wanted_files) in choices {
+        if ctx.is_cancelled() {
+            break;
+        }
+        let release = best.release;
+        if ctx.blocklist.blocks(&release) {
+            continue;
+        }
+        if release.magnet_uri.is_none() && release.link.is_none() {
+            had_missing_link = true;
+            warn!(
+                candidate = %candidate.label,
+                release = %release.title,
+                "Auto-download: candidate release had neither a magnet URI nor a download link; trying next alternative"
+            );
+            summary.note_reason(
+                &candidate.label,
+                &format!("'{}' has no magnet or download link", release.title),
+            );
+            continue;
+        }
+
+        // The download folder's disk is critically low and this would not fit (Q146): try a
+        // smaller alternative without counting it as a failed release.
+        if let Some(reason) =
+            super::storage_capacity::download_refusal(&ctx.env.db, release.size).await
+        {
+            had_storage_refusal = true;
+            summary.note_reason(&candidate.label, &reason);
             info!(
                 candidate = %candidate.label,
-                trigger = ctx.trigger.tag(),
-                torrent = %grabbed.torrent_name,
                 release = %release.title,
-                source = release.source_name.as_deref().unwrap_or("unknown"),
-                seeders = release.seeders.unwrap_or(0),
-                profile = %quality_profile.name,
-                "Auto-download: grabbed release '{}' for {}",
+                "Auto-download: not grabbing '{}' for {}: {reason}",
                 release.title,
                 candidate.label
             );
-            ctx.trail
-                .grabbed(&GrabRecord {
-                    library_id: &candidate.library_id,
-                    label: &candidate.label,
-                    release: &release.title,
-                    source: release.source_name.as_deref(),
-                    profile: &quality_profile.name,
-                    trigger: &ctx.trigger,
-                    torrent_id: grabbed.torrent_id.as_deref(),
-                })
-                .await;
-            Ok(true)
+            continue;
         }
-        Ok(None) => {
-            summary.already_queued += 1;
+
+        if grab_attempts >= max_attempts {
+            break;
+        }
+        grab_attempts += 1;
+
+        match grab_release_with(&ctx.env, candidate, &release, None, wanted_files).await {
+            Ok(Some(grabbed)) => {
+                if ctx.retry_state.clear(&candidate.search_key) {
+                    ctx.retry_dirty = true;
+                }
+                summary.grabbed += 1;
+                ctx.budget = ctx.budget.saturating_sub(1);
+                info!(
+                    candidate = %candidate.label,
+                    trigger = ctx.trigger.tag(),
+                    torrent = %grabbed.torrent_name,
+                    release = %release.title,
+                    source = release.source_name.as_deref().unwrap_or("unknown"),
+                    seeders = release.seeders.unwrap_or(0),
+                    profile = %quality_profile.name,
+                    "Auto-download: grabbed release '{}' for {}",
+                    release.title,
+                    candidate.label
+                );
+                ctx.trail
+                    .grabbed(&GrabRecord {
+                        library_id: &candidate.library_id,
+                        label: &candidate.label,
+                        release: &release.title,
+                        source: release.source_name.as_deref(),
+                        profile: &quality_profile.name,
+                        trigger: &ctx.trigger,
+                        torrent_id: grabbed.torrent_id.as_deref(),
+                    })
+                    .await;
+                return Ok(true);
+            }
+            Ok(None) => {
+                summary.already_queued += 1;
+                ctx.trail
+                    .waiting_at(
+                        &candidate.library_id,
+                        &candidate.label,
+                        &format!("'{}' is already in the download client", release.title),
+                        next_search,
+                        &ctx.trigger,
+                        true,
+                        ctx.now,
+                    )
+                    .await;
+                return Ok(false);
+            }
+            Err(error) => {
+                let error_text = error.to_string();
+                warn!(
+                    error = %error_text,
+                    candidate = %candidate.label,
+                    release = %release.title,
+                    attempt = grab_attempts,
+                    "Auto-download: grab of '{}' for {} failed",
+                    release.title,
+                    candidate.label
+                );
+                summary.failed += 1;
+                summary
+                    .errors
+                    .push(format!("{}: {}", candidate.label, error_text));
+                if is_permanent_grab_error(&error_text) {
+                    blocklist_broken_grab(ctx, candidate, &release, &error_text).await;
+                }
+                let updated = ctx
+                    .retry_state
+                    .record_failure(
+                        &candidate.search_key,
+                        Some(&release.title),
+                        &error_text,
+                        ctx.max_retries_per_target,
+                        ctx.now,
+                    )
+                    .clone();
+                ctx.retry_dirty = true;
+                if is_automatic && updated.exhausted {
+                    ctx.trail
+                        .retries_exhausted(
+                            &candidate.library_id,
+                            &candidate.label,
+                            updated.attempts,
+                            ctx.max_retries_per_target,
+                            &updated.last_reason,
+                        )
+                        .await;
+                    break;
+                }
+                ctx.trail
+                    .grab_failed(
+                        &candidate.library_id,
+                        &candidate.label,
+                        &release.title,
+                        &error_text,
+                    )
+                    .await;
+            }
+        }
+    }
+
+    if grab_attempts == 0 {
+        if had_storage_refusal {
+            summary.storage_refused += 1;
+            let why = summary
+                .reasons
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "insufficient download disk space".to_string());
             ctx.trail
-                .waiting(
+                .waiting_at(
                     &candidate.library_id,
                     &candidate.label,
-                    &format!("'{}' is already in the download client", release.title),
+                    &why,
                     next_search,
                     &ctx.trigger,
                     true,
+                    ctx.now,
                 )
                 .await;
-            Ok(false)
-        }
-        Err(error) => {
-            warn!(
-                error = %error,
-                candidate = %candidate.label,
-                release = %release.title,
-                "Auto-download: grab of '{}' for {} failed",
-                release.title,
-                candidate.label
-            );
-            summary.failed += 1;
-            summary
-                .errors
-                .push(format!("{}: {}", candidate.label, error));
+        } else if had_missing_link {
+            summary.filtered += 1;
             ctx.trail
-                .grab_failed(
+                .waiting_at(
                     &candidate.library_id,
                     &candidate.label,
-                    &release.title,
-                    &error.to_string(),
+                    "no candidate release had a magnet or download link",
+                    next_search,
+                    &ctx.trigger,
+                    true,
+                    ctx.now,
                 )
                 .await;
-            Ok(false)
         }
     }
+    Ok(false)
 }
 
 /// The candidates the air-time pass looks at: targets still on the quick-retry schedule. A season
@@ -2417,6 +2755,21 @@ pub async fn run_pass(
     trigger: Trigger,
     fresh_only: bool,
 ) -> Result<AutoDownloadRunSummary> {
+    run_pass_at(manager, scope, trigger, fresh_only, Utc::now(), None).await
+}
+
+/// [`run_pass`] at a caller-supplied UTC timestamp `now` and optional cancellation token.
+pub async fn run_pass_at(
+    manager: &Arc<ServicesManager>,
+    scope: &HuntScope,
+    trigger: Trigger,
+    fresh_only: bool,
+    now: DateTime<Utc>,
+    cancel: Option<&CancellationToken>,
+) -> Result<AutoDownloadRunSummary> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Ok(AutoDownloadRunSummary::default());
+    }
     let db_service = manager
         .get_database()
         .await
@@ -2439,14 +2792,16 @@ pub async fn run_pass(
 
     // One search-and-grab at a time, so two passes cannot both pick a release for one episode.
     let _hunting = hunt_lock().await;
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Ok(AutoDownloadRunSummary::default());
+    }
 
     let settings = AutoDownloadSettings::load(&db).await;
-    let blocklist = Blocklist::load(&db).await.unwrap_or_else(|error| {
+    let blocklist = Blocklist::load_at(&db, now).await.unwrap_or_else(|error| {
         warn!(error = %error, "Auto-download: failed to load the release blocklist; continuing without it");
         Blocklist::default()
     });
 
-    let now = Utc::now();
     let mut candidates = discover_candidates(&db, scope, &blocklist, &settings, now).await?;
     if fresh_only {
         candidates = fresh_targets(candidates);
@@ -2483,6 +2838,8 @@ pub async fn run_pass(
     let mut state = load_search_state(&db).await;
     let previous = state.clone();
     let now_iso = now.to_rfc3339();
+    let retry_state = RetryStateMap::load(&db).await;
+    let search_budget = PersistedSearchBudget::load_at(&db, now).await;
 
     info!(
         count = summary.candidates_considered,
@@ -2504,6 +2861,7 @@ pub async fn run_pass(
     .await
     .is_ok();
 
+    let is_manual = trigger == Trigger::Manual;
     let mut ctx = HuntContext {
         env: GrabEnv {
             db: db.clone(),
@@ -2518,6 +2876,12 @@ pub async fn run_pass(
         fetches_per_hour: settings.hourly_search_budget,
         only_missing_files: settings.only_missing_files,
         usenet_ready,
+        max_retries_per_target: settings.max_retries_per_target,
+        now,
+        retry_state,
+        retry_dirty: false,
+        search_budget,
+        cancel: cancel.cloned(),
         unsearched: Vec::new(),
     };
 
@@ -2525,7 +2889,35 @@ pub async fn run_pass(
     let mut capped: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 
     for candidate in candidates {
+        if ctx.is_cancelled() {
+            break;
+        }
         libraries.insert(candidate.library_id.clone());
+
+        if is_manual {
+            if ctx.retry_state.clear(&candidate.search_key) {
+                ctx.retry_dirty = true;
+            }
+        } else if ctx
+            .retry_state
+            .is_exhausted(&candidate.search_key, settings.max_retries_per_target)
+        {
+            if let Some(entry) = ctx.retry_state.get(&candidate.search_key) {
+                summary.note_reason(
+                    &candidate.label,
+                    &format!(
+                        "automatic retries exhausted ({}/{}): {}",
+                        entry.attempts, settings.max_retries_per_target, entry.last_reason
+                    ),
+                );
+            }
+            tracing::debug!(
+                candidate = %candidate.label,
+                "Auto-download: skipping {}, automatic retries are exhausted",
+                candidate.label
+            );
+            continue;
+        }
 
         if ctx.budget == 0 {
             // Not searched, so no backoff is spent: it goes first once a slot is free.
@@ -2571,6 +2963,19 @@ pub async fn run_pass(
         // failed pack search does not burn the per-episode budget, and a pack still inside its
         // backoff does not hold the per-episode searches back.
         for fallback in &candidate.fallbacks {
+            if ctx.is_cancelled() {
+                break;
+            }
+            if is_manual {
+                if ctx.retry_state.clear(&fallback.search_key) {
+                    ctx.retry_dirty = true;
+                }
+            } else if ctx
+                .retry_state
+                .is_exhausted(&fallback.search_key, settings.max_retries_per_target)
+            {
+                continue;
+            }
             if ctx.budget == 0 {
                 summary.capped += 1;
                 *capped.entry(fallback.library_id.clone()).or_default() += 1;
@@ -2616,15 +3021,23 @@ pub async fn run_pass(
         }
     }
 
-    // Not searched after all (out of budget): restore "due" so the next tick tries again.
+    // Not searched after all (out of budget or cancelled): restore "due" so the next tick tries again.
     for key in &ctx.unsearched {
         match previous.get(key) {
             Some(at) => state.insert(key.clone(), at.clone()),
             None => state.remove(key),
         };
     }
-    if let Err(error) = save_search_state(&db, &state).await {
+    if let Err(error) = save_search_state_at(&db, &state, now).await {
         warn!(error = %error, "Auto-download: failed to persist search backoff state");
+    }
+    if ctx.retry_dirty
+        && let Err(error) = ctx.retry_state.save_at(&db, now).await
+    {
+        warn!(error = %error, "Auto-download: failed to persist retry state");
+    }
+    if let Err(error) = ctx.search_budget.save_if_dirty(&db, now).await {
+        warn!(error = %error, "Auto-download: failed to persist search budget");
     }
 
     Ok(summary)

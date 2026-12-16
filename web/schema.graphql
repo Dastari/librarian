@@ -7342,6 +7342,11 @@ type Mutation {
 	"""
 	createInviteLink(input: CreateInviteLinkInput!): InviteLinkResult!
 	"""
+	Cancel an active or queued Usenet download, stopping its worker without importing, cleaning
+	its staging folder, and optionally blocklisting the release so it is not picked again.
+	"""
+	cancelUsenetDownload(id: String!, blocklist: Boolean): CancelUsenetDownloadResult!
+	"""
 	Connect to one news server, sign in and make one request. Administrators only.
 	"""
 	testUsenetServer(id: String!): UsenetServerTestResult!
@@ -21435,6 +21440,12 @@ type UsenetServerResult {
 	success: Boolean!
 	error: String
 	usenetServer: UsenetServer
+}
+
+type CancelUsenetDownloadResult {
+	success: Boolean!
+	error: String
+	blocklisted: Boolean!
 }
 
 type UsenetServerTestResult {

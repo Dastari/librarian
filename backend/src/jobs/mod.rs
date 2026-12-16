@@ -12,6 +12,7 @@
 //! Pipeline Decision Guide for the design this implements.
 
 pub mod auto_download;
+pub mod auto_recovery;
 pub mod auto_schedule;
 pub mod auto_settings;
 pub mod auto_trail;

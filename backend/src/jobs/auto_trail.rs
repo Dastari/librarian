@@ -313,6 +313,28 @@ impl Trail {
         trigger: &Trigger,
         create: bool,
     ) {
+        self.waiting_at(
+            library_id,
+            label,
+            why,
+            next_search,
+            trigger,
+            create,
+            Utc::now(),
+        )
+        .await;
+    }
+
+    pub async fn waiting_at(
+        &mut self,
+        library_id: &str,
+        label: &str,
+        why: &str,
+        next_search: Option<DateTime<Utc>>,
+        trigger: &Trigger,
+        create: bool,
+        now: DateTime<Utc>,
+    ) {
         let next = next_search
             .map(|next| {
                 format!(
@@ -323,7 +345,7 @@ impl Trail {
             .unwrap_or_default();
         let message = format!(
             "Last searched {} by {}: {why}.{next}",
-            Utc::now().format("%Y-%m-%d %H:%M UTC"),
+            now.format("%Y-%m-%d %H:%M UTC"),
             trigger.describe()
         );
         let title = waiting_title(label);
@@ -427,6 +449,28 @@ impl Trail {
             "ERROR",
             &failed_title(label),
             format!("Could not add '{release}': {error}"),
+            None,
+            true,
+        )
+        .await;
+    }
+
+    /// Automatic retries for a wanted target hit their configured limit.
+    pub async fn retries_exhausted(
+        &mut self,
+        library_id: &str,
+        label: &str,
+        attempts: u32,
+        max_retries: u32,
+        last_reason: &str,
+    ) {
+        self.upsert_open(
+            library_id,
+            "WARNING",
+            &failed_title(label),
+            format!(
+                "Stopped automatic retries for {label} after {attempts}/{max_retries} failed attempt(s): {last_reason}. Search manually when ready to try again."
+            ),
             None,
             true,
         )

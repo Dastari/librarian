@@ -667,3 +667,34 @@ async fn a_restart_during_verification_repairs_without_refetching_completed_file
         release.video
     );
 }
+
+#[tokio::test]
+async fn a_cancelled_download_is_skipped_and_never_imported_or_resumed() {
+    let f = fixture().await;
+    let server = MockNewsServer::start(None, None).await;
+    f.news_server(server.port, None, None).await;
+    let release = release(&server, "Cancel.Show.S01E01", 2).await;
+    let row = f.queue("Cancel.Show.S01E01", &release.nzb).await;
+
+    UsenetDownload::update_by_id(
+        &f.db,
+        &row.id,
+        UpdateUsenetDownloadInput {
+            state: Some(STATE_CANCELLED.into()),
+            error_message: Some(Some("Cancelled by user".into())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(!is_active(STATE_CANCELLED));
+    assert!(f.worker().pending().await.unwrap().is_empty());
+    assert_eq!(
+        f.worker().process(&row.id).await.unwrap(),
+        ProcessOutcome::Skipped
+    );
+    assert_eq!(server.bodies_served(), 0);
+    assert!(f.importer.calls().is_empty());
+    assert_eq!(f.row(&row.id).await.state, STATE_CANCELLED);
+}

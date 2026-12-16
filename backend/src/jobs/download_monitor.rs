@@ -30,14 +30,18 @@ use tracing::{info, warn};
 use crate::db::Database;
 use crate::graphql::entities::{
     CreateReleaseBlocklistInput, ReleaseBlocklist, ReleaseBlocklistWhereInput, Torrent,
-    TorrentWhereInput,
+    TorrentWhereInput, UpdateTorrentInput, UsenetDownload, UsenetDownloadWhereInput,
 };
 use crate::services::ServicesManager;
 use crate::services::manager::{Service, ServiceHealth};
 use crate::services::torrent::system_auth_user;
+use crate::services::usenet::worker as usenet_worker;
 use graphql_orm::graphql::filters::{DateFilter, StringFilter};
 
 use super::auto_download::{self, AutoDownloadRunSummary, HuntScope};
+use super::auto_recovery::{
+    Clock, HandledFailures, MAX_IMPORT_RETRIES, RetryStateMap, target_key_for_linkage,
+};
 use super::auto_settings::{AutoDownloadSettings, SETTING_STATUS};
 use super::auto_trail::Trigger;
 use super::recommend;
@@ -67,6 +71,8 @@ pub struct AutoDownloadServiceConfig {
     pub tick_seconds: u64,
     /// Let the other services finish starting before the first pass.
     pub startup_delay_seconds: u64,
+    /// UTC clock used by the scheduler, retry sweep, and Usenet due checks.
+    pub clock: Clock,
 }
 
 impl Default for AutoDownloadServiceConfig {
@@ -79,6 +85,7 @@ impl Default for AutoDownloadServiceConfig {
             default_retry_window_days: 7,
             tick_seconds: 60,
             startup_delay_seconds: 45,
+            clock: Clock::system(),
         }
     }
 }
@@ -124,11 +131,25 @@ impl AutoDownloadService {
         }
     }
 
+    /// The UTC clock driving this service (system clock in production; controllable in tests).
+    pub fn clock(&self) -> &Clock {
+        &self.config.clock
+    }
+
     /// Run one pass immediately, regardless of the enabled gate: a person asked for it. Used by the
     /// `triggerAutoDownload` GraphQL mutation.
     pub async fn trigger_now(&self, library_id: Option<String>) -> Result<AutoDownloadRunSummary> {
-        let summary = auto_download::run_once(&self.manager, library_id.as_deref()).await?;
-        record_hunt_status(&self.manager, "manual", &summary).await;
+        let now = self.config.clock.now();
+        let summary = auto_download::run_pass_at(
+            &self.manager,
+            &HuntScope::library(library_id),
+            Trigger::Manual,
+            false,
+            now,
+            None,
+        )
+        .await?;
+        record_hunt_status_at(&self.manager, "manual", &summary, now).await;
         Ok(summary)
     }
 
@@ -136,7 +157,50 @@ impl AutoDownloadService {
     /// enabled gate and the per-target search backoff. Used by the
     /// `searchMissing` GraphQL mutation and by the retry sweep's re-hunt.
     pub async fn search_missing(&self, scope: HuntScope) -> Result<AutoDownloadRunSummary> {
-        auto_download::run_scoped(&self.manager, &scope).await
+        auto_download::run_pass_at(
+            &self.manager,
+            &scope,
+            Trigger::Manual,
+            false,
+            self.config.clock.now(),
+            None,
+        )
+        .await
+    }
+
+    /// Run one retry/recovery sweep right now at the service's current clock time.
+    pub async fn run_retry_sweep_now(&self) -> Result<()> {
+        let (retry_after, retry_window) = match self.manager.get_database().await {
+            Some(db_service) => {
+                let db = db_service.pool().clone();
+                (
+                    load_i64_setting(
+                        &db,
+                        SETTING_RETRY_AFTER_MINUTES,
+                        self.config.default_retry_after_minutes,
+                    )
+                    .await,
+                    load_i64_setting(
+                        &db,
+                        SETTING_RETRY_WINDOW_DAYS,
+                        self.config.default_retry_window_days,
+                    )
+                    .await,
+                )
+            }
+            None => (
+                self.config.default_retry_after_minutes,
+                self.config.default_retry_window_days,
+            ),
+        };
+        run_retry_sweep_at(
+            &self.manager,
+            retry_after,
+            retry_window,
+            self.config.clock.now(),
+            None,
+        )
+        .await
     }
 }
 
@@ -176,12 +240,13 @@ impl Service for AutoDownloadService {
 
         let manager_main = self.manager.clone();
         let token_main = cancel_token.clone();
+        let clock_main = self.config.clock.clone();
         let rhythm = Rhythm {
             tick: Duration::from_secs(self.config.tick_seconds),
             startup_delay: Duration::from_secs(self.config.startup_delay_seconds),
         };
         let main_handle = tokio::spawn(async move {
-            scheduler_loop(manager_main, token_main, rhythm).await;
+            scheduler_loop(manager_main, token_main, rhythm, clock_main).await;
         });
 
         let manager_rss = self.manager.clone();
@@ -218,12 +283,14 @@ impl Service for AutoDownloadService {
         // or RSS grab is downloaded too, and picks up unfinished rows after a restart.
         let manager_usenet = self.manager.clone();
         let token_usenet = cancel_token.clone();
+        let clock_usenet = self.config.clock.clone();
         let usenet_handle = tokio::spawn(async move {
-            crate::services::usenet::worker::run_loop(
+            crate::services::usenet::worker::run_loop_with_clock(
                 manager_usenet,
                 token_usenet,
                 rhythm.startup_delay,
                 rhythm.tick,
+                clock_usenet,
             )
             .await;
         });
@@ -233,6 +300,7 @@ impl Service for AutoDownloadService {
         let default_retry_after = self.config.default_retry_after_minutes;
         let default_retry_window = self.config.default_retry_window_days;
         let token_retry = cancel_token.clone();
+        let clock_retry = self.config.clock.clone();
         let retry_handle = tokio::spawn(async move {
             retry_sweep_loop(
                 manager_retry,
@@ -240,6 +308,7 @@ impl Service for AutoDownloadService {
                 default_retry_after,
                 default_retry_window,
                 token_retry,
+                clock_retry,
             )
             .await;
         });
@@ -373,6 +442,15 @@ pub fn merge_status(
 }
 
 async fn write_status(manager: &Arc<ServicesManager>, kind: &str, result: serde_json::Value) {
+    write_status_at(manager, kind, result, Utc::now()).await;
+}
+
+async fn write_status_at(
+    manager: &Arc<ServicesManager>,
+    kind: &str,
+    result: serde_json::Value,
+    at: DateTime<Utc>,
+) {
     let Some(db_service) = manager.get_database().await else {
         return;
     };
@@ -395,7 +473,7 @@ async fn write_status(manager: &Arc<ServicesManager>, kind: &str, result: serde_
     let value = merge_status(
         existing.as_ref().map(|row| row.value.as_str()),
         kind,
-        Utc::now(),
+        at,
         result,
     );
     let outcome = match existing {
@@ -426,12 +504,13 @@ async fn write_status(manager: &Arc<ServicesManager>, kind: &str, result: serde_
     }
 }
 
-async fn record_hunt_status(
+async fn record_hunt_status_at(
     manager: &Arc<ServicesManager>,
     kind: &str,
     summary: &AutoDownloadRunSummary,
+    at: DateTime<Utc>,
 ) {
-    write_status(
+    write_status_at(
         manager,
         kind,
         serde_json::json!({
@@ -442,6 +521,7 @@ async fn record_hunt_status(
             "capped": summary.capped,
             "errors": summary.errors.iter().take(3).collect::<Vec<_>>(),
         }),
+        at,
     )
     .await;
 }
@@ -453,7 +533,12 @@ struct Rhythm {
     startup_delay: Duration,
 }
 
-async fn scheduler_loop(manager: Arc<ServicesManager>, cancel: CancellationToken, rhythm: Rhythm) {
+async fn scheduler_loop(
+    manager: Arc<ServicesManager>,
+    cancel: CancellationToken,
+    rhythm: Rhythm,
+    clock: Clock,
+) {
     tokio::select! {
         _ = cancel.cancelled() => return,
         _ = tokio::time::sleep(rhythm.startup_delay) => {}
@@ -472,16 +557,16 @@ async fn scheduler_loop(manager: Arc<ServicesManager>, cancel: CancellationToken
             last_sweep = None;
             last_air_time = None;
         }
-        let now = Utc::now();
+        let now = clock.now();
         match next_pass(&settings, now, last_sweep, last_air_time) {
             Some(PassKind::Sweep) => {
                 last_sweep = Some(now);
                 last_air_time = Some(now);
-                run_hunt(&manager, "sweep", Trigger::Sweep, false).await;
+                run_hunt(&manager, "sweep", Trigger::Sweep, false, now, &cancel).await;
             }
             Some(PassKind::AirTime) => {
                 last_air_time = Some(now);
-                run_hunt(&manager, "airTime", Trigger::AirTime, true).await;
+                run_hunt(&manager, "airTime", Trigger::AirTime, true, now, &cancel).await;
             }
             None => tracing::debug!("Auto-download: nothing due on this tick"),
         }
@@ -492,8 +577,24 @@ async fn scheduler_loop(manager: Arc<ServicesManager>, cancel: CancellationToken
     }
 }
 
-async fn run_hunt(manager: &Arc<ServicesManager>, kind: &str, trigger: Trigger, fresh_only: bool) {
-    match auto_download::run_pass(manager, &HuntScope::default(), trigger, fresh_only).await {
+async fn run_hunt(
+    manager: &Arc<ServicesManager>,
+    kind: &str,
+    trigger: Trigger,
+    fresh_only: bool,
+    now: DateTime<Utc>,
+    cancel: &CancellationToken,
+) {
+    match auto_download::run_pass_at(
+        manager,
+        &HuntScope::default(),
+        trigger,
+        fresh_only,
+        now,
+        Some(cancel),
+    )
+    .await
+    {
         Ok(summary) => {
             info!(
                 pass = kind,
@@ -509,7 +610,7 @@ async fn run_hunt(manager: &Arc<ServicesManager>, kind: &str, trigger: Trigger, 
                 summary.backoff_skipped,
                 summary.capped
             );
-            record_hunt_status(manager, kind, &summary).await;
+            record_hunt_status_at(manager, kind, &summary, now).await;
         }
         Err(error) => warn!(pass = kind, error = %error, "Auto-download: {kind} pass failed"),
     }
@@ -677,6 +778,9 @@ fn blocklist_reason(
     if torrent.post_process_status.as_deref() == Some("failed") {
         return Some("import_failed");
     }
+    if matches!(torrent.state.as_str(), "error" | "failed") {
+        return Some("download_failed");
+    }
     if is_stalled(torrent, now, stalled_after_hours) {
         return Some("stalled");
     }
@@ -693,13 +797,23 @@ pub(super) fn has_wanted_linkage(torrent: &Torrent) -> bool {
         || torrent.audiobook_id.is_some()
 }
 
-/// The hunt scope to re-search after blocklisting a dead grab. Episode/track
-/// grabs re-hunt their parent show/album, which finds the same missing child
-/// again with the blocked release excluded.
+fn usenet_has_wanted_linkage(download: &UsenetDownload) -> bool {
+    download.episode_id.is_some()
+        || download.movie_id.is_some()
+        || download.track_id.is_some()
+        || download.chapter_id.is_some()
+        || download.show_id.is_some()
+        || download.album_id.is_some()
+        || download.audiobook_id.is_some()
+}
+
+/// The hunt scope to re-search after blocklisting a dead grab. Single-episode grabs scope to that
+/// episode (and its parent show) so unrelated episodes are left untouched.
 fn rehunt_scope(torrent: &Torrent) -> Option<HuntScope> {
     let scope = HuntScope {
         library_id: torrent.library_id.clone(),
         show_id: torrent.show_id.clone(),
+        episode_id: torrent.episode_id.clone(),
         season: torrent.season,
         movie_id: torrent.movie_id.clone(),
         album_id: torrent.album_id.clone(),
@@ -708,6 +822,27 @@ fn rehunt_scope(torrent: &Torrent) -> Option<HuntScope> {
         ..Default::default()
     };
     (scope.show_id.is_some()
+        || scope.episode_id.is_some()
+        || scope.movie_id.is_some()
+        || scope.album_id.is_some()
+        || scope.audiobook_id.is_some())
+    .then_some(scope)
+}
+
+fn usenet_rehunt_scope(download: &UsenetDownload) -> Option<HuntScope> {
+    let scope = HuntScope {
+        library_id: download.library_id.clone(),
+        show_id: download.show_id.clone(),
+        episode_id: download.episode_id.clone(),
+        season: download.season,
+        movie_id: download.movie_id.clone(),
+        album_id: download.album_id.clone(),
+        audiobook_id: download.audiobook_id.clone(),
+        ignore_backoff: true,
+        ..Default::default()
+    };
+    (scope.show_id.is_some()
+        || scope.episode_id.is_some()
         || scope.movie_id.is_some()
         || scope.album_id.is_some()
         || scope.audiobook_id.is_some())
@@ -729,60 +864,124 @@ async fn already_blocklisted(db: &Database, info_hash: &str) -> Result<bool> {
         .is_empty())
 }
 
-/// Record a dead grab on the release blocklist so the hunt never picks it
-/// again, then re-hunt the wanted target it was supposed to satisfy.
+/// Record a dead torrent grab on the release blocklist so the hunt never picks it
+/// again, persist its failure reason & bounded retry attempt, and re-hunt an eligible
+/// alternative when within the retry cap.
+#[allow(clippy::too_many_arguments)]
 async fn blocklist_and_rehunt(
     manager: &Arc<ServicesManager>,
     db: &Database,
     torrent: &Torrent,
     reason: &str,
+    now: DateTime<Utc>,
+    handled: &mut HandledFailures,
+    retry_state: &mut RetryStateMap,
+    cancel: Option<&CancellationToken>,
 ) -> Result<()> {
-    if already_blocklisted(db, &torrent.info_hash).await? {
+    let failure_key = format!("torrent:{}", torrent.info_hash);
+    if handled.contains(&failure_key) {
         return Ok(());
     }
+    let was_blocklisted = already_blocklisted(db, &torrent.info_hash).await?;
+    let detail_reason = torrent
+        .post_process_error
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or(reason);
 
-    ReleaseBlocklist::insert(
-        db,
-        CreateReleaseBlocklistInput {
-            info_hash: Some(torrent.info_hash.clone()),
-            guid: torrent.source_url.clone(),
-            title: torrent.name.clone(),
-            source_id: torrent.source_indexer_id.clone(),
-            reason: reason.to_string(),
-            show_id: torrent.show_id.clone(),
-            movie_id: torrent.movie_id.clone(),
-            album_id: torrent.album_id.clone(),
-            audiobook_id: torrent.audiobook_id.clone(),
-            expires_at: None,
-        },
-    )
-    .await?;
+    if !was_blocklisted {
+        ReleaseBlocklist::insert(
+            db,
+            CreateReleaseBlocklistInput {
+                info_hash: Some(torrent.info_hash.clone()),
+                guid: torrent.source_url.clone(),
+                title: torrent.name.clone(),
+                source_id: torrent.source_indexer_id.clone(),
+                reason: format!(
+                    "{reason}: {}",
+                    crate::services::redact::redact_text(detail_reason)
+                ),
+                show_id: torrent.show_id.clone(),
+                movie_id: torrent.movie_id.clone(),
+                album_id: torrent.album_id.clone(),
+                audiobook_id: torrent.audiobook_id.clone(),
+                expires_at: None,
+            },
+        )
+        .await?;
+    }
+
+    handled.mark(failure_key, now);
+    handled.save_at(db, now).await?;
+
+    let settings = AutoDownloadSettings::load(db).await;
+    let target_key = target_key_for_linkage(
+        torrent.episode_id.as_deref(),
+        torrent.movie_id.as_deref(),
+        torrent.show_id.as_deref(),
+        torrent.season,
+        torrent.track_id.as_deref(),
+        torrent.audiobook_id.as_deref(),
+    );
+    let mut exhausted = false;
+    let mut attempts = 0u32;
+    if let Some(key) = target_key.as_deref() {
+        let entry = retry_state
+            .record_failure(
+                key,
+                Some(&torrent.name),
+                detail_reason,
+                settings.max_retries_per_target,
+                now,
+            )
+            .clone();
+        attempts = entry.attempts;
+        exhausted = entry.exhausted;
+        retry_state.save_at(db, now).await?;
+        let _ = auto_download::clear_search_backoff_at(db, key, now).await;
+    }
 
     info!(
         info_hash = %torrent.info_hash,
         torrent_name = %torrent.name,
         reason,
+        attempts,
+        max_retries = settings.max_retries_per_target,
+        exhausted,
         "Auto-download: blocklisted a dead release"
     );
 
-    let searching_again = AutoDownloadSettings::load(db).await.enabled;
+    let searching_again = settings.enabled && !exhausted;
     if let Some(library_id) = torrent.library_id.as_deref() {
-        let torrent_id = Some(torrent.id.as_str());
-        super::auto_trail::Trail::new(db)
+        let mut trail = super::auto_trail::Trail::new(db);
+        trail
             .blocklisted(
                 library_id,
                 &torrent.name,
                 reason,
                 searching_again,
-                torrent_id,
+                Some(torrent.id.as_str()),
             )
             .await;
+        if exhausted {
+            trail
+                .retries_exhausted(
+                    library_id,
+                    &torrent.name,
+                    attempts,
+                    settings.max_retries_per_target,
+                    detail_reason,
+                )
+                .await;
+        }
     }
     if !searching_again {
         info!(
             info_hash = %torrent.info_hash,
             torrent_name = %torrent.name,
-            "Auto-download: automatic downloading is off, so the target of the blocklisted release is not searched again"
+            exhausted,
+            enabled = settings.enabled,
+            "Auto-download: skipping automatic re-hunt for blocklisted release"
         );
         return Ok(());
     }
@@ -796,11 +995,13 @@ async fn blocklist_and_rehunt(
         return Ok(());
     };
 
-    match auto_download::run_pass(manager, &scope, Trigger::Retry, false).await {
+    match auto_download::run_pass_at(manager, &scope, Trigger::Retry, false, now, cancel).await {
         Ok(summary) => info!(
             torrent_name = %torrent.name,
             searched = summary.searched,
             grabbed = summary.grabbed,
+            capped = summary.capped,
+            budget_skipped = summary.budget_skipped,
             "Auto-download: re-hunted the target of a blocklisted release"
         ),
         Err(error) => warn!(
@@ -812,9 +1013,128 @@ async fn blocklist_and_rehunt(
     Ok(())
 }
 
+/// Handle a permanently failed Usenet download the same way as a dead torrent: ensure its release
+/// is blocklisted, persist the failure reason and bounded retry attempt, and re-hunt an eligible
+/// alternative when automatic downloading is enabled and within the retry limit.
+#[allow(clippy::too_many_arguments)]
+async fn blocklist_and_rehunt_usenet(
+    manager: &Arc<ServicesManager>,
+    db: &Database,
+    download: &UsenetDownload,
+    now: DateTime<Utc>,
+    handled: &mut HandledFailures,
+    retry_state: &mut RetryStateMap,
+    cancel: Option<&CancellationToken>,
+) -> Result<()> {
+    let failure_key = format!("usenet:{}", download.id);
+    if handled.contains(&failure_key) {
+        return Ok(());
+    }
+    let reason = download
+        .error_message
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or("Usenet download failed");
+
+    usenet_worker::blocklist_failed_release(db, download, reason).await;
+
+    handled.mark(failure_key, now);
+    handled.save_at(db, now).await?;
+
+    let settings = AutoDownloadSettings::load(db).await;
+    let target_key = target_key_for_linkage(
+        download.episode_id.as_deref(),
+        download.movie_id.as_deref(),
+        download.show_id.as_deref(),
+        download.season,
+        download.track_id.as_deref(),
+        download.audiobook_id.as_deref(),
+    );
+    let mut exhausted = false;
+    let mut attempts = 0u32;
+    if let Some(key) = target_key.as_deref() {
+        let entry = retry_state
+            .record_failure(
+                key,
+                Some(&download.nzb_name),
+                reason,
+                settings.max_retries_per_target,
+                now,
+            )
+            .clone();
+        attempts = entry.attempts;
+        exhausted = entry.exhausted;
+        retry_state.save_at(db, now).await?;
+        let _ = auto_download::clear_search_backoff_at(db, key, now).await;
+    }
+
+    info!(
+        download_id = %download.id,
+        nzb_name = %download.nzb_name,
+        reason,
+        attempts,
+        max_retries = settings.max_retries_per_target,
+        exhausted,
+        "Auto-download: recorded failed Usenet release for recovery"
+    );
+
+    let searching_again = settings.enabled && !exhausted;
+    if let Some(library_id) = download.library_id.as_deref() {
+        let mut trail = super::auto_trail::Trail::new(db);
+        trail
+            .blocklisted(
+                library_id,
+                &download.nzb_name,
+                reason,
+                searching_again,
+                None,
+            )
+            .await;
+        if exhausted {
+            trail
+                .retries_exhausted(
+                    library_id,
+                    &download.nzb_name,
+                    attempts,
+                    settings.max_retries_per_target,
+                    reason,
+                )
+                .await;
+        }
+    }
+    if !searching_again {
+        return Ok(());
+    }
+
+    let Some(scope) = usenet_rehunt_scope(download) else {
+        return Ok(());
+    };
+
+    match auto_download::run_pass_at(manager, &scope, Trigger::Retry, false, now, cancel).await {
+        Ok(summary) => info!(
+            nzb_name = %download.nzb_name,
+            searched = summary.searched,
+            grabbed = summary.grabbed,
+            capped = summary.capped,
+            budget_skipped = summary.budget_skipped,
+            "Auto-download: re-hunted the target of a failed Usenet release"
+        ),
+        Err(error) => warn!(
+            error = %error,
+            nzb_name = %download.nzb_name,
+            "Auto-download: re-hunt after Usenet failure failed"
+        ),
+    }
+    Ok(())
+}
+
 /// Every torrent added inside the retry window, regardless of state.
-async fn find_window_torrents(db: &Database, retry_window_days: i64) -> Result<Vec<Torrent>> {
-    let window_start = Utc::now() - chrono::Duration::days(retry_window_days);
+async fn find_window_torrents(
+    db: &Database,
+    retry_window_days: i64,
+    now: DateTime<Utc>,
+) -> Result<Vec<Torrent>> {
+    let window_start = now - chrono::Duration::days(retry_window_days);
     Ok(Torrent::query(db.pool())
         .filter(TorrentWhereInput {
             added_at: Some(DateFilter {
@@ -827,11 +1147,61 @@ async fn find_window_torrents(db: &Database, retry_window_days: i64) -> Result<V
         .await?)
 }
 
+/// Failed Usenet downloads with wanted linkage created within the retry window. Cancelled
+/// downloads are explicitly excluded.
+async fn find_failed_usenet_downloads(
+    db: &Database,
+    retry_window_days: i64,
+    now: DateTime<Utc>,
+) -> Result<Vec<UsenetDownload>> {
+    let window_start = now - chrono::Duration::days(retry_window_days);
+    let rows = UsenetDownload::query(db.pool())
+        .filter(UsenetDownloadWhereInput {
+            state: Some(StringFilter {
+                eq: Some(usenet_worker::STATE_FAILED.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .fetch_all()
+        .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| {
+            usenet_has_wanted_linkage(row)
+                && DateTime::parse_from_rfc3339(&row.created_at)
+                    .map(|created| created.with_timezone(&Utc) >= window_start)
+                    .unwrap_or(true)
+        })
+        .collect())
+}
+
 pub async fn run_retry_sweep(
     manager: &Arc<ServicesManager>,
     retry_after_minutes: i64,
     retry_window_days: i64,
 ) -> Result<()> {
+    run_retry_sweep_at(
+        manager,
+        retry_after_minutes,
+        retry_window_days,
+        Utc::now(),
+        None,
+    )
+    .await
+}
+
+/// [`run_retry_sweep`] at a caller-supplied UTC timestamp `now` and optional cancellation token.
+pub async fn run_retry_sweep_at(
+    manager: &Arc<ServicesManager>,
+    retry_after_minutes: i64,
+    retry_window_days: i64,
+    now: DateTime<Utc>,
+    cancel: Option<&CancellationToken>,
+) -> Result<()> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Ok(());
+    }
     let db_service = manager
         .get_database()
         .await
@@ -844,27 +1214,67 @@ pub async fn run_retry_sweep(
         .ok_or_else(|| anyhow::anyhow!("torrent service not available"))?;
 
     let auth_user = system_auth_user();
+    let mut handled = HandledFailures::load(&db).await;
+    let mut retry_state = RetryStateMap::load(&db).await;
 
-    let now = Utc::now();
-    let window = find_window_torrents(&db, retry_window_days).await?;
+    let window = find_window_torrents(&db, retry_window_days, now).await?;
 
-    // Dead grabs (import failed, or zero progress for over a day) are
-    // blocklisted and their target re-hunted; everything else that never
-    // resolved is simply re-processed.
+    // Dead grabs (import failed, download failed, or zero progress for over a day) are
+    // blocklisted and their target re-hunted within bounded retries; everything else that never
+    // resolved is re-processed up to MAX_IMPORT_RETRIES.
     let (dead, rest): (Vec<Torrent>, Vec<Torrent>) = window
         .into_iter()
         .partition(|torrent| blocklist_reason(torrent, now, STALLED_AFTER_HOURS).is_some());
 
     for torrent in &dead {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Ok(());
+        }
         let Some(reason) = blocklist_reason(torrent, now, STALLED_AFTER_HOURS) else {
             continue;
         };
-        if let Err(error) = blocklist_and_rehunt(manager, &db, torrent, reason).await {
+        if let Err(error) = blocklist_and_rehunt(
+            manager,
+            &db,
+            torrent,
+            reason,
+            now,
+            &mut handled,
+            &mut retry_state,
+            cancel,
+        )
+        .await
+        {
             warn!(
                 error = %error,
                 info_hash = %torrent.info_hash,
                 torrent_name = %torrent.name,
                 "Auto-download: failed to blocklist and re-hunt a dead release"
+            );
+        }
+    }
+
+    // Failed Usenet downloads follow the exact same bounded recovery path.
+    for download in find_failed_usenet_downloads(&db, retry_window_days, now).await? {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Ok(());
+        }
+        if let Err(error) = blocklist_and_rehunt_usenet(
+            manager,
+            &db,
+            &download,
+            now,
+            &mut handled,
+            &mut retry_state,
+            cancel,
+        )
+        .await
+        {
+            warn!(
+                error = %error,
+                download_id = %download.id,
+                nzb_name = %download.nzb_name,
+                "Auto-download: failed to recover a failed Usenet release"
             );
         }
     }
@@ -882,24 +1292,81 @@ pub async fn run_retry_sweep(
         "Auto-download: retry sweep found unresolved grabbed torrents"
     );
 
+    let mut import_retry_dirty = false;
     for torrent in candidates {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            break;
+        }
+        let import_key = format!("import:{}", torrent.info_hash);
+        if retry_state.is_exhausted(&import_key, MAX_IMPORT_RETRIES) {
+            let reason = retry_state
+                .get(&import_key)
+                .map(|entry| entry.last_reason.clone())
+                .unwrap_or_else(|| "import did not resolve after maximum retries".to_string());
+            let _ = Torrent::update_by_id(
+                &db,
+                &torrent.id,
+                UpdateTorrentInput {
+                    post_process_status: Some(Some("needs_review".to_string())),
+                    post_process_error: Some(Some(format!(
+                        "Stopped automatic import retries after {MAX_IMPORT_RETRIES} attempts: {reason}"
+                    ))),
+                    ..Default::default()
+                },
+            )
+            .await;
+            continue;
+        }
         match torrent_service
             .process_completed_torrent(&auth_user, &torrent.info_hash, None)
             .await
         {
-            Ok(summary) => info!(
-                info_hash = %torrent.info_hash,
-                torrent_name = %torrent.name,
-                processed = summary.files_processed,
-                "Auto-download: retry sweep re-processed torrent"
-            ),
-            Err(e) => warn!(
-                error = %e,
-                info_hash = %torrent.info_hash,
-                torrent_name = %torrent.name,
-                "Auto-download: retry sweep failed to re-process torrent"
-            ),
+            Ok(summary) => {
+                if summary.success {
+                    if retry_state.clear(&import_key) {
+                        import_retry_dirty = true;
+                    }
+                } else {
+                    let why = summary
+                        .error
+                        .as_deref()
+                        .unwrap_or("import remained unresolved");
+                    retry_state.record_failure(
+                        &import_key,
+                        Some(&torrent.name),
+                        why,
+                        MAX_IMPORT_RETRIES,
+                        now,
+                    );
+                    import_retry_dirty = true;
+                }
+                info!(
+                    info_hash = %torrent.info_hash,
+                    torrent_name = %torrent.name,
+                    processed = summary.files_processed,
+                    "Auto-download: retry sweep re-processed torrent"
+                );
+            }
+            Err(e) => {
+                retry_state.record_failure(
+                    &import_key,
+                    Some(&torrent.name),
+                    &e.to_string(),
+                    MAX_IMPORT_RETRIES,
+                    now,
+                );
+                import_retry_dirty = true;
+                warn!(
+                    error = %e,
+                    info_hash = %torrent.info_hash,
+                    torrent_name = %torrent.name,
+                    "Auto-download: retry sweep failed to re-process torrent"
+                );
+            }
         }
+    }
+    if import_retry_dirty {
+        let _ = retry_state.save_at(&db, now).await;
     }
 
     Ok(())
@@ -911,6 +1378,7 @@ async fn retry_sweep_loop(
     default_retry_after_minutes: i64,
     default_retry_window_days: i64,
     cancel: CancellationToken,
+    clock: Clock,
 ) {
     loop {
         let (sweep_interval_minutes, retry_after_minutes, retry_window_days) =
@@ -944,7 +1412,13 @@ async fn retry_sweep_loop(
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = tokio::time::sleep(Duration::from_secs(sweep_interval_minutes.max(1) * 60)) => {
-                if let Err(e) = run_retry_sweep(&manager, retry_after_minutes, retry_window_days).await {
+                if let Err(e) = run_retry_sweep_at(
+                    &manager,
+                    retry_after_minutes,
+                    retry_window_days,
+                    clock.now(),
+                    Some(&cancel),
+                ).await {
                     warn!(error = %e, "Auto-download: retry sweep failed");
                 }
             }

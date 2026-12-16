@@ -211,6 +211,13 @@ struct SelectedImportMatch {
     candidate: MatchCandidate,
 }
 
+#[derive(Debug, Clone)]
+enum ImportMatchSelection {
+    Matched(SelectedImportMatch),
+    Ambiguous { reason: String },
+    Unmatched,
+}
+
 /// A person's choice of what one downloaded file is. Imported as a manual match.
 #[derive(Debug, Clone)]
 pub struct ManualFileTarget {
@@ -11791,6 +11798,7 @@ impl LibraryScanService {
 
         let mut library_cache: HashMap<String, LibraryRow> = HashMap::new();
         let mut imported_files: HashMap<String, String> = HashMap::new();
+        let mut ambiguous_reasons: Vec<String> = Vec::new();
 
         for import in &import_files {
             let file = &import.file;
@@ -11961,14 +11969,40 @@ impl LibraryScanService {
                     }
                 };
 
-                self.select_import_match(
-                    auth_user,
-                    &media_file_id,
-                    file,
-                    libraries,
-                    torrent_library_id.is_some(),
-                )
-                .await?
+                match self
+                    .select_import_match(
+                        auth_user,
+                        &media_file_id,
+                        file,
+                        libraries,
+                        torrent_library_id.is_some(),
+                    )
+                    .await?
+                {
+                    ImportMatchSelection::Matched(found) => Some(found),
+                    ImportMatchSelection::Ambiguous { reason } => {
+                        ambiguous_reasons.push(reason.clone());
+                        diagnostics.unmatched.push(UnmatchedImportFile {
+                            source_path: file.source_path.clone(),
+                            reason: reason.clone(),
+                        });
+                        let _ = self
+                            .upsert_pending_file_match(
+                                auth_user,
+                                &owner_id,
+                                info_hash,
+                                file,
+                                None,
+                                Some(&reason),
+                                None,
+                                None,
+                            )
+                            .await;
+                        messages.push(format!("{} for '{}'", reason, file.source_path));
+                        continue;
+                    }
+                    ImportMatchSelection::Unmatched => None,
+                }
             };
 
             let Some(selected) = selected else {
@@ -12270,6 +12304,8 @@ impl LibraryScanService {
             "completed"
         } else if processed > 0 {
             "partial"
+        } else if failed > 0 && !diagnostics.archive_failures.is_empty() {
+            "failed"
         } else {
             "unmatched"
         };
@@ -12297,6 +12333,9 @@ impl LibraryScanService {
         } else if let Some(reason) = linked.review.as_ref() {
             status = "needs_review";
             error = Some(reason.clone());
+        } else if processed == 0 && !ambiguous_reasons.is_empty() {
+            status = "needs_review";
+            error = Some(ambiguous_reasons.join("; "));
         } else if let Some(summary) = linked.summary.as_ref()
             && processed > 0
         {
@@ -12348,6 +12387,16 @@ impl LibraryScanService {
             failed,
         )
         .await?;
+
+        if status == "needs_review" {
+            self.notify_import_review(
+                &owner_id,
+                import,
+                torrent_library_id.as_deref(),
+                error.as_deref(),
+            )
+            .await;
+        }
 
         Ok(SourceProcessSummary {
             success: all_held || (failed == 0 && processed > 0),
@@ -13086,7 +13135,7 @@ impl LibraryScanService {
                     .and_then(Self::parse_season_from_release_name)
             });
 
-        let mut used: HashSet<String> = HashSet::new();
+        let mut by_episode: HashMap<String, Vec<(&ImportFile, i32, i32)>> = HashMap::new();
         for item in video {
             let hint = Self::parse_episode_hint(&item.file.source_path);
             let season = hint.season.or(fallback_season);
@@ -13109,17 +13158,29 @@ impl LibraryScanService {
                 );
                 continue;
             };
-            if !used.insert(episode.id.clone()) {
-                plan.unmatched_reasons.insert(
-                    item.file.source_path.clone(),
-                    format!(
-                        "another file in this release already matched '{}'",
-                        Self::episode_display_name(show_name, episode)
-                    ),
-                );
+            by_episode
+                .entry(episode.id.clone())
+                .or_default()
+                .push((item, season, episode_number));
+        }
+
+        let mut ambiguous_labels: Vec<String> = Vec::new();
+        for (episode_id, items) in by_episode {
+            let Some(episode) = episodes.iter().find(|row| row.id == episode_id) else {
+                continue;
+            };
+            let label = Self::episode_display_name(show_name, episode);
+            if items.len() > 1 {
+                ambiguous_labels.push(format!("{label} ({} files)", items.len()));
+                for (item, _, _) in items {
+                    plan.unmatched_reasons.insert(
+                        item.file.source_path.clone(),
+                        format!("Ambiguous: multiple video files in this release match '{label}'"),
+                    );
+                }
                 continue;
             }
-            let label = Self::episode_display_name(show_name, episode);
+            let (item, season, episode_number) = items[0];
             plan.targets.insert(
                 item.file.source_path.clone(),
                 LinkedImportTarget {
@@ -13134,6 +13195,27 @@ impl LibraryScanService {
                     ),
                 },
             );
+        }
+
+        if !ambiguous_labels.is_empty() {
+            ambiguous_labels.sort();
+            plan.review = Some(format!(
+                "Ambiguous import for '{show_name}': multiple competing video files matched {}; manual review required",
+                ambiguous_labels.join(", ")
+            ));
+        } else if linked_episode.is_some()
+            && video.len() > 1
+            && plan.targets.is_empty()
+            && !plan.unmatched_reasons.is_empty()
+        {
+            let target_label = linked_episode
+                .as_ref()
+                .map(|ep| Self::episode_display_name(show_name, ep))
+                .unwrap_or_else(|| show_name.to_string());
+            plan.review = Some(format!(
+                "Ambiguous import for '{target_label}': {} video files could not be assigned unambiguously; manual review required",
+                video.len()
+            ));
         }
 
         Ok(())
@@ -14581,7 +14663,7 @@ impl LibraryScanService {
         file: &SourceFileImport,
         libraries: Vec<LibraryRow>,
         explicit_library: bool,
-    ) -> Result<Option<SelectedImportMatch>> {
+    ) -> Result<ImportMatchSelection> {
         let mut ranked = Vec::<SelectedImportMatch>::new();
         for library in libraries {
             let normalized_type = Self::normalize_library_type(&library.library_type);
@@ -14619,13 +14701,45 @@ impl LibraryScanService {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         let Some(best) = ranked.first().cloned() else {
-            return Ok(None);
+            return Ok(ImportMatchSelection::Unmatched);
         };
 
-        let second_score = ranked
-            .get(1)
-            .map(|item| item.candidate.score)
-            .unwrap_or(0.0);
+        let second = ranked
+            .iter()
+            .skip(1)
+            .find(|item| item.candidate.target_id != best.candidate.target_id);
+        let second_score = second.map(|item| item.candidate.score).unwrap_or(0.0);
+        if best.candidate.score >= 0.70
+            && let Some(runner_up) = second
+            && best.candidate.score - second_score < 0.10
+        {
+            let first_name = best
+                .candidate
+                .target_name
+                .as_deref()
+                .unwrap_or(&best.candidate.target_id);
+            let second_name = runner_up
+                .candidate
+                .target_name
+                .as_deref()
+                .unwrap_or(&runner_up.candidate.target_id);
+            let reason = format!(
+                "Ambiguous match between '{first_name}' ({:.0}%) and '{second_name}' ({:.0}%): manual review required",
+                best.candidate.score * 100.0,
+                second_score * 100.0,
+            );
+            info!(
+                media_file_id = %media_file_id,
+                source_path = %file.source_path,
+                first = %first_name,
+                second = %second_name,
+                first_score = best.candidate.score,
+                second_score,
+                "Surfacing ambiguous import for manual review: {reason}"
+            );
+            return Ok(ImportMatchSelection::Ambiguous { reason });
+        }
+
         let accepted = if explicit_library {
             best.candidate.score >= 0.70
         } else {
@@ -14648,9 +14762,9 @@ impl LibraryScanService {
                 best.candidate.target_id,
                 best.candidate.score
             );
-            Ok(Some(best))
+            Ok(ImportMatchSelection::Matched(best))
         } else {
-            Ok(None)
+            Ok(ImportMatchSelection::Unmatched)
         }
     }
 
@@ -14947,7 +15061,15 @@ impl LibraryScanService {
             "matchType": candidate.map(Self::import_match_type).or(Some("unmatched")),
             "matchConfidence": candidate.map(|c| c.score),
             "matchAttempts": existing.as_ref().map(|e| e.1 + 1).unwrap_or(1),
-            "verificationStatus": if candidate.is_some() { Some("matched") } else { Some("unmatched") },
+            "verificationStatus": if candidate.is_some() {
+                Some("matched")
+            } else if unmatched_reason
+                .is_some_and(|reason| reason.to_ascii_lowercase().starts_with("ambiguous"))
+            {
+                Some("needs_review")
+            } else {
+                Some("unmatched")
+            },
             "verificationReason": unmatched_reason,
             "copiedAt": copied_at,
             "copyError": copy_error.or(unmatched_reason),
@@ -15067,6 +15189,107 @@ impl LibraryScanService {
                         .unwrap_or(0) as i32,
                 ))
             }))
+    }
+
+    async fn notify_import_review(
+        &self,
+        owner_id: &str,
+        import: &AuthorizedTorrentImport,
+        library_id: Option<&str>,
+        reason: Option<&str>,
+    ) {
+        use crate::graphql::entities::{
+            CreateNotificationInput, Notification, NotificationWhereInput, UpdateNotificationInput,
+        };
+        use graphql_orm::graphql::filters::{DateFilter, StringFilter};
+
+        let Ok(database) = self.database().await else {
+            return;
+        };
+        let db = database.pool();
+        let name = import
+            .link
+            .name
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or(&import.info_hash);
+        let title = format!("Import needs review: {name}");
+        let message = reason
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or("Import matched multiple candidates and needs manual review.")
+            .to_string();
+        let existing = Notification::query(db.pool())
+            .filter(NotificationWhereInput {
+                user_id: Some(StringFilter {
+                    eq: Some(owner_id.to_string()),
+                    ..Default::default()
+                }),
+                category: Some(StringFilter {
+                    eq: Some("import_review".to_string()),
+                    ..Default::default()
+                }),
+                title: Some(StringFilter {
+                    eq: Some(title.clone()),
+                    ..Default::default()
+                }),
+                resolved_at: Some(DateFilter {
+                    is_null: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .fetch_all()
+            .await
+            .ok()
+            .and_then(|rows| rows.into_iter().next());
+        if let Some(open) = existing {
+            if open.message != message {
+                let _ = Notification::update_by_id(
+                    db,
+                    &open.id,
+                    UpdateNotificationInput {
+                        message: Some(message),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            }
+            return;
+        }
+        let torrent_id = (import.kind == ImportSourceKind::Torrent).then(|| import.id.clone());
+        if let Err(error) = Notification::insert(
+            db,
+            CreateNotificationInput {
+                user_id: owner_id.to_string(),
+                notification_type: "WARNING".to_string(),
+                category: "import_review".to_string(),
+                title,
+                message,
+                library_id: library_id.map(ToString::to_string),
+                torrent_id,
+                media_file_id: None,
+                pending_match_id: None,
+                action_type: Some("review_import".to_string()),
+                action_data: Some(
+                    serde_json::json!({
+                        "sourceType": import.kind.as_str(),
+                        "sourceId": import.info_hash,
+                    })
+                    .to_string(),
+                ),
+                read_at: None,
+                resolved_at: None,
+                resolution: None,
+            },
+        )
+        .await
+        {
+            warn!(
+                source_id = %import.info_hash,
+                error = %error,
+                "Could not create manual-review notification for ambiguous import"
+            );
+        }
     }
 
     async fn update_torrent_post_process_status(

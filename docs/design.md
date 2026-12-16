@@ -3381,3 +3381,47 @@ truly did instead of promising a download (`services/acquisition_readiness.rs`; 
   recovery volumes are fetched together; the import conflict-approval flow is torrent-only; RAR unpacking follows the
   shared extractor's support.
 
+### Q160: How does Librarian recover from failed or rejected releases without duplicate downloads, and prove scheduled premieres?
+**Answer:** Through persisted per-target failure and retry bounds, clock-aware search budgeting, protocol-agnostic
+recovery for both torrents and Usenet, explicit cancellation, and manual-review surfacing for ambiguous imports
+(`jobs/auto_recovery.rs`, `jobs/auto_download.rs`, `jobs/download_monitor.rs`, `services/usenet/`, `services/library_scan.rs`;
+issues #59 and #60).
+- **Persisted failure reasons and bounded retries across restarts.** Every failed grab or failed download records its
+  redacted reason, release title, timestamp and attempt count in `app_settings` (`auto_download.retry_state`), bounded
+  by `auto_download.max_retries_per_target` (default 3, clamped 1–20). Already-processed dead downloads are marked in
+  `auto_download.handled_failures` (`torrent:<info_hash>` / `usenet:<id>`) so restarts never re-trigger duplicate
+  re-hunts. Unresolved torrent import retries are likewise capped (`MAX_IMPORT_RETRIES = 5`), after which the torrent
+  moves to `needs_review` with its persisted error. Automatic passes stop retrying an exhausted target and leave an open
+  warning notification; a manual search (`searchMissing`) explicitly clears exhaustion for that target.
+- **Eligible alternatives and blocklists.** During a hunt pass, if the top-ranked release fails to grab, the hunt tries
+  eligible lower-ranked alternatives in order (bounded per pass and by the target's remaining retry cap). Permanent
+  release failures (corrupt/refused NZB, corrupt `.torrent`, HTTP 404/410, already-failed NZB, unsafe site link) are
+  added to `ReleaseBlocklist` immediately. Corrupt archives that fail extraction with zero imported files mark
+  `postProcessStatus = "failed"` on both torrents and Usenet downloads, and the retry sweep handles both dead torrents
+  and failed Usenet downloads uniformly (blocklist, persist attempt, clear backoff, scoped re-hunt to the failed
+  episode/target).
+- **Concurrent limits, persisted search budget, and cancellation.** Automatic sweeps, air-time passes and retries share
+  a persisted, clock-aware hourly search budget (`auto_download.search_budget`, bounded by
+  `auto_download.hourly_search_budget`) so restarts cannot burst past the hourly limit; manual searches stay exempt.
+  Active torrent and Usenet grabs both count against `auto_download.max_concurrent_grabs` and block duplicate grabs for
+  the same wanted target. `cancelUsenetDownload(id, blocklist)` transitions an active/queued NZB download to
+  `cancelled`, signals its in-flight worker token so download/verify/import halts without importing, cleans the job
+  folder, optionally blocklists the release, and never resumes after restart. `deleteTorrent` and target unmonitoring
+  (`NONE` / `ignored` / `wanted = false` / `auto_download.enabled = false`) stop further grabs and retries; pass
+  cancellation tokens halt sweeps cleanly.
+- **Ambiguous imports surface for manual review.** Competing video files matching the same episode in a linked release,
+  multiple unparseable video files on a single-episode grab, or closely scored competing candidates (within 10 percentage
+  points, even when a library is explicit) refuse to guess: `PendingFileMatch` rows record `verificationStatus =
+  "needs_review"` with the ambiguity reason, `postProcessStatus` becomes `"needs_review"`, an open `import_review`
+  warning notification is created, payload files stay untouched, and automatic discovery does not spawn duplicate grabs.
+- **Restart idempotency and controllable-clock premiere verification.** Startup torrent seeding marks every row with a
+  non-null `postProcessStatus` as already processed, and Usenet resume skips completed/cancelled rows, preventing
+  duplicate active grabs or duplicate imports across restarts. `AutoDownloadServiceConfig.clock` injects a controllable
+  UTC clock (system clock in production) so CI exercises air stamps (including positive/negative/compact timezone
+  offsets crossing UTC midnight), date-only records, grace periods, late availability, backoff retries, corrupt-then-good
+  releases, two-episode premieres, unrelated-title isolation, restart idempotency, and verified playback over both
+  torrent and NZB fixtures with zero external services or live credentials.
+- **Limits:** `auto_download.retry_state`, `auto_download.handled_failures` and `auto_download.search_budget` are stored
+  in `app_settings` (30-day retention) rather than dedicated tables; frontend UI controls for `cancelUsenetDownload` and
+  `max_retries_per_target` follow in a web slice.
+

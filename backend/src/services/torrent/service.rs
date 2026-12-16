@@ -1507,7 +1507,10 @@ impl Service for TorrentService {
         // torrent that finished without being processed gets its Completed event now.
         let mut completed_hashes: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        match database::find_completed_torrents(&db).await {
+        match crate::graphql::entities::Torrent::query(db.pool())
+            .fetch_all()
+            .await
+        {
             Ok(rows) => completed_hashes.extend(
                 rows.into_iter()
                     .filter(|row| row.post_process_status.is_some())

@@ -49,6 +49,7 @@ pub const STATE_REPAIRING: &str = "repairing";
 pub const STATE_IMPORTING: &str = "importing";
 pub const STATE_COMPLETED: &str = "completed";
 pub const STATE_FAILED: &str = "failed";
+pub const STATE_CANCELLED: &str = "cancelled";
 
 /// States a row is still being worked on in (picked up again after a restart).
 pub const ACTIVE_STATES: &[&str] = &[
@@ -125,7 +126,7 @@ pub fn wake() {
     wake_signal().notify_one();
 }
 
-fn job_lock(id: &str) -> Arc<Mutex<()>> {
+pub(crate) fn job_lock(id: &str) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
     LOCKS
         .get_or_init(Default::default)
@@ -136,12 +137,49 @@ fn job_lock(id: &str) -> Arc<Mutex<()>> {
         .clone()
 }
 
+fn job_cancel_tokens()
+-> &'static std::sync::Mutex<HashMap<String, tokio_util::sync::CancellationToken>> {
+    static TOKENS: OnceLock<
+        std::sync::Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
+    > = OnceLock::new();
+    TOKENS.get_or_init(Default::default)
+}
+
+fn register_job_cancel(id: &str) -> tokio_util::sync::CancellationToken {
+    let token = tokio_util::sync::CancellationToken::new();
+    job_cancel_tokens()
+        .lock()
+        .expect("usenet cancel tokens")
+        .insert(id.to_string(), token.clone());
+    token
+}
+
+fn clear_job_cancel(id: &str) {
+    job_cancel_tokens()
+        .lock()
+        .expect("usenet cancel tokens")
+        .remove(id);
+}
+
+/// Signal an active Usenet job to stop without importing or retrying.
+pub fn cancel_active_job(id: &str) {
+    if let Some(token) = job_cancel_tokens()
+        .lock()
+        .expect("usenet cancel tokens")
+        .get(id)
+        .cloned()
+    {
+        token.cancel();
+    }
+}
+
 /// How one pass over a row ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProcessOutcome {
     /// Nothing to do: the row is finished (or gone).
     Skipped,
     Completed,
+    Cancelled,
     Failed(String),
     /// A transient problem; the row stays active and is tried again later.
     Retry(String),
@@ -153,6 +191,8 @@ enum JobError {
     Permanent(String),
     /// Might work later (a server that cannot be reached).
     Transient(String),
+    /// Stopped at the user's request; never import, blocklist, or retry.
+    Cancelled,
 }
 
 impl JobError {
@@ -301,15 +341,38 @@ impl UsenetWorker {
         if !is_active(&row.state) {
             return Ok(ProcessOutcome::Skipped);
         }
-        match self.run(&row).await {
+        let job_cancel = register_job_cancel(&row.id);
+        let outcome = self.run(&row, &job_cancel).await;
+        clear_job_cancel(&row.id);
+        match outcome {
             Ok(()) => Ok(ProcessOutcome::Completed),
+            Err(JobError::Cancelled) => {
+                info!(download_id = %row.id, name = %row.nzb_name,
+                    "Usenet download cancelled: '{}'", row.nzb_name);
+                if let Ok(dir) = job_dir(row.download_path.as_deref()) {
+                    let _ = tokio::fs::remove_dir_all(&dir).await;
+                }
+                Ok(ProcessOutcome::Cancelled)
+            }
             Err(JobError::Permanent(reason)) => {
+                if self.is_cancelled(&row.id, &job_cancel).await {
+                    if let Ok(dir) = job_dir(row.download_path.as_deref()) {
+                        let _ = tokio::fs::remove_dir_all(&dir).await;
+                    }
+                    return Ok(ProcessOutcome::Cancelled);
+                }
                 warn!(download_id = %row.id, name = %row.nzb_name, reason = %reason,
                     "Usenet download failed: '{}': {reason}", row.nzb_name);
                 self.fail(&row, &reason).await?;
                 Ok(ProcessOutcome::Failed(reason))
             }
             Err(JobError::Transient(reason)) => {
+                if self.is_cancelled(&row.id, &job_cancel).await {
+                    if let Ok(dir) = job_dir(row.download_path.as_deref()) {
+                        let _ = tokio::fs::remove_dir_all(&dir).await;
+                    }
+                    return Ok(ProcessOutcome::Cancelled);
+                }
                 let attempts = row.retry_count + 1;
                 if attempts >= MAX_ATTEMPTS {
                     let reason = format!("{reason} (gave up after {attempts} attempts)");
@@ -333,6 +396,16 @@ impl UsenetWorker {
         }
     }
 
+    async fn is_cancelled(&self, id: &str, token: &tokio_util::sync::CancellationToken) -> bool {
+        if token.is_cancelled() {
+            return true;
+        }
+        matches!(
+            UsenetDownload::get(self.db.pool(), &id.to_string()).await,
+            Ok(Some(current)) if current.state == STATE_CANCELLED
+        )
+    }
+
     async fn fail(&self, row: &UsenetDownload, reason: &str) -> Result<()> {
         self.update(
             &row.id,
@@ -349,7 +422,14 @@ impl UsenetWorker {
         Ok(())
     }
 
-    async fn run(&self, row: &UsenetDownload) -> Result<(), JobError> {
+    async fn run(
+        &self,
+        row: &UsenetDownload,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), JobError> {
+        if self.is_cancelled(&row.id, cancel).await {
+            return Err(JobError::Cancelled);
+        }
         let data = row
             .nzb_data
             .as_deref()
@@ -366,17 +446,34 @@ impl UsenetWorker {
                 .news_servers()
                 .await
                 .map_err(|JobErrorView(error)| JobError::Permanent(error))?;
+            if self.is_cancelled(&row.id, cancel).await {
+                return Err(JobError::Cancelled);
+            }
             self.set_state(&row.id, STATE_DOWNLOADING).await?;
             let (index, data_files, volumes) = plan_files(&nzb);
             let mut resume = ResumeState::load(&dir);
             let mut progress = Progress::new(self, row, &nzb);
             let mut first: Vec<&NzbFile> = index.into_iter().collect();
             first.extend(data_files);
-            fetch_files(&first, &dir, &servers, &mut resume, &mut progress).await?;
+            fetch_files(&first, &dir, &servers, &mut resume, &mut progress, cancel).await?;
 
+            if self.is_cancelled(&row.id, cancel).await {
+                return Err(JobError::Cancelled);
+            }
             self.set_state(&row.id, STATE_VERIFYING).await?;
-            self.verify_and_repair(row, &dir, &volumes, &servers, &mut resume, &mut progress)
-                .await?;
+            self.verify_and_repair(
+                row,
+                &dir,
+                &volumes,
+                &servers,
+                &mut resume,
+                &mut progress,
+                cancel,
+            )
+            .await?;
+            if self.is_cancelled(&row.id, cancel).await {
+                return Err(JobError::Cancelled);
+            }
             self.update(
                 &row.id,
                 UpdateUsenetDownloadInput {
@@ -392,6 +489,9 @@ impl UsenetWorker {
             .await?;
         }
 
+        if self.is_cancelled(&row.id, cancel).await {
+            return Err(JobError::Cancelled);
+        }
         let files = finished_files(&dir)?;
         if files.is_empty() {
             return Err(JobError::permanent(
@@ -443,6 +543,7 @@ impl UsenetWorker {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn verify_and_repair(
         &self,
         row: &UsenetDownload,
@@ -451,6 +552,7 @@ impl UsenetWorker {
         servers: &[NewsServerConfig],
         resume: &mut ResumeState,
         progress: &mut Progress<'_>,
+        cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<(), JobError> {
         let par2_paths = |dir: &Path| -> Vec<PathBuf> {
             let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -499,9 +601,12 @@ impl UsenetWorker {
             return Ok(());
         }
         // Damage: fetch the recovery volumes (left until now) and repair.
+        if self.is_cancelled(&row.id, cancel).await {
+            return Err(JobError::Cancelled);
+        }
         self.set_state(&row.id, STATE_REPAIRING).await?;
         if !volumes.is_empty() {
-            fetch_files(volumes, dir, servers, resume, progress).await?;
+            fetch_files(volumes, dir, servers, resume, progress, cancel).await?;
         }
         let (set, verdict) = check(par2_paths(dir), dir_owned.clone())
             .await
@@ -824,15 +929,19 @@ async fn fetch_files(
     servers: &[NewsServerConfig],
     resume: &mut ResumeState,
     progress: &mut Progress<'_>,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<(), JobError> {
     let pool = Pool::new(servers);
     let result = async {
         for file in files {
+            if cancel.is_cancelled() {
+                return Err(JobError::Cancelled);
+            }
             if resume.complete.contains(&file.name) && dir.join(&file.name).is_file() {
                 progress.add(file.declared_bytes()).await;
                 continue;
             }
-            let damaged = fetch_file(&pool, file, dir, progress).await?;
+            let damaged = fetch_file(&pool, file, dir, progress, cancel).await?;
             if damaged.is_empty() {
                 resume.damaged.remove(&file.name);
             } else {
@@ -857,7 +966,11 @@ async fn fetch_file(
     file: &NzbFile,
     dir: &Path,
     progress: &mut Progress<'_>,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<BTreeSet<u32>, JobError> {
+    if cancel.is_cancelled() {
+        return Err(JobError::Cancelled);
+    }
     let path = dir.join(&file.name);
     let partial = dir.join(format!(".{}.part", file.name));
     let mut output = tokio::fs::OpenOptions::new()
@@ -877,7 +990,20 @@ async fn fetch_file(
             (segment, fetched)
         })
         .buffer_unordered(pool.concurrency());
-    while let Some((segment, result)) = results.next().await {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                drop(results);
+                drop(output);
+                let _ = tokio::fs::remove_file(&partial).await;
+                return Err(JobError::Cancelled);
+            }
+            item = results.next() => item,
+        };
+        let Some((segment, result)) = next else {
+            break;
+        };
         progress.add(segment.bytes).await;
         let body = match result? {
             Fetched::Body(body) => body,
@@ -939,10 +1065,22 @@ async fn fetch_file(
 
 /// A release that failed is not grabbed again: its guid goes on the release blocklist when the
 /// row kept one (a guid with a credential in it is never stored, so it cannot be listed).
-async fn blocklist_failed_release(db: &Database, row: &UsenetDownload, reason: &str) {
+pub(crate) async fn blocklist_failed_release(db: &Database, row: &UsenetDownload, reason: &str) {
     let Some(guid) = row.source_guid.clone() else {
         return;
     };
+    let already = crate::graphql::entities::ReleaseBlocklist::query(db.pool())
+        .filter(crate::graphql::entities::ReleaseBlocklistWhereInput {
+            guid: Some(string_eq(&guid)),
+            ..Default::default()
+        })
+        .fetch_all()
+        .await
+        .map(|rows| !rows.is_empty())
+        .unwrap_or(false);
+    if already {
+        return;
+    }
     // Same entity write the torrent retry sweep makes for a dead release.
     let result = crate::graphql::entities::ReleaseBlocklist::insert(
         db,
@@ -1054,6 +1192,24 @@ pub async fn run_loop(
     startup_delay: Duration,
     poll: Duration,
 ) {
+    run_loop_with_clock(
+        manager,
+        token,
+        startup_delay,
+        poll,
+        crate::jobs::auto_recovery::Clock::system(),
+    )
+    .await;
+}
+
+/// [`run_loop`] driven by an injected [`crate::jobs::auto_recovery::Clock`].
+pub async fn run_loop_with_clock(
+    manager: Arc<crate::services::ServicesManager>,
+    token: tokio_util::sync::CancellationToken,
+    startup_delay: Duration,
+    poll: Duration,
+    clock: crate::jobs::auto_recovery::Clock,
+) {
     // A grab during the start-up delay starts work at once; otherwise unfinished rows are
     // resumed when the delay is over.
     tokio::select! {
@@ -1073,7 +1229,7 @@ pub async fn run_loop(
                     return;
                 }
             };
-            let now = chrono::Utc::now();
+            let now = clock.now();
             for row in rows.into_iter().filter(|row| UsenetWorker::due(row, now)) {
                 if let Err(error) = worker.process(&row.id).await {
                     warn!(download_id = %row.id, error = %error, "Usenet download could not be processed");
