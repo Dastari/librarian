@@ -3350,13 +3350,24 @@ flag is written, nothing is searched or grabbed and no backoff state changes. It
 - enabled and disabled sources (with none enabled nothing can be searched; the scope is still shown);
 - a size estimate from each title's quality profile, `maxSizeMb × items` (per episode for packs), with items whose
   profile has no maximum counted separately;
-- a `token`: SHA-256 over every item that would be searched and every excluded title.
+- a `token`: SHA-256 over every item that would be searched, every excluded title and every enabled source.
 
 `confirmAutomaticDownloadScope(input: { token, excludeTitles, enable })` works the preview out again with the same
 exclusions. If the token differs (a selection, mode, file, air date or download changed), nothing is written and the
-new scope is returned with `changed = true`. Otherwise each excluded title is turned off (Q157) and, with `enable`,
+new scope is returned with `changed = true` (a source turned on or off since the review counts as a change). Otherwise each excluded title is turned off (Q157) and, with `enable`,
 `auto_download.enabled` is set to true. In Settings › Downloads, switching automatic downloads on opens this review
 instead of saving the switch; turning it off saves as before. Monitored titles › Review opens the same review
-without turning anything on. The generic `updateAppSetting` mutation stays available to administrators, so the
-review is the interface's path, not a server lock.
+without turning anything on; the dialog does not confirm while a changed selection is still being worked out, and
+the form never writes the switch on.
+
+The review is a server lock, not only the interface's path. The app's mutation hook checks every `AppSetting` row a
+write creates or updates, inside that write's transaction: if the row was not an `auto_download.enabled` that read
+as on (read as the scheduler reads it; text that is not JSON is read as a bare word) and afterwards it is, the write
+fails with `FORBIDDEN` and is rolled back. That covers `createAppSetting`, `updateAppSetting`, a key renamed onto the
+setting, every row of `updateAppSettings`, and server code. Only `confirm_scope`, after the token matched, may turn
+it on (a task-local marker around its one write). Turning it off, deleting it, saving it on again while it is on,
+and every other setting are unaffected; the scheduler only reads the setting. A refused or stale submission
+therefore leaves automatic downloads exactly as they were. Not covered: an offline backup restore (it writes rows
+below the entity layer and reproduces the state that was backed up) and the small window between the recheck and
+the write inside `confirm_scope`.
 

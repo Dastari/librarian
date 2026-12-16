@@ -137,6 +137,242 @@ fn a_show_is_enrolled_previewed_and_confirmed_through_graphql() {
     });
 }
 
+const CREATE_SETTING: &str = r#"mutation C($input: CreateAppSettingInput!) {
+  createAppSetting(input: $input) { success error appSetting { id key value } }
+}"#;
+
+const UPDATE_SETTING: &str = r#"mutation U($id: String!, $input: UpdateAppSettingInput!) {
+  updateAppSetting(id: $id, input: $input) { success error appSetting { id key value } }
+}"#;
+
+const UPDATE_SETTINGS: &str = r#"mutation B($where: AppSettingWhereInput, $input: UpdateAppSettingInput!) {
+  updateAppSettings(where: $where, input: $input) { success error affectedCount }
+}"#;
+
+const DELETE_SETTING: &str = r#"mutation D($id: String!) {
+  deleteAppSetting(id: $id) { success error }
+}"#;
+
+const SETTINGS: &str = r#"query S($key: String!) {
+  appSettings(where: { key: { eq: $key } }) { edges { node { id key value } } }
+}"#;
+
+/// A write the server refused: a GraphQL error, or a result that says it did not succeed.
+fn refused(response: &common::GqlResponse, root: &str) -> bool {
+    !response.errors().is_empty() || response.data()[root]["success"] == false
+}
+
+async fn stored(admin: &mut common::GqlClient, key: &str) -> Option<String> {
+    let data = admin.query(SETTINGS, json!({ "key": key })).await;
+    data["appSettings"]["edges"][0]["node"]["value"]
+        .as_str()
+        .map(str::to_string)
+}
+
+async fn scheduler_enabled(app: &TestApp) -> bool {
+    librarian::jobs::auto_settings::AutoDownloadSettings::load(&app.db)
+        .await
+        .enabled
+}
+
+#[test]
+fn automatic_downloads_only_turn_on_through_a_reviewed_scope() {
+    common::run_app_test(|| async {
+        let app = TestApp::start().await;
+        let mut admin = app.admin_client().await;
+        let admin_id = admin.user_id.clone().expect("admin id");
+        let library = create_library(&mut admin, &admin_id).await;
+        let show = create_show(&mut admin, &admin_id, &library, "Backlog").await;
+        for number in 1..=4 {
+            create_episode(&mut admin, &show, 1, number, "2020-01-0", false).await;
+        }
+        let set = admin
+            .query(SET, json!({ "input": { "showId": show, "mode": "ALL" } }))
+            .await;
+        assert_eq!(set["setShowMonitoring"]["success"], true, "{set}");
+        let key = "auto_download.enabled";
+
+        // Direct creation, on in any spelling the scheduler reads: refused, nothing stored.
+        for value in ["true", "\"on\"", "\"1\"", " true "] {
+            let attempt = admin
+                .post(
+                    CREATE_SETTING,
+                    json!({ "input": { "key": key, "value": value, "category": "auto_download" } }),
+                )
+                .await;
+            assert!(
+                refused(&attempt, "createAppSetting"),
+                "{value}: {attempt:?}"
+            );
+            assert_eq!(stored(&mut admin, key).await, None, "{value} was stored");
+        }
+        assert!(!scheduler_enabled(&app).await);
+
+        // Server code outside the confirmation is held to the same rule.
+        let internal = librarian::graphql::entities::AppSetting::insert(
+            &app.db,
+            librarian::graphql::entities::CreateAppSettingInput {
+                key: key.to_string(),
+                value: "true".to_string(),
+                description: None,
+                category: "auto_download".to_string(),
+            },
+        )
+        .await;
+        assert!(internal.is_err(), "an internal write turned it on");
+        assert_eq!(stored(&mut admin, key).await, None);
+
+        // Another setting renamed onto the switch while it reads as on: refused.
+        let flag = admin
+            .query(
+                CREATE_SETTING,
+                json!({ "input": { "key": "custom.flag", "value": "true", "category": "auto_download" } }),
+            )
+            .await;
+        assert_eq!(flag["createAppSetting"]["success"], true, "{flag}");
+        let flag_id = flag["createAppSetting"]["appSetting"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let renamed = admin
+            .post(
+                UPDATE_SETTING,
+                json!({ "id": flag_id, "input": { "key": key } }),
+            )
+            .await;
+        assert!(refused(&renamed, "updateAppSetting"), "{renamed:?}");
+        assert_eq!(
+            stored(&mut admin, "custom.flag").await.as_deref(),
+            Some("true")
+        );
+        assert_eq!(stored(&mut admin, key).await, None);
+
+        // Off is an ordinary setting, and so are the others.
+        let off = admin
+            .query(
+                CREATE_SETTING,
+                json!({ "input": { "key": key, "value": "false", "category": "auto_download" } }),
+            )
+            .await;
+        assert_eq!(off["createAppSetting"]["success"], true, "{off}");
+        let switch_id = off["createAppSetting"]["appSetting"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let interval = admin
+            .query(
+                CREATE_SETTING,
+                json!({ "input": { "key": "auto_download.interval_minutes", "value": "30", "category": "auto_download" } }),
+            )
+            .await;
+        assert_eq!(interval["createAppSetting"]["success"], true, "{interval}");
+
+        // Updating the switch on, alone or in bulk: refused and rolled back.
+        let update = admin
+            .post(
+                UPDATE_SETTING,
+                json!({ "id": switch_id, "input": { "value": "true" } }),
+            )
+            .await;
+        assert!(refused(&update, "updateAppSetting"), "{update:?}");
+        let bulk = admin
+            .post(
+                UPDATE_SETTINGS,
+                json!({ "where": { "category": { "eq": "auto_download" } }, "input": { "value": "true" } }),
+            )
+            .await;
+        assert!(refused(&bulk, "updateAppSettings"), "{bulk:?}");
+        assert_eq!(stored(&mut admin, key).await.as_deref(), Some("false"));
+        assert_eq!(
+            stored(&mut admin, "auto_download.interval_minutes")
+                .await
+                .as_deref(),
+            Some("30"),
+            "the refused bulk write changed nothing"
+        );
+        assert!(!scheduler_enabled(&app).await);
+
+        // A reviewed scope turns it on.
+        let reviewed = admin.query(SCOPE, json!({})).await;
+        assert_eq!(
+            reviewed["automaticDownloadScope"]["targets"], 4,
+            "{reviewed}"
+        );
+        let token = reviewed["automaticDownloadScope"]["token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let applied = admin
+            .query(
+                CONFIRM,
+                json!({ "input": { "token": token, "enable": true } }),
+            )
+            .await;
+        assert_eq!(
+            applied["confirmAutomaticDownloadScope"]["success"], true,
+            "{applied}"
+        );
+        assert_eq!(stored(&mut admin, key).await.as_deref(), Some("true"));
+        assert!(scheduler_enabled(&app).await);
+
+        // While on, saving it on again and other settings are ordinary writes.
+        let again = admin
+            .query(
+                UPDATE_SETTING,
+                json!({ "id": switch_id, "input": { "value": "true", "description": "Kept on" } }),
+            )
+            .await;
+        assert_eq!(again["updateAppSetting"]["success"], true, "{again}");
+
+        // Turning it off is always allowed; turning it back on needs another review.
+        let disabled = admin
+            .query(
+                UPDATE_SETTING,
+                json!({ "id": switch_id, "input": { "value": "false" } }),
+            )
+            .await;
+        assert_eq!(disabled["updateAppSetting"]["success"], true, "{disabled}");
+        assert!(!scheduler_enabled(&app).await);
+        let reenable = admin
+            .post(
+                UPDATE_SETTING,
+                json!({ "id": switch_id, "input": { "value": "true" } }),
+            )
+            .await;
+        assert!(refused(&reenable, "updateAppSetting"), "{reenable:?}");
+        assert_eq!(stored(&mut admin, key).await.as_deref(), Some("false"));
+
+        // The backlog grows after the review: the old token cannot turn it back on.
+        create_episode(&mut admin, &show, 2, 1, "2021-01-0", false).await;
+        let stale = admin
+            .query(
+                CONFIRM,
+                json!({ "input": { "token": token, "enable": true } }),
+            )
+            .await;
+        assert_eq!(
+            stale["confirmAutomaticDownloadScope"]["success"], false,
+            "{stale}"
+        );
+        assert_eq!(stale["confirmAutomaticDownloadScope"]["changed"], true);
+        assert_eq!(
+            stale["confirmAutomaticDownloadScope"]["scope"]["targets"],
+            5
+        );
+        assert_eq!(stored(&mut admin, key).await.as_deref(), Some("false"));
+
+        // Deleting the switch is turning it off.
+        let deleted = admin
+            .query(DELETE_SETTING, json!({ "id": switch_id }))
+            .await;
+        assert_eq!(deleted["deleteAppSetting"]["success"], true, "{deleted}");
+        assert_eq!(stored(&mut admin, key).await, None);
+        assert!(!scheduler_enabled(&app).await);
+
+        app.shutdown().await;
+    });
+}
+
 async fn create_library(admin: &mut common::GqlClient, user_id: &str) -> String {
     let created = admin
         .query(

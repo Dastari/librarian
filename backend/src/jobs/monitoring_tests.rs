@@ -903,9 +903,124 @@ async fn the_preview_reports_sources_that_are_turned_off() {
     assert_eq!(preview.targets, 1);
 
     source(&db, "On indexer", true).await;
-    let preview = preview_scope(&db, &[], now()).await.unwrap();
-    assert_eq!(preview.sources_enabled, 1);
-    assert_eq!(preview.sources_disabled, 1);
+    let turned_on = preview_scope(&db, &[], now()).await.unwrap();
+    assert_eq!(turned_on.sources_enabled, 1);
+    assert_eq!(turned_on.sources_disabled, 1);
+    assert_eq!(turned_on.targets, 1);
+
+    // A review that said nothing could be searched is not a review of what the new source would
+    // search: the old token is refused and nothing turns on.
+    assert_ne!(turned_on.token, preview.token);
+    match confirm_scope(&db, &[], &preview.token, true, now())
+        .await
+        .unwrap()
+    {
+        ConfirmOutcome::Changed { preview } => assert_eq!(preview.sources_enabled, 1),
+        other => panic!("expected the source change to be caught, got {other:?}"),
+    }
+    assert_eq!(setting(&db, "auto_download.enabled").await, None);
+    assert!(!AutoDownloadSettings::load(&db).await.enabled);
+}
+
+#[tokio::test]
+async fn a_large_backlog_that_grows_after_review_is_not_turned_on() {
+    let db = database().await;
+    let library = library(&db).await;
+    let backlog = show(&db, &library, "Backlog", AutoDownloadMode::All).await;
+    for number in 1..=50 {
+        episode(
+            &db,
+            &backlog,
+            1,
+            number,
+            Some(now() - Duration::days(400)),
+            false,
+        )
+        .await;
+    }
+    let reviewed = preview_scope(&db, &[], now()).await.unwrap();
+    assert_eq!(reviewed.targets, 50);
+
+    // A metadata refresh adds a season to an everything-missing show after the review.
+    for number in 1..=10 {
+        episode(
+            &db,
+            &backlog,
+            2,
+            number,
+            Some(now() - Duration::days(30)),
+            false,
+        )
+        .await;
+    }
+    match confirm_scope(&db, &[], &reviewed.token, true, now())
+        .await
+        .unwrap()
+    {
+        ConfirmOutcome::Changed { preview } => assert_eq!(preview.targets, 60),
+        other => panic!("expected the larger backlog to be caught, got {other:?}"),
+    }
+    assert_eq!(setting(&db, "auto_download.enabled").await, None);
+}
+
+fn setting_row(key: &str, value: &str) -> AppSetting {
+    AppSetting {
+        id: "setting".to_string(),
+        key: key.to_string(),
+        value: value.to_string(),
+        description: None,
+        category: "auto_download".to_string(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    }
+}
+
+#[test]
+fn a_stored_value_is_on_when_the_scheduler_would_read_it_as_on() {
+    for on in [
+        "true", " true ", "\"true\"", "\"on\"", "\"YES\"", "\"1\"", "on",
+    ] {
+        assert!(setting_value_is_on(on), "{on} turns it on");
+    }
+    for off in [
+        "false",
+        "\"off\"",
+        "0",
+        "1",
+        "null",
+        "",
+        "\"sometimes\"",
+        "{}",
+    ] {
+        assert!(!setting_value_is_on(off), "{off} does not turn it on");
+    }
+}
+
+#[test]
+fn only_a_write_that_turns_automatic_downloads_on_is_refused() {
+    let enabled = |value: &str| setting_row("auto_download.enabled", value);
+    let off = enabled("false");
+    let on = enabled("true");
+
+    // Created on, or switched on: refused.
+    assert!(refuse_unreviewed_activation(None, Some(&on)).is_err());
+    assert!(refuse_unreviewed_activation(Some(&off), Some(&on)).is_err());
+    assert!(refuse_unreviewed_activation(Some(&off), Some(&enabled("\"on\""))).is_err());
+    // Another row renamed onto the setting while its value reads as on: refused.
+    let other = setting_row("custom.flag", "true");
+    assert!(refuse_unreviewed_activation(Some(&other), Some(&on)).is_err());
+
+    // Turning it off, creating it off, leaving it on and other settings: allowed.
+    assert!(refuse_unreviewed_activation(Some(&on), Some(&off)).is_ok());
+    assert!(refuse_unreviewed_activation(None, Some(&off)).is_ok());
+    assert!(refuse_unreviewed_activation(Some(&on), Some(&on)).is_ok());
+    assert!(refuse_unreviewed_activation(Some(&on), None).is_ok());
+    assert!(
+        refuse_unreviewed_activation(Some(&on), Some(&setting_row("custom.flag", "true"))).is_ok()
+    );
+    let interval = setting_row("auto_download.interval_minutes", "30");
+    assert!(refuse_unreviewed_activation(None, Some(&interval)).is_ok());
+    assert!(refuse_unreviewed_activation(None, Some(&setting_row("custom.flag", "true"))).is_ok());
 }
 
 async fn source(db: &Database, name: &str, enabled: bool) {

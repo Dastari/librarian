@@ -78,7 +78,11 @@ export function DownloadsSettings() {
     const baseline = defaults.current;
     const edited = (fields: Array<[keyof Values, string, ((value: number) => number)?]>) => Object.fromEntries(fields.filter(([field]) => !Object.is(values[field], baseline[field])).map(([field, key, toStored]) => [key, toStored ? toStored(values[field] as number) : values[field]]));
     await torrent.save(edited([["sessionDir", "torrent.session_dir"], ["listenPort", "torrent.listen_port"], ["enableDht", "torrent.enable_dht"], ["maxConcurrent", "torrent.max_concurrent"], ["downloadLimit", "torrent.download_limit"], ["uploadLimit", "torrent.upload_limit"], ["seedRatioLimit", "torrent.seed_ratio_limit"], ["seedTime", "torrent.seed_time_minutes", secondsToMinutes], ["removeAfterImport", "torrent.remove_after_import"]]));
-    await auto.save(edited([["autoEnabled", "auto_download.enabled"], ["autoInterval", "auto_download.interval_minutes", secondsToMinutes], ["autoBackoff", "auto_download.search_backoff_minutes", secondsToMinutes], ["airGrace", "auto_download.air_grace_minutes", secondsToMinutes], ["airWindow", "auto_download.air_window_days"], ["airRetry", "auto_download.air_retry_minutes", secondsToMinutes], ["maxGrabs", "auto_download.max_concurrent_grabs"], ["hourlySearchBudget", "auto_download.hourly_search_budget"], ["onlyMissingFiles", "auto_download.only_missing_files"]]));
+    // Turning automatic downloads on only happens by confirming a reviewed scope (the switch opens
+    // that review, and the server refuses the write otherwise); the form only ever turns it off.
+    const autoEntries = edited([["autoEnabled", "auto_download.enabled"], ["autoInterval", "auto_download.interval_minutes", secondsToMinutes], ["autoBackoff", "auto_download.search_backoff_minutes", secondsToMinutes], ["airGrace", "auto_download.air_grace_minutes", secondsToMinutes], ["airWindow", "auto_download.air_window_days"], ["airRetry", "auto_download.air_retry_minutes", secondsToMinutes], ["maxGrabs", "auto_download.max_concurrent_grabs"], ["hourlySearchBudget", "auto_download.hourly_search_budget"], ["onlyMissingFiles", "auto_download.only_missing_files"]]);
+    if (autoEntries["auto_download.enabled"] === true) delete autoEntries["auto_download.enabled"];
+    await auto.save(autoEntries);
     defaults.current = values;
     toast.success("Settings saved");
   } });

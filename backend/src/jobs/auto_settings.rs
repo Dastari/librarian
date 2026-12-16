@@ -92,7 +92,12 @@ fn number(values: &HashMap<String, Value>, key: &str) -> Option<i64> {
 }
 
 fn flag(values: &HashMap<String, Value>, key: &str) -> Option<bool> {
-    match values.get(key)? {
+    flag_value(values.get(key)?)
+}
+
+/// How the scheduler reads an on/off value: a JSON boolean, or one of the usual words.
+pub fn flag_value(value: &Value) -> Option<bool> {
+    match value {
         Value::Bool(value) => Some(*value),
         Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => Some(true),

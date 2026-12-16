@@ -12,6 +12,10 @@
 //!   scheduler would hunt right now, by library and title, with what is left out and why, and a
 //!   token over that exact scope. Previewing writes nothing and grabs nothing. Confirming re-runs
 //!   the preview and refuses if the scope changed since it was reviewed.
+//! - **The activation guard** ([`refuse_unreviewed_activation`]): `auto_download.enabled` only goes
+//!   from off to on through [`confirm_scope`]. Every other write of the setting (the generic
+//!   `createAppSetting`/`updateAppSetting`/`updateAppSettings`, a key rename, internal code) that
+//!   would leave it on when it was off is refused inside its transaction by the app's mutation hook.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -36,6 +40,11 @@ use super::auto_schedule::{
 use super::auto_settings::{AutoDownloadSettings, SETTING_ENABLED};
 
 const BYTES_PER_MB: i64 = 1024 * 1024;
+
+tokio::task_local! {
+    /// Set only while [`confirm_scope`] turns automatic downloads on for a scope it just rechecked.
+    static CONFIRMED_ACTIVATION: ();
+}
 
 /// A quality profile's `(minSizeMb, maxSizeMb)`, keyed by `(title override, library)`.
 type ProfileSizes = HashMap<(Option<String>, String), (Option<i32>, Option<i32>)>;
@@ -471,8 +480,14 @@ fn candidate_title(candidate: &WantedCandidate) -> Option<TitleRef> {
     })
 }
 
-/// A token over the exact scope: every item that would be searched, and every title left out.
-pub fn scope_token(items: &BTreeSet<String>, excluded: &BTreeSet<TitleRef>) -> String {
+/// A token over the exact scope: every item that would be searched, every title left out and every
+/// source that is turned on (a review that said "no source is on" is not one of what a newly
+/// turned-on source would search).
+pub fn scope_token(
+    items: &BTreeSet<String>,
+    excluded: &BTreeSet<TitleRef>,
+    enabled_sources: &BTreeSet<String>,
+) -> String {
     let mut hasher = Sha256::new();
     for item in items {
         hasher.update(b"item:");
@@ -482,6 +497,11 @@ pub fn scope_token(items: &BTreeSet<String>, excluded: &BTreeSet<TitleRef>) -> S
     for title in excluded {
         hasher.update(b"exclude:");
         hasher.update(title.key().as_bytes());
+        hasher.update(b"\n");
+    }
+    for source in enabled_sources {
+        hasher.update(b"source:");
+        hasher.update(source.as_bytes());
         hasher.update(b"\n");
     }
     hex::encode(hasher.finalize())
@@ -797,7 +817,7 @@ pub async fn preview_scope(
         unmonitored_items,
         sources_enabled: 0,
         sources_disabled: 0,
-        token: scope_token(&items, &excluded),
+        token: String::new(),
     };
     for title in titles.iter().filter(|title| !title.excluded) {
         let library = libraries
@@ -836,13 +856,16 @@ pub async fn preview_scope(
     preview.libraries = libraries;
     preview.titles = titles;
 
+    let mut enabled_sources = BTreeSet::new();
     for source in Source::query(db.pool()).fetch_all().await? {
         if source.enabled {
             preview.sources_enabled += 1;
+            enabled_sources.insert(source.id);
         } else {
             preview.sources_disabled += 1;
         }
     }
+    preview.token = scope_token(&items, &excluded, &enabled_sources);
     Ok(preview)
 }
 
@@ -970,11 +993,48 @@ pub async fn confirm_scope(
         }
     }
     if enable {
-        set_enabled(db, true).await?;
+        CONFIRMED_ACTIVATION
+            .scope((), set_enabled(db, true))
+            .await?;
     }
     let preview = preview_scope(db, &[], now).await?;
     Ok(ConfirmOutcome::Applied {
         turned_off,
         preview,
     })
+}
+
+// ===========================================================================
+// The activation guard
+// ===========================================================================
+
+/// Whether a stored `auto_download.enabled` value turns automatic downloads on. Read as the
+/// scheduler reads it (JSON, then [`flag_value`]); text that is not JSON is read as a bare word, so
+/// a value a later reader might accept is never let through.
+pub fn setting_value_is_on(value: &str) -> bool {
+    let value = serde_json::from_str::<serde_json::Value>(value.trim())
+        .unwrap_or_else(|_| serde_json::Value::String(value.to_string()));
+    super::auto_settings::flag_value(&value) == Some(true)
+}
+
+fn row_is_on(row: Option<&AppSetting>) -> bool {
+    row.is_some_and(|row| row.key == SETTING_ENABLED && setting_value_is_on(&row.value))
+}
+
+/// Refuse a write of one app setting row that would turn automatic downloads on without a reviewed
+/// scope: the row was not an `auto_download.enabled` that was on, and afterwards it is. Covers a
+/// create, a value change, a key renamed onto the setting and each row of a bulk update. Turning it
+/// off, deleting it, leaving it on and every other setting are untouched. Only [`confirm_scope`],
+/// after rechecking the reviewed token, may turn it on.
+pub fn refuse_unreviewed_activation(
+    before: Option<&AppSetting>,
+    after: Option<&AppSetting>,
+) -> std::result::Result<(), &'static str> {
+    if !row_is_on(after) || row_is_on(before) || CONFIRMED_ACTIVATION.try_with(|_| ()).is_ok() {
+        return Ok(());
+    }
+    Err(
+        "Automatic downloads are turned on by reviewing what they would download \
+         (Settings › Downloads, confirmAutomaticDownloadScope), not by editing the setting.",
+    )
 }

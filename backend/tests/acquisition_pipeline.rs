@@ -905,7 +905,7 @@ fn the_scheduler_does_nothing_until_switched_on_then_grabs_and_leaves_a_trail() 
         );
         assert!(torrent_by_hash(&mut admin, &release.info_hash).await["id"].is_null());
 
-        set_auto_download_setting(&mut admin, "auto_download.enabled", "true").await;
+        enable_auto_download(&mut admin).await;
 
         let data = admin
             .wait_until(
@@ -1057,7 +1057,7 @@ fn an_rss_feed_grabs_exactly_what_is_wanted() {
             bad.errors()
         );
 
-        set_auto_download_setting(&mut admin, "auto_download.enabled", "true").await;
+        enable_auto_download(&mut admin).await;
 
         let data = admin
             .wait_until(
@@ -1133,15 +1133,27 @@ fn torrent_query() -> String {
     )
 }
 
-async fn set_auto_download_setting(admin: &mut GqlClient, key: &str, value: &str) {
+/// Turn automatic downloads on the only way the server allows: review the scope, then confirm it
+/// (design.md Q159). Writing `auto_download.enabled` directly is refused.
+async fn enable_auto_download(admin: &mut GqlClient) {
+    let scope = admin
+        .query("query S { automaticDownloadScope { token } }", json!({}))
+        .await;
+    let token = scope["automaticDownloadScope"]["token"]
+        .as_str()
+        .expect("scope token")
+        .to_string();
     let result = admin
         .query(
-            "mutation S($input: CreateAppSettingInput!) { createAppSetting(input: $input) \
-             { success error } }",
-            json!({ "input": { "key": key, "value": value, "category": "auto_download" } }),
+            "mutation C($input: ConfirmAutomaticDownloadScopeInput!) { \
+             confirmAutomaticDownloadScope(input: $input) { success error } }",
+            json!({ "input": { "token": token, "enable": true } }),
         )
         .await;
-    assert_eq!(result["createAppSetting"]["success"], true, "{result}");
+    assert_eq!(
+        result["confirmAutomaticDownloadScope"]["success"], true,
+        "{result}"
+    );
 }
 
 async fn start_app(options: &TestAppOptions) -> TestApp {

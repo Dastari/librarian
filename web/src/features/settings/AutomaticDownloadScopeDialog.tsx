@@ -64,7 +64,11 @@ export function AutomaticDownloadScopeDialog({ open, onOpenChange, purpose, onCo
   useEffect(() => { if (open) setExcluded(new Map()); }, [open]);
   const excludeTitles = useMemo(() => [...excluded.values()], [excluded]);
   const { data, previousData, loading, refetch } = useQuery(AutomaticDownloadScopeDocument, { variables: { excludeTitles }, skip: !open });
-  const scope = (data ?? previousData)?.automaticDownloadScope;
+  // While a changed selection is being worked out the previous scope stays on screen, but it is not
+  // the one that would be confirmed: submitting waits for the scope of what is ticked now.
+  const current = data?.automaticDownloadScope;
+  const scope = current ?? previousData?.automaticDownloadScope;
+  const refreshing = !current && scope != null;
   const [confirm, { loading: confirming }] = useMutation(ConfirmAutomaticDownloadScopeDocument);
 
   const toggle = (title: Title, include: boolean) => setExcluded((current) => {
@@ -75,9 +79,9 @@ export function AutomaticDownloadScopeDialog({ open, onOpenChange, purpose, onCo
   });
 
   const submit = async () => {
-    if (!scope) return;
+    if (!current) return;
     try {
-      const { data: result } = await confirm({ variables: { input: { token: scope.token, excludeTitles, enable: purpose === "enable" } } });
+      const { data: result } = await confirm({ variables: { input: { token: current.token, excludeTitles, enable: purpose === "enable" } } });
       const payload = result?.confirmAutomaticDownloadScope;
       if (payload?.changed) {
         toast.warning(payload.error ?? "What would be downloaded has changed. Review it again.");
@@ -98,7 +102,7 @@ export function AutomaticDownloadScopeDialog({ open, onOpenChange, purpose, onCo
   };
 
   const busy = loading && !scope;
-  const disabledReason = confirming ? "Saving" : busy ? "Working out what would download" : purpose === "review" && excluded.size === 0 ? "Untick a title to turn it off" : undefined;
+  const disabledReason = confirming ? "Saving" : busy ? "Working out what would download" : refreshing ? "Updating what would download" : purpose === "review" && excluded.size === 0 ? "Untick a title to turn it off" : undefined;
   const titles = scope?.titles ?? [];
 
   return (

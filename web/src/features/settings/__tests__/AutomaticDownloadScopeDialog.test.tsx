@@ -22,6 +22,7 @@ const scope = (extra: Record<string, unknown> = {}) => ({
 
 const mocks = vi.hoisted(() => ({
   scope: null as unknown,
+  previous: null as unknown,
   variables: [] as unknown[],
   refetch: vi.fn(),
   confirm: vi.fn(),
@@ -30,6 +31,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/graphql/live/hooks", () => ({
   useLiveQuery: (_document: unknown, options: { variables: unknown }) => {
     mocks.variables.push(options.variables);
+    if (mocks.scope === null) return { loading: true, data: undefined, previousData: { automaticDownloadScope: mocks.previous }, refetch: mocks.refetch };
     return { loading: false, data: { automaticDownloadScope: mocks.scope }, refetch: mocks.refetch };
   },
 }));
@@ -44,6 +46,7 @@ describe("AutomaticDownloadScopeDialog", () => {
     vi.clearAllMocks();
     mocks.variables = [];
     mocks.scope = scope();
+    mocks.previous = null;
   });
 
   it("describes sizes and each title's scope", () => {
@@ -80,6 +83,27 @@ describe("AutomaticDownloadScopeDialog", () => {
     await userEvent.click(screen.getByRole("button", { name: "Turn on" }));
     await waitFor(() => expect(mocks.refetch).toHaveBeenCalled());
     expect(onConfirmed).not.toHaveBeenCalled();
+  });
+
+  it("does not confirm the previous scope while the changed selection is worked out", async () => {
+    mocks.scope = null;
+    mocks.previous = scope({ token: "previous" });
+    render(<AutomaticDownloadScopeDialog open onOpenChange={vi.fn()} purpose="enable" />, { wrapper });
+    // The previous scope stays on screen, but it is not what would be turned on.
+    expect(screen.getByText(/241 items would be searched for now/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Turn on" }));
+    expect(mocks.confirm).not.toHaveBeenCalled();
+  });
+
+  it("does not report success or close when the server refuses", async () => {
+    mocks.confirm.mockResolvedValue({ data: { confirmAutomaticDownloadScope: { success: false, changed: false, error: "Refused", turnedOff: 0, scope: null } } });
+    const onConfirmed = vi.fn();
+    const onOpenChange = vi.fn();
+    render(<AutomaticDownloadScopeDialog open onOpenChange={onOpenChange} purpose="enable" onConfirmed={onConfirmed} />, { wrapper });
+    await userEvent.click(screen.getByRole("button", { name: "Turn on" }));
+    await waitFor(() => expect(mocks.confirm).toHaveBeenCalled());
+    expect(onConfirmed).not.toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalledWith(false);
   });
 
   it("warns when no source is turned on", () => {
