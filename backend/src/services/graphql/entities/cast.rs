@@ -1284,33 +1284,11 @@ async fn control_cast_session(
             }
             SessionCommand::Play => {
                 status.player_state = "PLAYING".into();
-                cast.dlna_play(
-                    &operation,
-                    &claims.receiver_address,
-                    claims.receiver_port,
-                    endpoints,
-                    stream_path,
-                    *start_offset,
-                    *duration,
-                    *last_volume,
-                    *last_muted,
-                )
-                .await
+                cast.dlna_set_paused(&operation, &managed, false).await
             }
             SessionCommand::Pause => {
                 status.player_state = "PAUSED".into();
-                cast.dlna_pause(
-                    &operation,
-                    &claims.receiver_address,
-                    claims.receiver_port,
-                    endpoints,
-                    stream_path,
-                    *start_offset,
-                    *duration,
-                    *last_volume,
-                    *last_muted,
-                )
-                .await
+                cast.dlna_set_paused(&operation, &managed, true).await
             }
             SessionCommand::Seek(position) => {
                 status.current_position =

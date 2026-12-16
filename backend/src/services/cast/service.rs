@@ -223,13 +223,13 @@ impl Default for CastServiceConfig {
 pub(crate) enum CastSessionProtocol {
     GoogleCast,
     Dlna {
-        endpoints: describe::DlnaEndpoints,
+        endpoints: Arc<describe::DlnaEndpoints>,
         /// Path portion of the delivered stream URL (for takeover detection).
         stream_path: String,
         /// Base stream URL without `startSeconds` (for progressive seek-by-reload).
         base_stream_url: String,
         /// DIDL-Lite template for progressive seek-by-reload.
-        media_item: DlnaMediaItem,
+        media_item: Arc<DlnaMediaItem>,
         /// True when delivering progressive remux/transcode instead of direct file bytes.
         is_progressive: bool,
         /// Offset in seconds applied via `-ss` on progressive streams.
@@ -559,10 +559,10 @@ impl CastService {
                 text_tracks: Vec::new(),
                 active_subtitle_id: None,
                 protocol: CastSessionProtocol::Dlna {
-                    endpoints,
+                    endpoints: Arc::new(endpoints),
                     stream_path,
                     base_stream_url,
-                    media_item,
+                    media_item: Arc::new(media_item),
                     is_progressive,
                     start_offset,
                     duration,
@@ -1634,8 +1634,8 @@ impl CastService {
         let endpoints = endpoints.clone();
         let item = item.clone();
         self.run_async_device_command(operation, address, port, move |ip, _| async move {
-            let scoped = dlna::validate_stored_endpoints(&endpoints, ip)
-                .map_err(anyhow::Error::new)?;
+            let scoped =
+                dlna::validate_stored_endpoints(&endpoints, ip).map_err(anyhow::Error::new)?;
             let av = scoped.av_transport.as_ref().ok_or_else(|| {
                 anyhow::Error::new(CastError::new(
                     CastFailure::Rejected,
@@ -1646,18 +1646,17 @@ impl CastService {
             dlna.set_av_transport_uri(av, &item.stream_url, &didl)
                 .await
                 .map_err(anyhow::Error::new)?;
-            dlna.play_for_launch(av)
-                .await
-                .map_err(anyhow::Error::new)?;
+            dlna.play_for_launch(av).await.map_err(anyhow::Error::new)?;
             // Direct streams seek via AVTransport::Seek; progressive streams already carry startSeconds.
-            if !is_progressive && start_position > 0.5 {
-                if let Err(error) = dlna.seek(av, start_position).await {
-                    warn!(
-                        failure = error.failure.code(),
-                        detail = error.detail(),
-                        "DLNA renderer did not accept initial Seek after Play; continuing from start"
-                    );
-                }
+            if !is_progressive
+                && start_position > 0.5
+                && let Err(error) = dlna.seek(av, start_position).await
+            {
+                warn!(
+                    failure = error.failure.code(),
+                    detail = error.detail(),
+                    "DLNA renderer did not accept initial Seek after Play; continuing from start"
+                );
             }
             let duration = dlna
                 .get_position_info(av)
@@ -1675,83 +1674,54 @@ impl CastService {
         .await
     }
 
-    pub async fn dlna_play(
+    pub(crate) async fn dlna_set_paused(
         &self,
         operation: &Arc<CastSessionOperation>,
-        address: &str,
-        port: u16,
-        endpoints: &describe::DlnaEndpoints,
-        expected_stream_path: &str,
-        start_offset: f64,
-        fallback_duration: Option<f64>,
-        fallback_volume: f64,
-        fallback_muted: bool,
+        session: &ManagedCastSession,
+        paused: bool,
     ) -> Result<Option<CastRemoteStatus>> {
+        let CastSessionProtocol::Dlna {
+            endpoints,
+            stream_path,
+            start_offset,
+            duration,
+            last_volume,
+            last_muted,
+            ..
+        } = &session.protocol
+        else {
+            anyhow::bail!("Expected a DLNA session");
+        };
         let dlna = self.dlna.clone();
-        let endpoints = endpoints.clone();
-        let expected_stream_path = expected_stream_path.to_string();
-        self.run_async_device_command(operation, address, port, move |ip, _| async move {
-            let scoped =
-                dlna::validate_stored_endpoints(&endpoints, ip).map_err(anyhow::Error::new)?;
-            let av = scoped.av_transport.as_ref().ok_or_else(|| {
-                anyhow::Error::new(CastError::new(
-                    CastFailure::Rejected,
-                    "DLNA renderer does not advertise AVTransport",
-                ))
-            })?;
-            dlna.play(av).await.map_err(anyhow::Error::new)?;
-            Ok(dlna
-                .status(
-                    &scoped,
-                    Some(&expected_stream_path),
-                    start_offset,
-                    fallback_duration,
-                    fallback_volume,
-                    fallback_muted,
-                )
-                .await
-                .ok())
-        })
-        .await
-    }
-
-    pub async fn dlna_pause(
-        &self,
-        operation: &Arc<CastSessionOperation>,
-        address: &str,
-        port: u16,
-        endpoints: &describe::DlnaEndpoints,
-        expected_stream_path: &str,
-        start_offset: f64,
-        fallback_duration: Option<f64>,
-        fallback_volume: f64,
-        fallback_muted: bool,
-    ) -> Result<Option<CastRemoteStatus>> {
-        let dlna = self.dlna.clone();
-        let endpoints = endpoints.clone();
-        let expected_stream_path = expected_stream_path.to_string();
-        self.run_async_device_command(operation, address, port, move |ip, _| async move {
-            let scoped =
-                dlna::validate_stored_endpoints(&endpoints, ip).map_err(anyhow::Error::new)?;
-            let av = scoped.av_transport.as_ref().ok_or_else(|| {
-                anyhow::Error::new(CastError::new(
-                    CastFailure::Rejected,
-                    "DLNA renderer does not advertise AVTransport",
-                ))
-            })?;
-            dlna.pause(av).await.map_err(anyhow::Error::new)?;
-            Ok(dlna
-                .status(
-                    &scoped,
-                    Some(&expected_stream_path),
-                    start_offset,
-                    fallback_duration,
-                    fallback_volume,
-                    fallback_muted,
-                )
-                .await
-                .ok())
-        })
+        let endpoints = Arc::clone(endpoints);
+        let path = stream_path.clone();
+        let (offset, duration, volume, muted) =
+            (*start_offset, *duration, *last_volume, *last_muted);
+        let claims = &session.claims;
+        self.run_async_device_command(
+            operation,
+            &claims.receiver_address,
+            claims.receiver_port,
+            move |ip, _| async move {
+                let scoped =
+                    dlna::validate_stored_endpoints(&endpoints, ip).map_err(anyhow::Error::new)?;
+                let av = scoped.av_transport.as_ref().ok_or_else(|| {
+                    anyhow::Error::new(CastError::new(
+                        CastFailure::Rejected,
+                        "DLNA renderer does not advertise AVTransport",
+                    ))
+                })?;
+                if paused {
+                    dlna.pause(av).await.map_err(anyhow::Error::new)?;
+                } else {
+                    dlna.play(av).await.map_err(anyhow::Error::new)?;
+                }
+                Ok(dlna
+                    .status(&scoped, Some(&path), offset, duration, volume, muted)
+                    .await
+                    .ok())
+            },
+        )
         .await
     }
 

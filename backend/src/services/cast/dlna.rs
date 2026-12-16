@@ -774,10 +774,11 @@ pub fn parse_soap_response(
                             _ => {}
                         }
                     }
-                } else if saw_response && path.len() == 4 {
-                    if let Some(field) = path.last() {
-                        fields.insert(field.clone(), value);
-                    }
+                } else if saw_response
+                    && path.len() == 4
+                    && let Some(field) = path.last()
+                {
+                    fields.insert(field.clone(), value);
                 }
                 path.pop();
                 text.clear();
@@ -1249,15 +1250,13 @@ impl DlnaClient {
         // Detect another controller loading a different URI onto the renderer.
         if let (Some(expected_path), Some(track_uri)) =
             (expected_stream_path, position.track_uri.as_deref())
+            && let Ok(parsed) = Url::parse(track_uri)
+            && parsed.path() != expected_path
         {
-            if let Ok(parsed) = Url::parse(track_uri) {
-                if parsed.path() != expected_path {
-                    return Err(CastError::new(
-                        CastFailure::SessionEnded,
-                        "DLNA renderer switched to a different TrackURI",
-                    ));
-                }
-            }
+            return Err(CastError::new(
+                CastFailure::SessionEnded,
+                "DLNA renderer switched to a different TrackURI",
+            ));
         }
 
         let player_state = match transport.transport_state.as_str() {
