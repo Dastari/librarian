@@ -143,6 +143,12 @@ pub struct Show {
     #[graphql(name = "autoDownloadMode")]
     pub auto_download_mode: AutoDownloadMode,
 
+    /// RFC 3339 instant the show was enrolled for future episodes (`FUTURE` mode): episodes that
+    /// air on or after it are hunted. Set by `setShowMonitoring`, never by a metadata refresh.
+    #[graphql(name = "monitorFrom")]
+    #[filterable(type = "date")]
+    pub monitor_from: Option<String>,
+
     /// Optional quality profile override; falls back to
     /// `Library.qualityProfileId` (then the seeded default) when unset.
     #[graphql(name = "qualityProfileId")]
@@ -351,7 +357,8 @@ pub struct AddTvShowInput {
     /// TVMaze show ID
     #[graphql(name = "tvmazeId")]
     pub tvmaze_id: i32,
-    /// Auto-download mode for episodes
+    /// Auto-download mode for episodes. Defaults to `NONE`; choose episodes afterwards with
+    /// `setShowMonitoring`.
     #[graphql(name = "autoDownloadMode")]
     pub auto_download_mode: Option<AutoDownloadMode>,
     /// Optional path override for the show
@@ -423,7 +430,8 @@ impl ShowMetadataMutations {
             .await
             .map_err(|e| async_graphql::Error::new(e.to_string()))?;
 
-        let monitor_type = input.auto_download_mode.unwrap_or(AutoDownloadMode::All);
+        // Nothing is enrolled unless the caller says so (design.md Q157).
+        let monitor_type = input.auto_download_mode.unwrap_or(AutoDownloadMode::None);
 
         match metadata
             .add_tv_show_from_provider(AddTvShowOptions {

@@ -19,7 +19,8 @@ import { assertSuccess, errorMessage } from "@/lib/graphql/errors";
 import { useLiveQuery as useQuery } from "@/lib/graphql/live/hooks";
 import { withoutAction } from "@/lib/actions/withoutAction";
 
-import { AutoDownloadField, DownloadSettingsFields } from "./entity/DownloadSettings";
+import { DownloadSettingsFields } from "./entity/DownloadSettings";
+import { ShowMonitoringRow } from "./entity/ShowMonitoringRow";
 import { changedFields, yearValue } from "./entity/metadataInput";
 import { MetadataTagsField, MetadataTextareaField, MetadataTextField } from "./entity/MetadataFields";
 import { useTitleFiles } from "./entity/useTitleFiles";
@@ -44,7 +45,6 @@ const valuesOf = (show: Show) => ({
   overview: show.overview ?? "",
   genres: show.genres,
   lockedFields: show.lockedFields ?? [],
-  autoDownloadMode: show.autoDownloadMode,
   qualityProfileId: show.qualityProfileId ?? "",
 });
 
@@ -90,14 +90,13 @@ function LoadedShowSettings({ show, open, onOpenChange, chosenTab, onTabChange, 
     defaultValues: valuesOf(show),
     validators: { onDynamic: schema },
     onSubmit: async ({ value, formApi }) => {
-      const { year, autoDownloadMode, ...input } = changedFields(valuesOf(show), value);
+      const { year, ...input } = changedFields(valuesOf(show), value);
       const { data } = await update({
         variables: {
           id: show.id,
           input: {
             ...input,
             ...(year !== undefined ? { year: yearValue(value.year) } : {}),
-            ...(autoDownloadMode ? { autoDownloadMode, autoDownload: autoDownloadMode !== "NONE" } : {}),
             // A picture chosen while the form was open keeps its lock.
             ...(input.lockedFields !== undefined ? { lockedFields: withArtworkLocks(value.lockedFields, show.lockedFields) } : {}),
           },
@@ -145,10 +144,10 @@ function LoadedShowSettings({ show, open, onOpenChange, chosenTab, onTabChange, 
       content: <ArtworkSettings target={{ entityType: "SHOW", entityId: show.id, title: show.name }} active={open && tab === "artwork"} related={seasonArtwork} />,
     },
     {
-      value: "downloads", label: "Downloads", icon: <IconDownload />, fields: ["autoDownloadMode", "qualityProfileId"],
+      value: "downloads", label: "Downloads", icon: <IconDownload />, fields: ["qualityProfileId"],
       content: (
         <DownloadSettingsFields libraryId={show.libraryId} scope={{ showId: show.id }} active={open && tab === "downloads"}
-          mode={<form.AppField name="autoDownloadMode">{() => <AutoDownloadField />}</form.AppField>}
+          mode={<ShowMonitoringRow showId={show.id} showName={show.name} mode={show.autoDownloadMode} monitorFrom={show.monitorFrom} />}
           profile={(options) => <form.AppField name="qualityProfileId">{(field) => <field.SelectField label="Quality profile" options={options} />}</form.AppField>}
         />
       ),

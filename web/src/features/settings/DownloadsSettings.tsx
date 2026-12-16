@@ -19,6 +19,7 @@ import { useIsAdmin } from "@/lib/auth/useSession";
 import { errorMessage } from "@/lib/graphql/errors";
 
 import { AutoDownloadStatus } from "./AutoDownloadStatus";
+import { AutomaticDownloadScopeDialog } from "./AutomaticDownloadScopeDialog";
 import { BlockedReleases } from "./BlockedReleases";
 import { MoveDownloadsDialog } from "./MoveDownloadsDialog";
 import { RecoveryFailures } from "./RecoveryFailures";
@@ -84,6 +85,8 @@ function AdminDownloadsSettings() {
   const auto = useAppSettings("auto_download");
   const [trigger, { loading: triggering }] = useMutation(TriggerAutoDownloadDocument);
   const [movingDownloads, setMovingDownloads] = useState(false);
+  // Turning automatic downloads on goes through a preview of what it would search for (Q159).
+  const [scopeReview, setScopeReview] = useState<"enable" | "review" | null>(null);
   const downloadDir = torrent.values.get("torrent.download_dir") ?? "";
   // The download folder's disk or share and its free space (design.md Q146).
   const downloadVolume = useSettingsConnection(EntityStorageVolumeListDocument, { where: { holdsDownloads: { eq: true } } }, (data) => data.storageVolumes);
@@ -97,7 +100,11 @@ function AdminDownloadsSettings() {
     const baseline = defaults.current;
     const edited = (fields: Array<[keyof Values, string, ((value: number) => number)?]>) => Object.fromEntries(fields.filter(([field]) => !Object.is(values[field], baseline[field])).map(([field, key, toStored]) => [key, toStored ? toStored(values[field] as number) : values[field]]));
     await torrent.save(edited([["sessionDir", "torrent.session_dir"], ["listenPort", "torrent.listen_port"], ["enableDht", "torrent.enable_dht"], ["maxConcurrent", "torrent.max_concurrent"], ["downloadLimit", "torrent.download_limit"], ["uploadLimit", "torrent.upload_limit"], ["seedRatioLimit", "torrent.seed_ratio_limit"], ["seedTime", "torrent.seed_time_minutes", secondsToMinutes], ["removeAfterImport", "torrent.remove_after_import"]]));
-    await auto.save(edited([["autoEnabled", "auto_download.enabled"], ["autoInterval", "auto_download.interval_minutes", secondsToMinutes], ["autoBackoff", "auto_download.search_backoff_minutes", secondsToMinutes], ["airGrace", "auto_download.air_grace_minutes", secondsToMinutes], ["airWindow", "auto_download.air_window_days"], ["airRetry", "auto_download.air_retry_minutes", secondsToMinutes], ["maxGrabs", "auto_download.max_concurrent_grabs"], ["maxRetriesPerTarget", "auto_download.max_retries_per_target"], ["hourlySearchBudget", "auto_download.hourly_search_budget"], ["onlyMissingFiles", "auto_download.only_missing_files"]]));
+    // Turning automatic downloads on only happens by confirming a reviewed scope (the switch opens
+    // that review, and the server refuses the write otherwise); the form only ever turns it off.
+    const autoEntries = edited([["autoEnabled", "auto_download.enabled"], ["autoInterval", "auto_download.interval_minutes", secondsToMinutes], ["autoBackoff", "auto_download.search_backoff_minutes", secondsToMinutes], ["airGrace", "auto_download.air_grace_minutes", secondsToMinutes], ["airWindow", "auto_download.air_window_days"], ["airRetry", "auto_download.air_retry_minutes", secondsToMinutes], ["maxGrabs", "auto_download.max_concurrent_grabs"], ["maxRetriesPerTarget", "auto_download.max_retries_per_target"], ["hourlySearchBudget", "auto_download.hourly_search_budget"], ["onlyMissingFiles", "auto_download.only_missing_files"]]);
+    if (autoEntries["auto_download.enabled"] === true) delete autoEntries["auto_download.enabled"];
+    await auto.save(autoEntries);
     defaults.current = values;
     toast.success("Settings saved");
   } });
@@ -156,11 +163,21 @@ function AdminDownloadsSettings() {
           width="readable"
           description="Librarian watches for what you want and sends the best match to the download client, on a schedule and from your RSS feeds. Feeds and sources are set up under Sources."
         >
-          <form.AppField name="autoEnabled">{(field) => <field.SwitchRow label="Search and download automatically" description="Off by default, and shows what the server does. Turned on, Librarian searches every wanted title once an hour and also searches each new episode, and each wanted movie out on digital or disc, shortly after it comes out: your feeds first, then your indexers within the hourly search limit, retrying less often over the following days. It downloads the best release your quality profile accepts. While off, nothing searches or downloads on its own (feeds are still read into their catalogue, and recommendations are still looked up); Search now and Run now still work." />}</form.AppField>
+          <form.AppField name="autoEnabled" listeners={{ onChange: ({ value }) => {
+            if (value && !defaults.current.autoEnabled) {
+              form.setFieldValue("autoEnabled", false);
+              setScopeReview("enable");
+            }
+          } }}>{(field) => <field.SwitchRow label="Search and download automatically" description="Off by default, and shows what the server does. Turned on, Librarian searches every wanted title once an hour and also searches each new episode, and each wanted movie out on digital or disc, shortly after it comes out: your feeds first, then your indexers within the hourly search limit, retrying less often over the following days. It downloads the best release your quality profile accepts. While off, nothing searches or downloads on its own (feeds are still read into their catalogue, and recommendations are still looked up); Search now and Run now still work." />}</form.AppField>
           <SettingRow
             label="Recent activity"
             description={<AutoDownloadStatus settings={auto.values} />}
             control={<Button size="sm" variant="secondary" onPress={() => void runNow()} isPending={triggering}><IconPlay size="md" /> Run now</Button>}
+          />
+          <SettingRow
+            label="Monitored titles"
+            description="What would be searched for, by library and title, with what is left out and why. Nothing changes until you confirm."
+            control={<Button size="sm" variant="secondary" onPress={() => setScopeReview("review")}>Review…</Button>}
           />
           <form.AppField name="autoInterval">{() => <DurationRow label="Check everything every" description="A full sweep of every wanted title." units={["d", "h", "m"]} defaultUnit="m" />}</form.AppField>
           <form.AppField name="autoBackoff">{() => <DurationRow label="Search a missing item again after" description="Keeps one missing item from being searched on every sweep." units={["d", "h", "m"]} defaultUnit="m" />}</form.AppField>
@@ -207,6 +224,7 @@ function AdminDownloadsSettings() {
       </Form>
       <RecoveryFailures settings={auto.values} maxRetries={Math.min(20, Math.max(1, Math.round(asNumber(auto.values.get("auto_download.max_retries_per_target"), 3))))} />
       <BlockedReleases />
+      <AutomaticDownloadScopeDialog open={scopeReview !== null} onOpenChange={(open) => { if (!open) setScopeReview(null); }} purpose={scopeReview ?? "review"} onConfirmed={async () => { await auto.refetch(); }} />
       <MoveDownloadsDialog open={movingDownloads} onOpenChange={setMovingDownloads} current={downloadDir} />
     </SettingsPage>
   );
@@ -215,7 +233,8 @@ function AdminDownloadsSettings() {
 /** What each choice on a show, album, audiobook or movie does once automatic downloading is on. */
 function AutoDownloadGuide() {
   const rows: Array<[string, string]> = [
-    ["Shows, albums and audiobooks", `Set per title.  Off: ${MODE_HELP.NONE}  Wanted only: ${MODE_HELP.WANTED}  Everything missing: ${MODE_HELP.ALL}`],
+    ["Shows", `Set per show.  Off: ${MODE_HELP.NONE}  Chosen episodes: ${MODE_HELP.WANTED}  Future episodes: ${MODE_HELP.FUTURE}  Everything missing: ${MODE_HELP.ALL}  A library scan never turns this on.`],
+    ["Albums and audiobooks", `Set per title.  Off: ${MODE_HELP.NONE}  Wanted only: ${MODE_HELP.WANTED}  Everything missing: ${MODE_HELP.ALL}`],
     ["Movies", "A movie is downloaded when it is monitored and wanted. When its digital or disc release date is known it is searched from that day, like a new episode; otherwise once its release date has passed."],
     ["New episodes", "Searched after they air plus the wait above: your feeds first, then your indexers within the hourly search limit, then more and more rarely for the days above, then on the ordinary schedule. Nothing tells you about a new episode that has not turned up until a day has passed, and a notice you dismiss is not raised again."],
     ["Always", "Only the best release your quality profile accepts is taken; blocklisted releases are never taken again. Each search, grab and reason for skipping appears under Activity."],

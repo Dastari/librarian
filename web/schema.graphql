@@ -251,7 +251,8 @@ input AddTvShowInput {
 	"""
 	tvmazeId: Int!
 	"""
-	Auto-download mode for episodes
+	Auto-download mode for episodes. Defaults to `NONE`; choose episodes afterwards with
+	`setShowMonitoring`.
 	"""
 	autoDownloadMode: AutoDownloadMode
 	"""
@@ -1267,6 +1268,106 @@ enum AutoDownloadMode {
 	Auto-download only wanted items
 	"""
 	WANTED
+	"""
+	Auto-download episodes that air on or after the show's `monitorFrom` cutoff, plus any
+	episode explicitly flagged wanted (design.md Q157). Albums and audiobooks treat it as
+	`WANTED`.
+	"""
+	FUTURE
+}
+
+"""
+What the scheduler would hunt if automatic downloads were on now.
+"""
+type AutomaticDownloadScope {
+	"""
+	Whether automatic downloads are on already.
+	"""
+	enabled: Boolean!
+	libraries: [AutomaticDownloadScopeLibrary!]!
+	titles: [AutomaticDownloadScopeTitle!]!
+	targets: Int!
+	maxBytes: Int
+	unsizedTargets: Int!
+	upcoming: Int!
+	ignored: Int!
+	inFlight: Int!
+	"""
+	Titles with missing items that are not monitored, and their items: never searched.
+	"""
+	unmonitoredTitles: Int!
+	unmonitoredItems: Int!
+	sourcesEnabled: Int!
+	sourcesDisabled: Int!
+	"""
+	Identifies this exact scope; `confirmAutomaticDownloadScope` must present it back.
+	"""
+	token: String!
+}
+
+"""
+One library's share of the scope (excluded titles left out).
+"""
+type AutomaticDownloadScopeLibrary {
+	id: String!
+	name: String!
+	titles: Int!
+	targets: Int!
+	maxBytes: Int
+	"""
+	Targets whose quality profile states no maximum size.
+	"""
+	unsizedTargets: Int!
+}
+
+"""
+One monitored title in the scope.
+"""
+type AutomaticDownloadScopeTitle {
+	kind: MonitoredTitleKind!
+	id: String!
+	name: String!
+	libraryId: String!
+	"""
+	The title's monitoring choice; movies that are monitored and wanted say `WANTED`.
+	"""
+	mode: AutoDownloadMode!
+	"""
+	When a `FUTURE` show was enrolled: episodes airing from then on are hunted.
+	"""
+	monitorFrom: String
+	"""
+	Items the next pass would search for.
+	"""
+	targets: Int!
+	"""
+	Seasons of those episodes (shows only).
+	"""
+	seasons: [Int!]!
+	"""
+	Selected but ignored, so never searched.
+	"""
+	ignored: Int!
+	"""
+	Selected but not out yet: searched once they air or are released.
+	"""
+	upcoming: Int!
+	"""
+	Selected and out, but a download is already in flight.
+	"""
+	inFlight: Int!
+	"""
+	Most the targets could take, from the quality profile's maximum size (null: no maximum).
+	"""
+	maxBytes: Int
+	"""
+	Least, from the profile's minimum size (null: no minimum).
+	"""
+	minBytes: Int
+	"""
+	Left out at the reviewer's request; turned off when the scope is confirmed.
+	"""
+	excluded: Boolean!
 }
 
 type BackupCapabilities {
@@ -3036,6 +3137,7 @@ input CreateShowInput {
 	status: String
 	autoDownload: Boolean!
 	autoDownloadMode: AutoDownloadMode!
+	monitorFrom: String
 	qualityProfileId: String
 	path: String
 }
@@ -6652,6 +6754,24 @@ input MetadataCacheWhereInput {
 	Logical NOT of condition
 	"""
 	not: MetadataCacheWhereInput
+}
+
+"""
+One title, by kind and id.
+"""
+input MonitoredTitleInput {
+	kind: MonitoredTitleKind!
+	id: String!
+}
+
+"""
+The kind of a monitored title.
+"""
+enum MonitoredTitleKind {
+	SHOW
+	MOVIE
+	ALBUM
+	AUDIOBOOK
 }
 
 input MoveDownloadsInput {
@@ -16362,6 +16482,40 @@ type SessionInvalidation {
 	kind: String!
 }
 
+"""
+How to monitor one show.
+"""
+input SetShowMonitoringInput {
+	showId: String!
+	"""
+	`NONE` off; `WANTED` only the seasons and episodes chosen; `FUTURE` episodes airing from now
+	on (plus any chosen); `ALL` everything missing.
+	"""
+	mode: AutoDownloadMode!
+	"""
+	Whole seasons to download (`WANTED`, or extra for `FUTURE`).
+	"""
+	seasons: [Int!]! = []
+	"""
+	Single episodes to download (`WANTED`, or extra for `FUTURE`).
+	"""
+	episodeIds: [String!]! = []
+}
+
+type SetShowMonitoringPayload {
+	success: Boolean!
+	error: String
+	show: Show
+	"""
+	Chosen episodes that are out: the next search can look for them.
+	"""
+	aired: Int!
+	"""
+	Chosen episodes that are not out yet: searched once they air.
+	"""
+	upcoming: Int!
+}
+
 input SetTemporaryPasswordInput {
 	userId: String!
 	password: String!
@@ -16422,6 +16576,11 @@ type Show {
 	status: String
 	autoDownload: Boolean!
 	autoDownloadMode: AutoDownloadMode!
+	"""
+	RFC 3339 instant the show was enrolled for future episodes (`FUTURE` mode): episodes that
+	air on or after it are hunted. Set by `setShowMonitoring`, never by a metadata refresh.
+	"""
+	monitorFrom: String
 	"""
 	Optional quality profile override; falls back to
 	`Library.qualityProfileId` (then the seeded default) when unset.
@@ -16521,6 +16680,7 @@ input ShowWhereInput {
 	contentRating: StringFilter
 	status: StringFilter
 	autoDownload: BoolFilter
+	monitorFrom: DateFilter
 	qualityProfileId: StringFilter
 	createdAt: DateFilter
 	updatedAt: DateFilter
@@ -21116,6 +21276,7 @@ input UpdateShowInput {
 	status: String
 	autoDownload: Boolean
 	autoDownloadMode: AutoDownloadMode
+	monitorFrom: String
 	qualityProfileId: String
 	path: String
 }

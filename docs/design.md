@@ -209,7 +209,7 @@ The `schedule_sync` service refreshes seven days of TVmaze country broadcast/loc
 
 `jobs::auto_download` is the single search-and-grab path (scheduled loop, `triggerAutoDownload`, and `searchMissing` all run it):
 
-- **What is hunted** is decided by `autoDownloadMode` on the parent Show/Album/Audiobook; movies keep `monitored` + `wanted`. `NONE` never hunts, `WANTED` hunts only children flagged `wanted`, and `ALL` treats every missing, non-ignored, already-aired/released child as wanted — flipping `wanted = true` on those rows so status reflects reality (a future episode becomes wanted on its own once its air date passes). `autoDownload` stays the master switch and is normalised against the mode on read: mode `NONE` implies `autoDownload = false`, any other mode implies `true`.
+- **What is hunted** is decided by `autoDownloadMode` on the parent Show/Album/Audiobook; movies keep `monitored` + `wanted`. `NONE` never hunts, `WANTED` hunts only children flagged `wanted`, `FUTURE` (shows) hunts episodes airing on or after the show's `monitorFrom` plus any flagged `wanted`, and `ALL` treats every missing, non-ignored, already-aired/released child as wanted — `ALL` and `FUTURE` flip `wanted = true` on the rows they select so status reflects reality (a future episode becomes wanted on its own once its air date passes). `autoDownload` stays the master switch and is normalised against the mode on read: mode `NONE` implies `autoDownload = false`, any other mode implies `true`. Nothing is enrolled by importing or scanning (Q157); the choice and the scope preview are in Q158 and Q159.
 - **Season packs** are hunted first when a season has at least 3 missing episodes or at least half its aired episodes missing *and* the profile allows packs. Both "Show S02" and "Show Season 2" are queried; a grabbed pack sets `season` and `showId` on the `Torrent` row and suppresses per-episode grabs for that season until it resolves. Only if no pack is grabbed does the job fall back to per-episode searches.
 - **Search backoff**: a target is not re-searched more often than every 6 hours. The per-target timestamps live in the `auto_download.search_state` app setting so a restart does not reset them. `searchMissing` ignores the backoff.
 - **Seeding obligations**: a grab records the source's `minimumRatio` and `minimumSeedTime` (seconds, stored as `Torrent.minimumSeedTimeMinutes`) so the seeding-policy loop can honour a private tracker's floor. Share ratio is computed from `Torrent.uploadedBytesTotal`, a cumulative counter the db-sync loop keeps monotonic across restarts (librqbit's `uploadedBytes` is per-session and resets), never from the session counter alone.
@@ -1157,7 +1157,7 @@ when the filesystem can provide one. If a filesystem cannot provide modification
 fallback signal.
 
 ### Q68: What does `autoDownloadMode` mean for a Show/Album/Audiobook, and how does it relate to `autoDownload`?
-**Answer:** `autoDownloadMode` is authoritative and `autoDownload` is the normalised master switch. `NONE` = never hunt (implies `autoDownload = false`); `WANTED` = hunt only children already flagged `wanted`; `ALL` = every child that is missing (no `mediaFileId`), not `ignored`, and already aired/released is automatically treated as wanted — `jobs::auto_download` writes `wanted = true` on those rows through the entity layer so the stored status matches what the hunt is doing, which also means a future episode becomes wanted by itself once it has aired and its grace period (Q81) has passed. Items with no air/release date at all are treated as released (back-catalogue entries frequently have none). Movies are unchanged: `monitored` + `wanted`. The job normalises the pair on read (`normalize_auto_download`); the frontend sets both fields together.
+**Answer:** `autoDownloadMode` is authoritative and `autoDownload` is the normalised master switch. `NONE` = never hunt (implies `autoDownload = false`); `WANTED` = hunt only children already flagged `wanted`; `FUTURE` (shows only; albums and audiobooks treat it as `WANTED`) = episodes airing on or after `Show.monitorFrom`, plus any flagged `wanted` (Q158); `ALL` = every child that is missing (no `mediaFileId`), not `ignored`, and already aired/released is automatically treated as wanted — `jobs::auto_download` writes `wanted = true` on those rows through the entity layer so the stored status matches what the hunt is doing, which also means a future episode becomes wanted by itself once it has aired and its grace period (Q81) has passed. Items with no air/release date at all are treated as released (back-catalogue entries frequently have none). Movies are unchanged: `monitored` + `wanted`. The job normalises the pair on read (`normalize_auto_download`); the frontend sets both fields together.
 
 ### Q69: How often may the same wanted item be searched for?
 **Answer:** At most once every `auto_download.search_backoff_minutes` (default 360, i.e. 6 hours) per target, or every `auto_download.air_retry_minutes` (default 60) while an episode is inside its post-air window (Q81). `jobs::auto_download` keeps a `target key -> last searched at` map in the `auto_download.search_state` app setting (written through the `AppSetting` entity, so it survives restarts and is visible/clearable in settings). Keys are `episode:<id>`, `movie:<id>`, `track:<id>`, `audiobook:<id>` and `show:<id>:s<season>` for season packs; entries older than 30 days are pruned on write. The `searchMissing` mutation and the retry sweep's re-hunt ignore the backoff, so a user pressing "search" always gets a real search.
@@ -3905,3 +3905,74 @@ changed to answer it: every area reads what the server already records.
   required source credentials are no longer named here (that needs decryption); Settings › Downloads' readiness still
   names them. Imports cover torrents only; Usenet downloads are not counted yet. NAS reachability is the last recorded
   result, so a share that goes down between uses shows only once the next read or test fails.
+
+### Q157: Does importing or scanning a library ever enrol titles for automatic download?
+**Answer:** No. Monitoring is a choice someone makes, never a side effect of finding files or refreshing metadata.
+- **Scan-discovered titles start off.** A show, album or audiobook a library scan or identification creates gets
+  `autoDownloadMode = NONE` (`library_scan::SCAN_DISCOVERED_MODE`); a movie gets `monitored = false`
+  (`SCAN_DISCOVERED_MOVIE_MONITORED`), so `wanted` is false too. Before this, a scanned show was imported as
+  `WANTED` with every provider episode flagged wanted, so every gap in an imported library was hunted.
+- **Rescans preserve explicit choices.** Adding a show that is already in the library returns it untouched (mode,
+  cutoff and flags) and only backfills episodes. A provider sync (add, refresh, artwork backfill) creates a newly
+  listed episode with `wanted = false` (`providers::new_episode_wanted_default`) and writes back each existing
+  episode's stored `wanted` unchanged; it never writes `autoDownloadMode` or `monitorFrom`.
+- **`addTvShow` defaults to `NONE`** when no mode is given (it used to default to `ALL`).
+- **Existing intent is never reset.** Titles enrolled by the old behaviour stay as they are. Settings › Downloads ›
+  Monitored titles lists every monitored title with what it would search for (Q159); an administrator unticks the
+  ones to turn off and confirms. Turning a title off sets its mode to `NONE` (movies: `monitored = false`) and keeps
+  its `wanted` flags as recorded intent.
+
+### Q158: What are a show's monitoring choices, and how are they applied?
+**Answer:** `setShowMonitoring(input: { showId, mode, seasons, episodeIds })` (the show's owner or an admin) is the
+only bulk enrolment. The add flow ("Download automatically") and the show's Downloads tab both open the same chooser.
+- **Off (`NONE`)**: nothing is hunted; `wanted` flags are kept as they are.
+- **Chosen episodes (`WANTED`)**: exactly the seasons and episodes picked. Missing, non-ignored episodes get
+  `wanted = selected`, so the choice replaces the previous one. An empty choice is refused. Later provider episodes
+  are not added.
+- **Future episodes (`FUTURE`)**: every episode airing on or after the cutoff, plus any picked. The cutoff is fixed at
+  enrolment (`Show.monitorFrom`, RFC 3339). Re-saving `FUTURE` keeps the original cutoff so nothing in between is
+  lost. Earlier missing episodes that were not picked are set unwanted. An exact `airStamp` is compared exactly; a bare
+  `airDate` counts from the cutoff's day; an undated episode waits for a date. Episodes a later sync adds are
+  selected by the same rule, so a premiere already listed and an episode announced after enrolment are both hunted
+  once they air and their grace period passes (Q81). A `FUTURE` mode written without a cutoff selects only the
+  flagged episodes.
+- **Everything missing (`ALL`)**: every missing, non-ignored episode once aired; it takes no selection.
+- **Always**: episodes with a file and ignored episodes are never touched. Episode flags are written before the
+  show's mode, so a pass in between never sees the new mode with the old selection. The reply counts the chosen
+  episodes that are out (`aired`) and not out yet (`upcoming`). The add flow searches straight away only when
+  something is out.
+- Which episodes a mode selects is decided in one place, `jobs::monitoring::show_selects_episode`, used by the hunt
+  and the preview.
+
+### Q159: How is the scope of automatic downloads previewed and confirmed?
+**Answer:** `automaticDownloadScope(excludeTitles)` (admin) runs the hunt's own discovery in preview mode
+(`HuntScope::preview`): the same eligibility, timing, ignored, file, blocklist and in-flight rules, but no `wanted`
+flag is written, nothing is searched or grabbed and no backoff state changes. It returns:
+- per library: titles, items and a size estimate;
+- per monitored title: mode, items to search, their seasons, and what is held back (not out yet, already
+  downloading, ignored);
+- totals, plus unmonitored titles and their missing items (never searched);
+- enabled and disabled sources (with none enabled nothing can be searched; the scope is still shown);
+- a size estimate from each title's quality profile, `maxSizeMb × items` (per episode for packs), with items whose
+  profile has no maximum counted separately;
+- a `token`: SHA-256 over every item that would be searched, every excluded title and every enabled source.
+
+`confirmAutomaticDownloadScope(input: { token, excludeTitles, enable })` works the preview out again with the same
+exclusions. If the token differs (a selection, mode, file, air date or download changed), nothing is written and the
+new scope is returned with `changed = true` (a source turned on or off since the review counts as a change). Otherwise each excluded title is turned off (Q157) and, with `enable`,
+`auto_download.enabled` is set to true. In Settings › Downloads, switching automatic downloads on opens this review
+instead of saving the switch; turning it off saves as before. Monitored titles › Review opens the same review
+without turning anything on; the dialog does not confirm while a changed selection is still being worked out, and
+the form never writes the switch on.
+
+The review is a server lock, not only the interface's path. The app's mutation hook checks every `AppSetting` row a
+write creates or updates, inside that write's transaction: if the row was not an `auto_download.enabled` that read
+as on (read as the scheduler reads it; text that is not JSON is read as a bare word) and afterwards it is, the write
+fails with `FORBIDDEN` and is rolled back. That covers `createAppSetting`, `updateAppSetting`, a key renamed onto the
+setting, every row of `updateAppSettings`, and server code. Only `confirm_scope`, after the token matched, may turn
+it on (a task-local marker around its one write). Turning it off, deleting it, saving it on again while it is on,
+and every other setting are unaffected; the scheduler only reads the setting. A refused or stale submission
+therefore leaves automatic downloads exactly as they were. Not covered: an offline backup restore (it writes rows
+below the entity layer and reproduces the state that was backed up) and the small window between the recheck and
+the write inside `confirm_scope`.
+

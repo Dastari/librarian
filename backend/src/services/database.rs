@@ -4468,6 +4468,22 @@ impl MutationHook for AppMutationHook {
             if event.phase == MutationPhase::Before {
                 Self::require_admin_account_write(ctx, event.entity_name, &event.action)?;
             }
+            if event.phase == MutationPhase::After
+                && event.entity_name == "AppSetting"
+                && matches!(event.action, ChangeAction::Created | ChangeAction::Updated)
+            {
+                // Inside the write's transaction, per row (bulk updates included): an error here
+                // rolls the whole write back, so automatic downloads are only turned on through
+                // a reviewed scope (design.md Q159).
+                let before = event.before::<AppSetting>()?;
+                let after = event.after::<AppSetting>()?;
+                crate::jobs::monitoring::refuse_unreviewed_activation(before, after).map_err(
+                    |message| {
+                        async_graphql::Error::new(message)
+                            .extend_with(|_, extensions| extensions.set("code", "FORBIDDEN"))
+                    },
+                )?;
+            }
             match (&event.phase, &event.action, event.entity_name) {
                 (MutationPhase::Before, ChangeAction::Deleted, "Library") => {
                     Self::cleanup_library_children(hook_ctx, &event.id).await?;

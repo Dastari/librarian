@@ -386,6 +386,11 @@ pub enum AutoDownloadMode {
     /// Auto-download only wanted items
     #[graphql(name = "WANTED")]
     Wanted,
+    /// Auto-download episodes that air on or after the show's `monitorFrom` cutoff, plus any
+    /// episode explicitly flagged wanted (design.md Q157). Albums and audiobooks treat it as
+    /// `WANTED`.
+    #[graphql(name = "FUTURE")]
+    Future,
 }
 
 impl std::fmt::Display for AutoDownloadMode {
@@ -394,6 +399,7 @@ impl std::fmt::Display for AutoDownloadMode {
             Self::None => write!(f, "none"),
             Self::All => write!(f, "all"),
             Self::Wanted => write!(f, "wanted"),
+            Self::Future => write!(f, "future"),
         }
     }
 }

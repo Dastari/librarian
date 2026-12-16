@@ -16,12 +16,12 @@ use crate::services::graphql::mutations::{
     DeviceActionMutations, DownloadsMoveMutations, DownloadsMoveQueries, FeedMutations,
     FilesystemMutations, LibraryScanMutations, MaintenanceMutations, NotificationFeedMutations,
     QualityMutations, RecommendationMutations, ServerConnectionMutations, ServerConnectionQueries,
-    ServerUpdateMutations, ServerUpdateQueries, SubtitleActionMutations, ProtectedActionMutations, UsenetMutations,
+    ServerUpdateMutations, ServerUpdateQueries, SubtitleActionMutations, ProtectedActionMutations, MonitoringMutations, UsenetMutations,
 };
 use crate::services::graphql::queries::{
     AcquisitionReadinessQueries, ArtworkQueries, BackupQueries, ContentStatusQueries,
     FilesystemQueries, GenreQueries, ResumeQueries, SourceCapabilityQueries, StatisticsQueries,
-    SystemHealthQueries,
+    MonitoringQueries, SystemHealthQueries,
 };
 use crate::services::graphql::subscriptions::filesystem::FilesystemChangeBroker;
 use crate::services::graphql::subscriptions::{
@@ -132,8 +132,8 @@ macro_rules! librarian_schema_roots {
         // Written only by the capacity job (Q146): a client must not fake a reading.
         StorageVolume,
     ],
-    extra_query_types: [ArtworkQueries, FilesystemQueries, ServerConnectionQueries, DownloadsMoveQueries, SourceCustomQueries, BackupQueries, ContentStatusQueries, ResumeQueries, SourceCapabilityQueries, GenreQueries, StatisticsQueries, ServerUpdateQueries, AcquisitionReadinessQueries, SystemHealthQueries],
-    extra_mutation_types: [ArtworkMutations, AuthMutations, FilesystemMutations, LibraryScanMutations, TorrentClientMutations, MovieMetadataMutations, PersonMetadataMutations, ShowMetadataMutations, AlbumMetadataMutations, AudiobookMetadataMutations, SourceCustomMutations, CastMutations, BackupMutations, AutoDownloadMutations, QualityMutations, NotificationFeedMutations, MaintenanceMutations, FeedMutations, RecommendationMutations, ServerConnectionMutations, DownloadsMoveMutations, SubtitleActionMutations, DeviceActionMutations, ServerUpdateMutations, AccountMutations, ProtectedActionMutations, UsenetMutations],
+    extra_query_types: [ArtworkQueries, FilesystemQueries, ServerConnectionQueries, DownloadsMoveQueries, SourceCustomQueries, BackupQueries, ContentStatusQueries, ResumeQueries, SourceCapabilityQueries, GenreQueries, StatisticsQueries, ServerUpdateQueries, AcquisitionReadinessQueries, MonitoringQueries, SystemHealthQueries],
+    extra_mutation_types: [ArtworkMutations, AuthMutations, FilesystemMutations, LibraryScanMutations, TorrentClientMutations, MovieMetadataMutations, PersonMetadataMutations, ShowMetadataMutations, AlbumMetadataMutations, AudiobookMetadataMutations, SourceCustomMutations, CastMutations, BackupMutations, AutoDownloadMutations, QualityMutations, NotificationFeedMutations, MaintenanceMutations, FeedMutations, RecommendationMutations, ServerConnectionMutations, DownloadsMoveMutations, SubtitleActionMutations, DeviceActionMutations, ServerUpdateMutations, AccountMutations, ProtectedActionMutations, MonitoringMutations, UsenetMutations],
     extra_subscription_types: [BackupSubscriptions, FilesystemSubscriptions, TorrentRuntimeSubscriptions, SessionSubscriptions, SourceCapabilitySubscriptions],
         }
     };

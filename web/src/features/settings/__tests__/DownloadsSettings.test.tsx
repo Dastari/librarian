@@ -181,9 +181,11 @@ describe("DownloadsSettings", () => {
 
   it("explains what each automatic-download choice does", async () => {
     await mount();
-    expect(await screen.findByText("Shows, albums and audiobooks")).toBeInTheDocument();
+    expect(await screen.findByText("Shows")).toBeInTheDocument();
+    expect(screen.getByText(/Future episodes: .*A library scan never turns this on/)).toBeInTheDocument();
+    expect(screen.getByText("Albums and audiobooks")).toBeInTheDocument();
     expect(screen.getByText(/Wanted only: Only items you mark as wanted/)).toBeInTheDocument();
-    expect(screen.getByText(/Everything missing: Every item without a file/)).toBeInTheDocument();
+    expect(screen.getAllByText(/Everything missing: Every item without a file/).length).toBeGreaterThan(0);
     expect(screen.getByText("Movies")).toBeInTheDocument();
     expect(screen.getByText("New episodes")).toBeInTheDocument();
   });
