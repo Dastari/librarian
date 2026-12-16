@@ -353,7 +353,10 @@ async fn unusable_hardware_is_reported_and_never_selected() {
     assert_eq!(calls(&log, "h264_vaapi"), 0);
     assert_eq!(service.preferred_encoder().await, VideoEncoder::Software);
     let health = service.health().await.unwrap();
-    assert_eq!(health.message.as_deref(), Some(summary.as_str()));
+    // The hardware summary leads; slot and cache use follow it (Q159).
+    let message = health.message.unwrap();
+    assert!(message.starts_with(&summary), "{message}");
+    assert!(message.contains("transcode slots 0/"), "{message}");
 
     // Software preference lists hardware without opening it.
     let temp = tempfile::tempdir().unwrap();

@@ -11,7 +11,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
 use axum::http::header::{
-    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
+    ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE, RETRY_AFTER,
 };
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -33,8 +33,9 @@ use crate::services::library_storage::{
     OpenedRead, StorageErrorKind, is_smb_uri, library_storage, tool_input_path,
 };
 use crate::services::transcode::ffmpeg::{self, MAX_SUBTITLE_BYTES, SubtitleError};
+use crate::services::transcode::service::busy_reason;
 use crate::services::transcode::session::{self, sanitize_segment_name};
-use crate::services::transcode::{TranscodeKind, TranscodeService};
+use crate::services::transcode::{TranscodeBusy, TranscodeKind, TranscodeService};
 
 /// Create media routes
 pub fn router() -> Router<AppState> {
@@ -406,10 +407,15 @@ async fn hls_playlist(
         );
         StatusCode::SERVICE_UNAVAILABLE
     })?;
-    let output_dir = transcode
+    let output_dir = match transcode
         .get_or_start_session_with_audio(&file_id, &input, kind, params.audio_stream)
         .await
-        .map_err(|e| {
+    {
+        Ok(dir) => dir,
+        Err(e) => {
+            if let Some(busy) = busy_reason(&e) {
+                return transcode_busy_response(&file_id, busy);
+            }
             error!(
                 media_file_id = %file_id,
                 error = %e,
@@ -417,8 +423,9 @@ async fn hls_playlist(
                 file_id,
                 e
             );
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
 
     // A stream copy that ffmpeg can't package is restarted once as a full re-encode.
     let playlist_path = match transcode
@@ -443,6 +450,9 @@ async fn hls_playlist(
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         Err(error) => {
+            if let Some(busy) = busy_reason(&error) {
+                return transcode_busy_response(&file_id, busy);
+            }
             error!(
                 media_file_id = %file_id,
                 media_file_path = %media_file.path,
@@ -648,7 +658,7 @@ async fn on_demand_segment_response(
         );
         StatusCode::SERVICE_UNAVAILABLE
     })?;
-    let path = transcode
+    let path = match transcode
         .on_demand_segment(
             &media_file.id,
             &input,
@@ -659,7 +669,12 @@ async fn on_demand_segment_response(
             burn,
         )
         .await
-        .map_err(|e| {
+    {
+        Ok(path) => path.ok_or(StatusCode::NOT_FOUND)?,
+        Err(e) => {
+            if let Some(busy) = busy_reason(&e) {
+                return transcode_busy_response(&media_file.id, busy);
+            }
             error!(
                 media_file_id = %media_file.id,
                 segment,
@@ -669,9 +684,9 @@ async fn on_demand_segment_response(
                 segment,
                 e
             );
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?
-        .ok_or(StatusCode::NOT_FOUND)?;
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
     if !wait_for_nonempty_file(&path, Duration::from_millis(100), ON_DEMAND_SEGMENT_WAIT).await {
         warn!(
             media_file_id = %media_file.id,
@@ -682,14 +697,42 @@ async fn on_demand_segment_response(
         );
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    let bytes = tokio::fs::read(&path)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        // Pruned for space between the check and the read: asking again re-encodes it.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return retry_soon_response(1);
+        }
+        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+    };
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "video/mp2t")
         .header(CACHE_CONTROL, "private, max-age=3600")
         .body(Body::from(bytes))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// A transcode refused for want of a slot or cache space (Q159): `503` with `Retry-After`, so
+/// players back off and ask again instead of failing the stream.
+fn transcode_busy_response(
+    media_file_id: &str,
+    busy: &TranscodeBusy,
+) -> Result<Response, StatusCode> {
+    warn!(
+        media_file_id = %media_file_id,
+        retry_after_secs = busy.retry_after_secs(),
+        "Transcode refused for media file {media_file_id}: {busy}"
+    );
+    retry_soon_response(busy.retry_after_secs())
+}
+
+fn retry_soon_response(retry_after_secs: u64) -> Result<Response, StatusCode> {
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(RETRY_AFTER, retry_after_secs.to_string())
+        .header(CACHE_CONTROL, "no-store")
+        .body(Body::empty())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 

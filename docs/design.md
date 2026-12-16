@@ -3355,3 +3355,42 @@ An unreadable value is logged and read as `software`.
   node exists but cannot be opened and Quick Sync cannot start an MFX session; both are reported as failed probes
   and never selected. Still to check on real Intel hosts (VAAPI, Quick Sync), on NVIDIA under native Linux and in
   Docker (device permissions, `render` group), and with 10-bit/HDR sources through the 8-bit upload.
+
+### Q159: How many transcodes may run at once, and how big may the HLS cache grow?
+**Answer:** Both are bounded and shared by every session (`services/transcode/limits.rs`, `cache.rs`).
+- **Slots:** every `ffmpeg` run (on-demand encode, remux, audio-only conversion, packaged fallback) holds one of
+  `TRANSCODE_MAX_CONCURRENT` slots (default 3). A session owns at most one: a seek, a hardware run's software retry
+  and a packaged run's fallback take over the slot of the run they replace, so none of them queues behind itself.
+  A slot is freed as soon as its run is seen to have ended, is stopped, or its session goes.
+- **Queue:** with every slot taken, up to `TRANSCODE_MAX_QUEUE` requests (default 8) wait first come, first served
+  for up to 15 s; more are refused at once. A request whose client goes away leaves the queue. While a request
+  waits, the encoder of an on-demand session nobody has asked anything of for 20 s (a paused player) is stopped to
+  make room; it restarts where it is next asked for. Packaged runs are never preempted: they cannot resume mid-file.
+- **Idle encoders:** an on-demand encoder with no request for 90 s is stopped; its segments stay.
+- **Cache:** `{CACHE_PATH}/hls` may hold `TRANSCODE_CACHE_MAX_GB` (default 20 GiB) and its volume must keep
+  `TRANSCODE_CACHE_MIN_FREE_GB` (default 2 GiB) free. Every 10 s, and before a run starts when space is short, the
+  cache is measured with no lock held. Over either bound it reclaims, in order: directories no session owns (a
+  minute old); whole sessions not asked for within 2 minutes, least recently used first; then segments of on-demand
+  sessions more than 5 behind the one last asked for (re-encoded if someone seeks back). Packaged sessions are never
+  pruned (their playlist lists every segment), and nothing being watched is evicted. If it still cannot get inside
+  its bounds the cache is "full": new runs are refused until a later pass finds room, while segments already on
+  disk keep being served. Restart still wipes the whole `hls/` tree (sessions are in memory only).
+- **Refusals:** a run refused for a slot or for space is `503` with `Retry-After` (5 s, or 15 s for a full cache),
+  so players back off and retry instead of failing the stream.
+- **Status:** `/healthz` gives signed-in callers `transcode_resources` (slots in use, queued, cache size and free
+  space against the bounds, and counts of refusals, preemptions, idle stops, evictions and pruned segments). The
+  service health message adds a summary; a full cache reports the service as degraded.
+- **Verification:** `tests/transcode_resources.rs` (synthetic media; real ffmpeg reading at playback speed as slow
+  input, stand-ins for failing hardware and copies).
+
+### Q160: How do segment requests avoid stalling each other on the session registry?
+**Answer:** The registry's lock guards only in-memory state. `SessionRegistry::plan_segment` snapshots the session
+under a brief lock, checks whether the segment is on disk and how far the encoder has got on the blocking pool with
+no lock held, then re-takes the lock to decide. A generation number, bumped whenever the run changes (restart, idle
+stop, preemption, pruning), discards a decision made from a stale snapshot. Each session remembers how far its run
+is known to have got, so a scan reads only segments written since the last request rather than every segment from
+where the run started. A missing segment the run has already passed (pruned, or deleted) restarts the encoder there
+instead of waiting for a segment that will never be written again. Stopping processes and deleting directories
+(replace, evict, reap) also happen after the lock is released. Verified by
+`tests/transcode_resources.rs::segment_scans_do_not_stall_other_sessions` (40 000 segments, other sessions' request
+latency measured during the scans).

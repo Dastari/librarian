@@ -266,6 +266,7 @@ async fn async_main() -> anyhow::Result<()> {
                 .clone()
                 .unwrap_or_else(|| "ffmpeg".to_string()),
             hw: transcode_hw_config(&config),
+            limits: crate::services::transcode::TranscodeLimits::from_env(),
             ..TranscodeServiceConfig::default()
         })
         .add_service(BackupServiceConfig {

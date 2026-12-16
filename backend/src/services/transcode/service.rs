@@ -15,12 +15,19 @@
 //!    orphaned (no `Child` process from a previous run can still be alive),
 //!    so `start()` wipes and recreates that directory tree.
 //!
+//! 3. **Resources** — every `limits.sweep_interval`, frees the slots of runs that ended,
+//!    stops on-demand encoders nobody is asking anything of, and keeps the cache inside its
+//!    bounds ([`CacheKeeper`], Q159).
+//!
+//! Every `ffmpeg` run holds one of `limits.max_concurrent` shared slots ([`SlotPool`]).
+//!
 //! `stop()` kills every live `ffmpeg` child via
 //! [`SessionRegistry::kill_all`] so graceful shutdown never leaves an
 //! orphaned transcode process running after the server exits.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -31,9 +38,13 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::services::manager::{HealthStatus, Service, ServiceHealth, ServicesManager};
+use crate::services::transcode::cache::CacheKeeper;
 use crate::services::transcode::ffmpeg;
 use crate::services::transcode::hwaccel::{
     self, HwAccel, HwCapability, HwConfig, HwPreference, VideoEncoder,
+};
+use crate::services::transcode::limits::{
+    Slot, SlotPool, TranscodeBusy, TranscodeLimits, TranscodeResources,
 };
 use crate::services::transcode::session::{
     RunState, SegmentPlan, SessionKey, SessionRegistry, TranscodeKind, TranscodeSession,
@@ -64,6 +75,9 @@ pub struct TranscodeServiceConfig {
     pub reaper_interval_minutes: u64,
     /// Optional hardware encoding (`TRANSCODE_HW_ACCEL`, `TRANSCODE_HW_DEVICE`).
     pub hw: HwConfig,
+    /// Concurrency, queue and cache bounds (`TRANSCODE_MAX_CONCURRENT`, `TRANSCODE_MAX_QUEUE`,
+    /// `TRANSCODE_CACHE_MAX_GB`, `TRANSCODE_CACHE_MIN_FREE_GB`).
+    pub limits: TranscodeLimits,
 }
 
 impl Default for TranscodeServiceConfig {
@@ -74,6 +88,7 @@ impl Default for TranscodeServiceConfig {
             idle_timeout_minutes: 30,
             reaper_interval_minutes: 5,
             hw: HwConfig::default(),
+            limits: TranscodeLimits::default(),
         }
     }
 }
@@ -82,6 +97,7 @@ struct TranscodeRuntime {
     cancel_token: CancellationToken,
     reaper_handle: tokio::task::JoinHandle<()>,
     detect_handle: tokio::task::JoinHandle<()>,
+    resources_handle: tokio::task::JoinHandle<()>,
 }
 
 /// The hardware encoder in use and how it has been doing.
@@ -96,6 +112,10 @@ struct HwRuntime {
 pub struct TranscodeService {
     config: TranscodeServiceConfig,
     sessions: Arc<SessionRegistry>,
+    slots: Arc<SlotPool>,
+    cache: Arc<CacheKeeper>,
+    preempted: Arc<AtomicU64>,
+    idle_stopped: Arc<AtomicU64>,
     starts: tokio::sync::Mutex<HashMap<SessionKey, Weak<tokio::sync::Mutex<()>>>>,
     subtitle_slots: tokio::sync::Semaphore,
     ffmpeg_available: tokio::sync::RwLock<bool>,
@@ -105,8 +125,20 @@ pub struct TranscodeService {
 
 impl TranscodeService {
     pub fn new(_manager: Arc<ServicesManager>, config: TranscodeServiceConfig) -> Self {
+        let sessions = Arc::new(SessionRegistry::new());
         Self {
-            sessions: Arc::new(SessionRegistry::new()),
+            slots: Arc::new(SlotPool::new(
+                config.limits.max_concurrent,
+                config.limits.max_queue,
+            )),
+            cache: Arc::new(CacheKeeper::new(
+                config.cache_path.join("hls"),
+                config.limits.clone(),
+                sessions.clone(),
+            )),
+            preempted: Arc::new(AtomicU64::new(0)),
+            idle_stopped: Arc::new(AtomicU64::new(0)),
+            sessions,
             starts: tokio::sync::Mutex::new(HashMap::new()),
             subtitle_slots: tokio::sync::Semaphore::new(2),
             ffmpeg_available: tokio::sync::RwLock::new(true),
@@ -122,6 +154,75 @@ impl TranscodeService {
     /// The host's hardware encoders and the one in use (`/healthz`, service health).
     pub async fn hw_capability(&self) -> HwCapability {
         self.hw.read().await.capability.clone()
+    }
+
+    /// Slots, queue and cache as they are now (`/healthz`, service health, tests).
+    pub async fn resources(&self) -> TranscodeResources {
+        TranscodeResources {
+            slots_total: self.slots.total(),
+            slots_in_use: self.slots.in_use(),
+            queued: self.slots.queued(),
+            max_queue: self.config.limits.max_queue,
+            sessions: self.sessions.len().await,
+            cache_bytes: self.cache.bytes(),
+            cache_max_bytes: self.config.limits.cache_max_bytes,
+            free_bytes: self.cache.free_bytes(),
+            min_free_bytes: self.config.limits.min_free_bytes,
+            cache_full: self.cache.is_full(),
+            refused: self.slots.refused(),
+            preempted: self.preempted.load(Ordering::Relaxed),
+            idle_encoders_stopped: self.idle_stopped.load(Ordering::Relaxed),
+            sessions_evicted: self.cache.sessions_evicted(),
+            segments_pruned: self.cache.segments_pruned(),
+        }
+    }
+
+    /// Run one resource pass now: free the slots of ended runs, stop idle on-demand encoders
+    /// and bring the cache inside its bounds. The service does this every
+    /// `limits.sweep_interval`; tests call it directly.
+    pub async fn sweep_resources(&self) -> crate::services::transcode::cache::CachePass {
+        let stopped = self
+            .sessions
+            .sweep_runs(self.config.limits.encoder_idle_stop)
+            .await;
+        self.idle_stopped
+            .fetch_add(stopped as u64, Ordering::Relaxed);
+        self.cache.enforce().await
+    }
+
+    /// Number of sessions whose `ffmpeg` is running right now (diagnostics and tests).
+    pub async fn running_encoders(&self) -> usize {
+        self.sessions.running().await
+    }
+
+    /// A slot for a new `ffmpeg` run: refused if the cache has no room, otherwise queued
+    /// first come, first served for up to `limits.queue_wait`. While it waits, the encoder of
+    /// a session that has been quiet for `limits.preempt_after` may be stopped to make room.
+    async fn acquire_slot(&self) -> Result<Slot> {
+        self.cache.admit().await?;
+        let sessions = self.sessions.clone();
+        let preempted = self.preempted.clone();
+        let quiet = self.config.limits.preempt_after;
+        let slot = self
+            .slots
+            .acquire(self.config.limits.queue_wait, || {
+                let sessions = sessions.clone();
+                let preempted = preempted.clone();
+                async move {
+                    if sessions.preempt_quiet_encoder(quiet).await {
+                        preempted.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })
+            .await
+            .inspect_err(|busy| {
+                warn!(
+                    slots = self.slots.total(),
+                    queued = self.slots.queued(),
+                    "Transcode: request refused: {busy}"
+                );
+            })?;
+        Ok(slot)
     }
 
     /// The encoder new on-demand runs start with.
@@ -204,6 +305,7 @@ impl TranscodeService {
         if let Some(dir) = self.sessions.touch_variant(&key).await {
             return Ok(dir);
         }
+        let slot = self.acquire_slot().await?;
 
         let session_id = Uuid::new_v4().to_string();
         let output_dir = self.hls_root().join(&session_id);
@@ -243,6 +345,7 @@ impl TranscodeService {
             output_dir.clone(),
             kind,
             child,
+            Some(slot),
         );
         session.audio_stream = audio_stream;
         self.sessions.insert(session).await;
@@ -328,7 +431,12 @@ impl TranscodeService {
         let dir = match plan {
             SegmentPlan::PastEnd => return Ok(None),
             SegmentPlan::Ready(dir) | SegmentPlan::Wait(dir) => dir,
-            SegmentPlan::Restart(dir) => {
+            SegmentPlan::Restart(dir, slot) => {
+                // A run that was still going passes its slot on; otherwise wait for one.
+                let slot = match slot {
+                    Some(slot) => slot,
+                    None => self.acquire_slot().await?,
+                };
                 let preferred = self.preferred_encoder().await;
                 let encoder = if audio_only {
                     VideoEncoder::Software
@@ -356,9 +464,13 @@ impl TranscodeService {
                     media_file_id,
                     &run,
                 )?;
-                self.sessions
-                    .set_encoder(&key, child, encoder.clone())
-                    .await;
+                if !self
+                    .sessions
+                    .set_encoder(&key, child, encoder.clone(), slot)
+                    .await
+                {
+                    anyhow::bail!("HLS session ended while its encoder was starting");
+                }
                 if encoder.accel().is_some() {
                     self.confirm_hardware_start(&key, input_path, &dir, &run)
                         .await?;
@@ -401,7 +513,8 @@ impl TranscodeService {
             }
             tokio::time::sleep(START_POLL).await;
         }
-        let Some((accel, session_failures)) = self.sessions.hardware_start_failed(key).await else {
+        let Some((accel, session_failures, slot)) = self.sessions.hardware_start_failed(key).await
+        else {
             return Ok(());
         };
         self.record_hw_failure(accel, &key.media_file_id, "failed to start")
@@ -415,6 +528,11 @@ impl TranscodeService {
             key.media_file_id,
             run.start_segment
         );
+        // The failed run's slot carries over to the retry, so it never queues behind itself.
+        let slot = match slot {
+            Some(slot) => slot,
+            None => self.acquire_slot().await?,
+        };
         let software = VideoEncoder::Software;
         let retry = ffmpeg::OnDemandEncode {
             encoder: &software,
@@ -427,7 +545,7 @@ impl TranscodeService {
             &key.media_file_id,
             &retry,
         )?;
-        self.sessions.set_encoder(key, child, software).await;
+        self.sessions.set_encoder(key, child, software, slot).await;
         Ok(())
     }
 
@@ -495,6 +613,20 @@ impl TranscodeService {
     ) -> Result<()> {
         let start_lock = self.start_lock(key).await;
         let _start = start_lock.lock().await;
+        match self.sessions.fallback_used(key).await {
+            Some(false) => {}
+            // Another request started the fallback while this one waited for the lock.
+            Some(true) => return Ok(()),
+            None => anyhow::bail!(
+                "HLS session for media file {} ended before its fallback",
+                key.media_file_id
+            ),
+        }
+        // The failed run's slot, if it still holds one, carries over to the fallback.
+        let slot = match self.sessions.take_slot(key).await {
+            Some(slot) => slot,
+            None => self.acquire_slot().await?,
+        };
         // Partial output of the failed run must not be mixed into the fallback's.
         clear_dir(output_dir).await?;
         warn!(
@@ -516,7 +648,7 @@ impl TranscodeService {
             fallback,
             key.audio_stream,
         )?;
-        if !self.sessions.replace_with_fallback(key, child).await {
+        if !self.sessions.replace_with_fallback(key, child, slot).await {
             anyhow::bail!(
                 "HLS session for media file {} already fell back or ended",
                 key.media_file_id
@@ -588,6 +720,7 @@ impl Service for TranscodeService {
             runtime.cancel_token.cancel();
             runtime.detect_handle.abort();
             let _ = runtime.reaper_handle.await;
+            let _ = runtime.resources_handle.await;
         }
 
         let ffmpeg_ok = ffmpeg::ffmpeg_available(&self.config.ffmpeg_path).await;
@@ -631,10 +764,19 @@ impl Service for TranscodeService {
             .await;
         });
 
+        let resources_handle = tokio::spawn(resources_loop(
+            self.sessions.clone(),
+            self.cache.clone(),
+            self.idle_stopped.clone(),
+            self.config.limits.clone(),
+            cancel_token.clone(),
+        ));
+
         *self.inner.write().await = Some(TranscodeRuntime {
             cancel_token,
             reaper_handle,
             detect_handle,
+            resources_handle,
         });
 
         info!(
@@ -651,6 +793,7 @@ impl Service for TranscodeService {
             runtime.cancel_token.cancel();
             runtime.detect_handle.abort();
             let _ = runtime.reaper_handle.await;
+            let _ = runtime.resources_handle.await;
         }
         // Kill every live ffmpeg child + delete its segment dir so graceful
         // shutdown never leaves an orphaned transcode process running.
@@ -664,7 +807,7 @@ impl Service for TranscodeService {
         let Some(runtime) = runtime.as_ref() else {
             return Ok(ServiceHealth::degraded("transcode service not started"));
         };
-        if runtime.reaper_handle.is_finished() {
+        if runtime.reaper_handle.is_finished() || runtime.resources_handle.is_finished() {
             return Ok(ServiceHealth::degraded(
                 "transcode reaper worker exited unexpectedly",
             ));
@@ -674,10 +817,20 @@ impl Service for TranscodeService {
                 "ffmpeg is unavailable; HLS transcode/remux requests will fail",
             ));
         }
-        // Software always works, so hardware state is reported, never a degradation.
+        // Software always works, so hardware state is reported, never a degradation. A full
+        // cache is: new transcodes are refused until it has room.
+        let resources = self.resources().await;
+        let message = format!(
+            "{}; {}",
+            self.hw.read().await.capability.summary(),
+            resources.summary()
+        );
+        if resources.cache_full {
+            return Ok(ServiceHealth::degraded(message));
+        }
         Ok(ServiceHealth {
             status: HealthStatus::Healthy,
-            message: Some(self.hw.read().await.capability.summary()),
+            message: Some(message),
         })
     }
 }
@@ -769,4 +922,33 @@ async fn reaper_loop(
             }
         }
     }
+}
+
+async fn resources_loop(
+    sessions: Arc<SessionRegistry>,
+    cache: Arc<CacheKeeper>,
+    idle_stopped: Arc<AtomicU64>,
+    limits: TranscodeLimits,
+    cancel: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = tokio::time::sleep(limits.sweep_interval.max(Duration::from_secs(1))) => {
+                let stopped = sessions.sweep_runs(limits.encoder_idle_stop).await;
+                if stopped > 0 {
+                    idle_stopped.fetch_add(stopped as u64, Ordering::Relaxed);
+                    info!(count = stopped, "Transcode: stopped on-demand encoders nobody is watching");
+                }
+                cache.enforce().await;
+            }
+        }
+    }
+}
+
+/// The busy reason behind a transcode error, if that is what it is.
+pub fn busy_reason(error: &anyhow::Error) -> Option<&TranscodeBusy> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<TranscodeBusy>())
 }
