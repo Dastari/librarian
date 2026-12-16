@@ -1305,6 +1305,7 @@ pub async fn grab_release_with(
         album_id: candidate.linkage.album_id.clone(),
         audiobook_id: candidate.linkage.audiobook_id.clone(),
         wanted_files,
+        link_site: None,
     };
 
     let actor = crate::services::torrent::system_auth_user();
@@ -1346,6 +1347,16 @@ pub async fn grab_release_with(
                     .await
             }
             None => {
+                let mut metadata = metadata;
+                if release.magnet_uri.is_none() {
+                    metadata.link_site = crate::services::graphql::entities::release_link_site(
+                        &env.manager,
+                        &env.db,
+                        release.source_id.as_deref(),
+                        feed_id,
+                    )
+                    .await;
+                }
                 env.torrent
                     .add_magnet_for_actor_with_outcome(&uri, &actor, metadata)
                     .await
