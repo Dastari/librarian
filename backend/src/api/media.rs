@@ -47,6 +47,7 @@ pub fn router() -> Router<AppState> {
         .route("/media/{file_id}/stream", get(stream_media))
         .route("/media/{file_id}/info", get(media_info))
         .route("/media/{file_id}/subtitles/{subtitle}", get(subtitle_vtt))
+        .route("/media/{file_id}/cast/artwork", get(cast_artwork))
         .route("/media/{file_id}/hls/playlist.m3u8", get(hls_playlist))
         .route("/media/{file_id}/hls/{segment}", get(hls_segment))
         .route(
@@ -345,8 +346,10 @@ async fn hls_playlist(
     Query(params): Query<StreamParams>,
 ) -> Result<Response, StatusCode> {
     let media_file = fetch_media_file(&state, &file_id).await?;
+    let mut limit = None;
     let cast = if let Some(grant) = params.cast_grant.as_deref() {
-        let session = authorize_cast_grant(&state, grant, &file_id, peer).await?;
+        let (session, claims) = authorize_cast_claims(&state, grant, &file_id, peer).await?;
+        limit = claims.output_limit;
         let requested_mode = params
             .cast_mode
             .as_deref()
@@ -417,7 +420,13 @@ async fn hls_playlist(
             StatusCode::SERVICE_UNAVAILABLE
         })?;
         let output_dir = transcode
-            .get_or_start_session_with_audio(&file_id, &input, kind, params.audio_stream)
+            .get_or_start_session_limited(
+                &file_id,
+                &input,
+                kind,
+                params.audio_stream,
+                limit.as_ref(),
+            )
             .await
             .map_err(|e| {
                 error!(
@@ -482,8 +491,10 @@ async fn hls_segment(
     Query(mut params): Query<StreamParams>,
 ) -> Result<Response, StatusCode> {
     let media_file = fetch_media_file(&state, &file_id).await?;
+    let mut limit = None;
     let cast = if let Some(grant) = params.cast_grant.as_deref() {
-        let session = authorize_cast_grant(&state, grant, &file_id, peer).await?;
+        let (session, claims) = authorize_cast_claims(&state, grant, &file_id, peer).await?;
+        limit = claims.output_limit;
         // Older playlists carried only the grant. Resolve their variant from
         // the already-authorized Cast session while new URIs carry castMode.
         if params.cast_mode.is_none() {
@@ -523,6 +534,7 @@ async fn hls_segment(
                 kind,
                 params.audio_stream,
                 burn.as_ref(),
+                limit.as_ref(),
                 segment_name,
                 duration,
             )
@@ -535,7 +547,7 @@ async fn hls_segment(
         }
 
         let Some(output_dir) = transcode
-            .touch_session_with_audio(&file_id, kind, params.audio_stream)
+            .touch_session_limited(&file_id, kind, params.audio_stream, limit.as_ref())
             .await
         else {
             warn!(
@@ -606,12 +618,14 @@ fn is_audio_only(media_file: &MediaFileRecord) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn on_demand_segment_response(
     transcode: &TranscodeService,
     media_file: &MediaFileRecord,
     kind: TranscodeKind,
     audio_stream: Option<i32>,
     burn: Option<&ffmpeg::BurnIn>,
+    limit: Option<&ffmpeg::OutputLimit>,
     segment_name: &str,
     duration: u32,
 ) -> Result<Vec<u8>, StatusCode> {
@@ -644,6 +658,7 @@ async fn on_demand_segment_response(
             segment,
             is_audio_only(media_file),
             burn,
+            limit.filter(|_| kind == TranscodeKind::Transcode),
         )
         .await
         .map_err(|e| {
@@ -873,6 +888,9 @@ pub struct SubtitleParams {
     /// Move every cue by this many milliseconds (positive is later), for a subtitle out of step.
     #[serde(rename = "offsetMs")]
     pub offset_ms: Option<i64>,
+    /// A receiver's grant for the file the subtitle belongs to (#85).
+    #[serde(rename = "castGrant")]
+    pub cast_grant: Option<String>,
 }
 
 /// The URL suffix is parsed explicitly because Axum does not support a
@@ -884,13 +902,32 @@ pub struct SubtitleParams {
 /// Picture subtitles cannot be text: they are burned in by the HLS route instead (Q120).
 async fn subtitle_vtt(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     AxumPath((file_id, subtitle)): AxumPath<(String, String)>,
     headers: HeaderMap,
     Query(params): Query<SubtitleParams>,
 ) -> Result<Response, StatusCode> {
-    use crate::services::subtitles::{self, TextFormat, cues};
     let media_file = fetch_media_file(&state, &file_id).await?;
+    // A receiver shows the text tracks LOAD offered with its grant (#85).
+    if let Some(grant) = params.cast_grant.as_deref() {
+        authorize_cast_grant(&state, grant, &file_id, peer).await?;
+        let result = subtitle_vtt_body(&state, &file_id, &subtitle, &params, &media_file).await;
+        return cast_scoped(result);
+    }
     authorize_browser_media(&state, &headers, &media_file).await?;
+    subtitle_vtt_body(&state, &file_id, &subtitle, &params, &media_file).await
+}
+
+/// The WebVTT for an authorized subtitle of `media_file`.
+async fn subtitle_vtt_body(
+    state: &AppState,
+    file_id: &str,
+    subtitle: &str,
+    params: &SubtitleParams,
+    media_file: &MediaFileRecord,
+) -> Result<Response, StatusCode> {
+    use crate::services::subtitles::{self, TextFormat, cues};
+    let file_id = file_id.to_string();
     let subtitle_id = subtitle
         .strip_suffix(".vtt")
         .filter(|id| !id.is_empty())
@@ -1028,7 +1065,7 @@ async fn subtitle_vtt(
         .await
         .map_err(subtitle_storage_error)?;
     let fps = if format == TextFormat::MicroDvd {
-        video_frame_rate(&state, &file_id).await
+        video_frame_rate(state, &file_id).await
     } else {
         None
     };
@@ -1152,7 +1189,7 @@ fn subtitle_path_error(error: std::io::Error) -> StatusCode {
     }
 }
 
-fn text_subtitle_codec(codec: Option<&str>) -> bool {
+pub(crate) fn text_subtitle_codec(codec: Option<&str>) -> bool {
     matches!(
         codec.map(str::to_ascii_lowercase).as_deref(),
         Some("subrip" | "srt" | "ass" | "ssa" | "webvtt" | "mov_text" | "text")
@@ -1236,6 +1273,19 @@ async fn authorize_cast_grant(
     media_file_id: &str,
     peer: SocketAddr,
 ) -> Result<CastSession, StatusCode> {
+    authorize_cast_claims(state, grant, media_file_id, peer)
+        .await
+        .map(|(session, _)| session)
+}
+
+/// [`authorize_cast_grant`], also returning the verified claims (their signed
+/// output limit decides which converted variant the receiver gets).
+async fn authorize_cast_claims(
+    state: &AppState,
+    grant: &str,
+    media_file_id: &str,
+    peer: SocketAddr,
+) -> Result<(CastSession, crate::services::cast::CastGrantClaims), StatusCode> {
     let cast = state
         .services
         .get_cast()
@@ -1256,10 +1306,50 @@ async fn authorize_cast_grant(
         return Err(StatusCode::UNAUTHORIZED);
     }
 
-    crate::graphql::entities::cast::validate_cast_grant_authority(&state.services, &claims)
-        .await
-        .map_err(|_| StatusCode::UNAUTHORIZED)
+    let session =
+        crate::graphql::entities::cast::validate_cast_grant_authority(&state.services, &claims)
+            .await
+            .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    Ok((session, claims))
 }
+
+/// The cover the receiver shows for a cast file (#85). The grant names the file
+/// and the server picks the picture from the file's own title, so a receiver
+/// can reach no other artwork.
+async fn cast_artwork(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    AxumPath(file_id): AxumPath<String>,
+    Query(params): Query<StreamParams>,
+) -> Result<Response, StatusCode> {
+    let grant = params
+        .cast_grant
+        .as_deref()
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    authorize_cast_grant(&state, grant, &file_id, peer).await?;
+    let source = crate::graphql::entities::cast::cast_artwork_source(&state.services, &file_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let result = match source {
+        Some(crate::graphql::entities::cast::CastArtworkSource::Cached {
+            entity_type,
+            entity_id,
+            artwork_type,
+        }) => Ok(crate::api::artwork::artwork_response(
+            &state,
+            &entity_type,
+            &entity_id,
+            &artwork_type,
+            Some(CAST_ARTWORK_WIDTH),
+        )
+        .await),
+        _ => Err(StatusCode::NOT_FOUND),
+    };
+    cast_scoped(result)
+}
+
+/// Wide enough for the receiver's idle and player screens.
+const CAST_ARTWORK_WIDTH: u32 = 780;
 
 /// The type `/stream` serves a file as: the same answer Cast LOAD sends (Q157).
 fn served_content_type(media_file: &MediaFileRecord) -> String {
@@ -1330,13 +1420,19 @@ const CAST_ALLOWED_REQUEST_HEADERS: &str =
 /// Headers the receiver's player must read to seek within and size a file.
 const CAST_EXPOSED_HEADERS: &str = "content-length, content-range, accept-ranges, content-type";
 
-/// The media file a Cast-capable URL names (`/api/media/{id}/stream` or
-/// `/api/media/{id}/hls/...`) when the query carries a grant; anything else
-/// keeps the application-wide CORS policy.
+/// The media file a Cast-capable URL names (`/api/media/{id}/stream`,
+/// `/api/media/{id}/hls/...`, `/api/media/{id}/subtitles/...`, or
+/// `/api/media/{id}/cast/artwork`) when the query carries a grant; anything
+/// else keeps the application-wide CORS policy.
 fn cast_media_request(request: &Request) -> Option<(String, String)> {
     let rest = request.uri().path().strip_prefix("/api/media/")?;
     let (file_id, tail) = rest.split_once('/')?;
-    if file_id.is_empty() || !(tail == "stream" || tail.starts_with("hls/")) {
+    if file_id.is_empty()
+        || !(tail == "stream"
+            || tail == "cast/artwork"
+            || tail.starts_with("hls/")
+            || tail.starts_with("subtitles/"))
+    {
         return None;
     }
     let grant = url::form_urlencoded::parse(request.uri().query()?.as_bytes())

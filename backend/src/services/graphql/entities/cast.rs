@@ -14,11 +14,19 @@ use crate::graphql::entities::{
     UpdateCastSessionInput, UpdatePlaybackProgressInput, User,
 };
 use crate::services::ServicesManager;
-use crate::services::cast::{CastDeviceType, CastGrantClaims, CastPlaybackMode};
+use crate::services::cast::error::{CastFailure, cast_failure};
+use crate::services::cast::{
+    CastDeviceType, CastGrantClaims, CastLoadRequest, CastMediaProfile, CastPlaybackMode,
+    CastTextTrack,
+};
 
 #[cfg(test)]
 #[path = "cast_tests.rs"]
 mod tests;
+
+#[path = "cast_load.rs"]
+mod load;
+pub(crate) use load::{CastArtworkSource, cast_artwork_source};
 
 #[derive(Clone, Debug, async_graphql::SimpleObject)]
 pub struct LegacyCastDevice {
@@ -53,6 +61,10 @@ pub struct LegacyCastSession {
     pub last_error: Option<String>,
     pub playback_decision: Option<String>,
     pub playback_reason: Option<String>,
+    /// Subtitles offered to the receiver, which `castSetSubtitle` can switch
+    /// between (#85). Empty once the session is no longer managed.
+    pub subtitle_ids: Vec<String>,
+    pub active_subtitle_id: Option<String>,
 }
 
 #[derive(Clone, Debug, async_graphql::SimpleObject)]
@@ -75,6 +87,9 @@ pub struct CastMediaInput {
     pub media_file_id: String,
     pub episode_id: Option<String>,
     pub start_position: Option<f64>,
+    /// A text subtitle (`Subtitle` id) to show from the start. Every text
+    /// subtitle of the file is offered to the receiver either way.
+    pub subtitle_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -267,11 +282,14 @@ impl CastMutations {
         let decision = crate::services::cast::CastService::decide_playback(
             device_type,
             device.model.as_deref(),
-            media_file.container.as_deref(),
-            media_file.video_codec.as_deref(),
-            media_file.audio_codec.as_deref(),
-            media_file.height,
-            media_file.is_hdr,
+            &CastMediaProfile {
+                container: media_file.container.as_deref(),
+                video_codec: media_file.video_codec.as_deref(),
+                audio_codec: media_file.audio_codec.as_deref(),
+                height: media_file.height,
+                bitrate: media_file.bitrate,
+                is_hdr: media_file.is_hdr,
+            },
             settings.transcode_incompatible,
             settings.preferred_quality.as_deref(),
         );
@@ -303,13 +321,48 @@ impl CastMutations {
                 ));
             }
         };
+        let output_limit = decision
+            .limit
+            .filter(|_| decision.mode == CastPlaybackMode::Transcode);
         tracing::info!(
             cast_device_id = %input.device_id,
             media_file_id = %input.media_file_id,
             playback_decision = decision.mode.as_str(),
             playback_reason = decision.reason,
+            max_height = output_limit.map(|limit| limit.max_height),
+            max_video_kbps = output_limit.map(|limit| limit.max_video_kbps),
             "Selected Cast playback path"
         );
+        // Title, artwork and subtitles are extras: a failed read still casts.
+        let title = load::cast_title(manager, &input.media_file_id)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(media_file_id = %input.media_file_id, error = %error,
+                    "Could not read the Cast title details");
+            })
+            .ok()
+            .flatten();
+        let subtitles = load::cast_subtitles(manager, &input.media_file_id)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(media_file_id = %input.media_file_id, error = %error,
+                    "Could not read the subtitles to offer the receiver");
+            })
+            .unwrap_or_default();
+        if let Some(subtitle_id) = input.subtitle_id.as_deref()
+            && !subtitles
+                .iter()
+                .any(|subtitle| subtitle.subtitle_id == subtitle_id)
+        {
+            return Ok(CastSessionOperationResult {
+                success: false,
+                session: None,
+                error: Some(
+                    "This subtitle cannot be shown on a Cast receiver; choose a text subtitle."
+                        .to_string(),
+                ),
+            });
+        }
         let default_volume = settings.default_volume;
         let default_muted = settings.default_muted;
         let expires_at_unix = CastGrantClaims::expiry_for_duration(
@@ -359,7 +412,8 @@ impl CastMutations {
             issuer.0.roles.clone(),
             input.device_id.clone(),
             receiver_port,
-        );
+        )
+        .with_output_limit(output_limit);
         validate_cast_grant_authority(manager, &claims)
             .await
             .map_err(|_| async_graphql::Error::new("Cast authority changed before launch"))?;
@@ -384,26 +438,83 @@ impl CastMutations {
             });
         }
 
+        let encoded_grant = urlencoding::encode(&grant).into_owned();
+        let text_tracks: Vec<CastTextTrack> = subtitles
+            .iter()
+            .enumerate()
+            .map(|(index, subtitle)| CastTextTrack {
+                track_id: u32::try_from(index + 1).unwrap_or(u32::MAX),
+                url: format!(
+                    "{}/api/media/{}/subtitles/{}.vtt?castGrant={encoded_grant}",
+                    media_origin.base_url,
+                    input.media_file_id,
+                    urlencoding::encode(&subtitle.subtitle_id)
+                ),
+                name: subtitle.name.clone(),
+                language: subtitle.language.clone(),
+            })
+            .collect();
+        let track_ids: Vec<(String, u32)> = subtitles
+            .iter()
+            .zip(&text_tracks)
+            .map(|(subtitle, track)| (subtitle.subtitle_id.clone(), track.track_id))
+            .collect();
+        let active_text_track = input.subtitle_id.as_deref().and_then(|wanted| {
+            track_ids
+                .iter()
+                .find(|(subtitle_id, _)| subtitle_id == wanted)
+                .map(|(_, track_id)| *track_id)
+        });
+        let metadata = title.map(|title| {
+            let images = match title.artwork {
+                Some(CastArtworkSource::Cached { .. }) => vec![format!(
+                    "{}/api/media/{}/cast/artwork?castGrant={encoded_grant}",
+                    media_origin.base_url, input.media_file_id
+                )],
+                Some(CastArtworkSource::Remote(url)) => vec![url],
+                None => Vec::new(),
+            };
+            load::with_images(title.metadata, images)
+        });
+        let request = CastLoadRequest {
+            stream_url,
+            content_type,
+            start_position,
+            // Unknown or zero lengths are left to the receiver to discover.
+            duration: media_file
+                .duration
+                .filter(|duration| *duration > 0)
+                .map(f64::from),
+            metadata,
+            text_tracks,
+            active_text_track,
+        };
+
         let launch = match cast
             .cast_media(
                 &operation,
                 &receiver_address.to_string(),
                 receiver_port,
-                &stream_url,
-                &content_type,
-                start_position,
+                request,
             )
             .await
         {
             Ok(launch) => launch,
-            Err(_err) => {
+            Err(error) => {
                 let correlation_id = uuid::Uuid::new_v4().to_string();
+                let failure = cast_failure(&error);
                 tracing::error!(
                     correlation_id,
                     cast_session_id = %session.id,
                     cast_device_id = %input.device_id,
+                    failure = failure.map_or("UNCLASSIFIED", |failure| failure.failure.code()),
+                    detail = failure.map_or("", |failure| failure.detail()),
                     "Cast media launch failed"
                 );
+                let message = failure
+                    .map_or("Unable to start playback on this receiver.", |failure| {
+                        failure.failure.message()
+                    });
                 let _ = update_cast_session(
                     manager,
                     &session.id,
@@ -411,9 +522,7 @@ impl CastMutations {
                         player_state: Some("FAILED".to_string()),
                         ended_at: Some(Some(chrono::Utc::now().to_rfc3339())),
                         last_position: Some(Some(start_position)),
-                        last_error: Some(Some(format!(
-                            "Cast launch failed (reference {correlation_id})"
-                        ))),
+                        last_error: Some(Some(format!("{message} (reference {correlation_id})"))),
                         ..Default::default()
                     },
                 )
@@ -421,9 +530,7 @@ impl CastMutations {
                 return Ok(CastSessionOperationResult {
                     success: false,
                     session: None,
-                    error: Some(format!(
-                        "Unable to start playback on this receiver (reference {correlation_id})"
-                    )),
+                    error: Some(format!("{message} (reference {correlation_id})")),
                 });
             }
         };
@@ -481,6 +588,7 @@ impl CastMutations {
             monitor_receiver_session_id,
             monitor_media_session_id,
         );
+        cast.set_session_text_tracks(&session.id, track_ids, input.subtitle_id.clone());
         let monitor_cast = Arc::clone(&cast);
         let monitor_manager = Arc::clone(manager);
         let monitor_session_id = session.id.clone();
@@ -500,9 +608,13 @@ impl CastMutations {
         )
         .await;
 
+        let managed = cast.managed_session(&session.id);
         Ok(CastSessionOperationResult {
             success: true,
-            session: Some(map_session(session, Some(device.name))),
+            session: Some(attach_text_tracks(
+                map_session(session, Some(device.name)),
+                managed.as_ref(),
+            )),
             error: None,
         })
     }
@@ -563,6 +675,18 @@ impl CastMutations {
         muted: bool,
     ) -> Result<CastSessionOperationResult> {
         update_cast_session_state(ctx, &session_id, SessionCommand::SetMuted(muted)).await
+    }
+
+    /// Show one of the subtitles offered at launch on the receiver, or none
+    /// when `subtitleId` is null (#85).
+    #[graphql(name = "castSetSubtitle")]
+    async fn cast_set_subtitle(
+        &self,
+        ctx: &Context<'_>,
+        session_id: String,
+        subtitle_id: Option<String>,
+    ) -> Result<CastSessionOperationResult> {
+        update_cast_session_state(ctx, &session_id, SessionCommand::SetSubtitle(subtitle_id)).await
     }
 }
 
@@ -656,6 +780,8 @@ struct MediaFileNode {
     audio_codec: Option<String>,
     #[serde(rename = "Height")]
     height: Option<i32>,
+    #[serde(rename = "Bitrate", default)]
+    bitrate: Option<i32>,
     #[serde(rename = "IsHdr")]
     is_hdr: bool,
 }
@@ -706,6 +832,7 @@ enum SessionCommand {
     Seek(f64),
     SetVolume(f64),
     SetMuted(bool),
+    SetSubtitle(Option<String>),
 }
 
 async fn update_cast_session_state(
@@ -812,7 +939,8 @@ async fn control_cast_session(
         volume: session.volume,
         is_muted: session.is_muted,
     };
-    let result = match command {
+    let mut subtitle_change = None;
+    let result: anyhow::Result<Option<crate::services::cast::CastRemoteStatus>> = match command {
         SessionCommand::Stop => {
             status.player_state = "IDLE".into();
             cast.stop(
@@ -823,6 +951,7 @@ async fn control_cast_session(
                 managed.media_session_id,
             )
             .await
+            .map(|()| None)
         }
         SessionCommand::Play => {
             status.player_state = "PLAYING".into();
@@ -869,6 +998,7 @@ async fn control_cast_session(
                 volume,
             )
             .await
+            .map(|()| None)
         }
         SessionCommand::SetMuted(muted) => {
             status.is_muted = muted;
@@ -879,12 +1009,48 @@ async fn control_cast_session(
                 muted,
             )
             .await
+            .map(|()| None)
+        }
+        SessionCommand::SetSubtitle(subtitle_id) => {
+            let track_id = match subtitle_id.as_deref() {
+                None => None,
+                Some(wanted) => Some(
+                    managed
+                        .text_tracks
+                        .iter()
+                        .find(|(offered, _)| offered == wanted)
+                        .map(|(_, track_id)| *track_id)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "This subtitle was not offered to the receiver; cast the title again to include it"
+                            )
+                        })?,
+                ),
+            };
+            subtitle_change = Some(subtitle_id);
+            cast.set_text_track(
+                &operation,
+                &claims.receiver_address,
+                claims.receiver_port,
+                &managed.transport_id,
+                managed.media_session_id,
+                track_id,
+            )
+            .await
+            .map(|()| None)
         }
     };
-    result.map_err(|error| {
-        let error = cast_control_error("control playback", session_id, error);
-        anyhow::anyhow!(error.message)
-    })?;
+    match result {
+        // The receiver's own report wins over the state the command implied.
+        Ok(Some(remote)) => status = remote,
+        Ok(None) => {}
+        Err(error) => {
+            return Err(control_failure(manager, &cast, &managed, session_id, error).await);
+        }
+    }
+    if let Some(subtitle_id) = subtitle_change {
+        cast.set_active_subtitle(session_id, subtitle_id);
+    }
     validate_cast_caller(manager, actor, caller).await?;
     let ended = checkpoint_cast_status_for_caller(
         manager,
@@ -903,11 +1069,61 @@ async fn control_cast_session(
         .await
         .map_err(|error| anyhow::anyhow!(error.message))?
         .ok_or_else(|| anyhow::anyhow!("Cast session not found"))?;
+    let managed = cast.managed_session(session_id);
     Ok(CastSessionOperationResult {
         success: true,
-        session: Some(map_session(updated, device_name)),
+        session: Some(attach_text_tracks(
+            map_session(updated, device_name),
+            managed.as_ref(),
+        )),
         error: None,
     })
+}
+
+/// A failed control. When the receiver no longer has the media session, the
+/// session row ends now (DISCONNECTED, with the reason) instead of waiting
+/// for the monitor, and the session is no longer managed (#84).
+async fn control_failure(
+    manager: &Arc<ServicesManager>,
+    cast: &crate::services::cast::CastService,
+    managed: &crate::services::cast::service::ManagedCastSession,
+    session_id: &str,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if let Some(failure) = cast_failure(&error)
+        && failure.failure == CastFailure::SessionEnded
+    {
+        retire_cast_session(
+            manager,
+            &managed.claims,
+            Some((&managed.transport_id, managed.media_session_id)),
+            failure.failure.message(),
+        )
+        .await;
+        if cast
+            .managed_session(session_id)
+            .is_some_and(|current| current.claims == managed.claims)
+        {
+            cast.forget_session(session_id);
+        }
+    }
+    let error = cast_control_error("control playback", session_id, error);
+    anyhow::anyhow!(error.message)
+}
+
+fn attach_text_tracks(
+    mut session: LegacyCastSession,
+    managed: Option<&crate::services::cast::service::ManagedCastSession>,
+) -> LegacyCastSession {
+    if let Some(managed) = managed {
+        session.subtitle_ids = managed
+            .text_tracks
+            .iter()
+            .map(|(subtitle_id, _)| subtitle_id.clone())
+            .collect();
+        session.active_subtitle_id = managed.active_subtitle_id.clone();
+    }
+    session
 }
 
 fn map_device(node: DeviceNode) -> LegacyCastDevice {
@@ -953,6 +1169,8 @@ fn map_session(node: SessionNode, device_name: Option<String>) -> LegacyCastSess
         last_error: node.last_error,
         playback_decision: node.playback_decision,
         playback_reason: node.playback_reason,
+        subtitle_ids: Vec::new(),
+        active_subtitle_id: None,
     }
 }
 
@@ -965,21 +1183,33 @@ fn parse_device_type(value: &str) -> CastDeviceType {
     }
 }
 
+/// A control error people can act on: the failure's own message (never the
+/// receiver's raw reply, which can quote addresses and grants) and a reference
+/// to the log line that has the redacted detail.
 fn cast_control_error(
     action: &str,
     session_id: &str,
-    _error: anyhow::Error,
+    error: anyhow::Error,
 ) -> async_graphql::Error {
     let correlation_id = uuid::Uuid::new_v4().to_string();
+    let failure = cast_failure(&error);
     tracing::error!(
         correlation_id,
         cast_session_id = session_id,
         action,
+        failure = failure.map_or("UNCLASSIFIED", |failure| failure.failure.code()),
+        detail = failure.map_or("", |failure| failure.detail()),
         "Cast control command failed"
     );
-    async_graphql::Error::new(format!(
-        "Unable to {action} on this receiver (reference {correlation_id})"
-    ))
+    match failure {
+        Some(failure) => async_graphql::Error::new(format!(
+            "{} (reference {correlation_id})",
+            failure.failure.message()
+        )),
+        None => async_graphql::Error::new(format!(
+            "Unable to {action} on this receiver (reference {correlation_id})"
+        )),
+    }
 }
 
 /// Shared admission boundary for receiver media requests and the server monitor.
@@ -1345,6 +1575,23 @@ async fn retire_cast_monitor_with_binding(
     claims: &CastGrantClaims,
     receiver_binding: Option<(&str, i32)>,
 ) {
+    retire_cast_session(
+        manager,
+        claims,
+        receiver_binding,
+        "Cast access ended or the receiver stopped responding.",
+    )
+    .await;
+}
+
+/// End a session DISCONNECTED with `reason`, unless it was already ended,
+/// reparented or rebound.
+async fn retire_cast_session(
+    manager: &Arc<ServicesManager>,
+    claims: &CastGrantClaims,
+    receiver_binding: Option<(&str, i32)>,
+    reason: &str,
+) {
     let Some(database) = manager.get_database().await else {
         return;
     };
@@ -1382,9 +1629,7 @@ async fn retire_cast_monitor_with_binding(
                 player_state: Some("DISCONNECTED".into()),
                 ended_at: Some(Some(chrono::Utc::now().to_rfc3339())),
                 last_position: Some(Some(session.current_position)),
-                last_error: Some(Some(
-                    "Cast access ended or the receiver stopped responding.".into(),
-                )),
+                last_error: Some(Some(reason.to_string())),
                 ..Default::default()
             },
         )
@@ -1458,9 +1703,29 @@ async fn monitor_cast_session(
                     Err(_) => break,
                 }
             }
-            Err(_error) => {
+            Err(error) => {
+                let failure = cast_failure(&error).map(|failure| failure.failure);
+                if failure == Some(CastFailure::SessionEnded) {
+                    // Nothing left to stop: the receiver dropped the session.
+                    retire_cast_session(
+                        &manager,
+                        &claims,
+                        Some((&transport_id, media_session_id)),
+                        CastFailure::SessionEnded.message(),
+                    )
+                    .await;
+                    if cast.managed_session(&session_id).is_some_and(|managed| {
+                        managed.claims == claims
+                            && managed.transport_id == transport_id
+                            && managed.media_session_id == media_session_id
+                    }) {
+                        cast.forget_session(&session_id);
+                    }
+                    return;
+                }
                 failures = failures.saturating_add(1);
                 tracing::warn!(cast_session_id = %session_id, failures,
+                    failure = failure.map_or("UNCLASSIFIED", CastFailure::code),
                     "Cast receiver status poll failed");
                 if failures >= 3 {
                     break;
@@ -1816,6 +2081,7 @@ async fn query_media_file(
                 VideoCodec: videoCodec
                 AudioCodec: audioCodec
                 Height: height
+                Bitrate: bitrate
                 IsHdr: isHdr
             }
         }

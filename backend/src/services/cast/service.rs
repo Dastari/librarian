@@ -7,26 +7,29 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use mdns_sd::{DaemonStatus, ServiceDaemon, ServiceEvent};
 use parking_lot::RwLock;
-use rust_cast::CastDevice as RustCastDevice;
-use rust_cast::channels::media::{Media, StreamType};
-use rust_cast::channels::receiver::CastDeviceApp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use url::Host;
 
+use super::connection::{
+    CastConnectionPool, CastConnector, CastLink, CastLoadRequest, MediaCommand, PoolSettings,
+    RustCastConnector,
+};
+use super::error::{CastError, CastFailure};
 use super::media_origin::{
     self, MediaOrigin, MediaOriginConfig, MediaOriginError, select_media_origin,
 };
 use super::{CastGrantClaims, CastGrantSigner, describe};
 use crate::services::manager::{Service, ServiceHealth, ServicesManager};
+use crate::services::transcode::ffmpeg::OutputLimit;
 
 const CHROMECAST_SERVICE_TYPE: &str = "_googlecast._tcp.local.";
 const DLNA_MULTICAST_ADDR: &str = "239.255.255.250:1900";
 const CAST_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
-const CAST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-const CAST_IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often idle pooled connections are pinged or released.
+const POOL_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -98,6 +101,30 @@ impl CastPlaybackMode {
 pub struct CastPlaybackDecision {
     pub mode: CastPlaybackMode,
     pub reason: &'static str,
+    /// The ceiling a converted video keeps to (#85); only for `Transcode`.
+    pub limit: Option<OutputLimit>,
+}
+
+impl CastPlaybackDecision {
+    fn new(mode: CastPlaybackMode, reason: &'static str) -> Self {
+        Self {
+            mode,
+            reason,
+            limit: None,
+        }
+    }
+}
+
+/// What the playback decision needs to know about a file.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CastMediaProfile<'a> {
+    pub container: Option<&'a str>,
+    pub video_codec: Option<&'a str>,
+    pub audio_codec: Option<&'a str>,
+    pub height: Option<i32>,
+    /// Overall bitrate in bits per second, as analysis records it.
+    pub bitrate: Option<i32>,
+    pub is_hdr: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -171,6 +198,9 @@ pub(crate) struct ManagedCastSession {
     pub transport_id: String,
     pub receiver_session_id: String,
     pub media_session_id: i32,
+    /// Subtitle id to receiver track id, as offered in LOAD (#85).
+    pub text_tracks: Vec<(String, u32)>,
+    pub active_subtitle_id: Option<String>,
 }
 
 /// Receiver-scoped admission retained through I/O and checkpoint commit.
@@ -203,6 +233,9 @@ pub struct CastService {
     // commit are one ordered operation, including LOAD and monitor retirement.
     session_operations: RwLock<HashMap<SocketAddr, Arc<TokioMutex<()>>>>,
     managed_sessions: RwLock<HashMap<String, ManagedCastSession>>,
+    /// One reusable connection per receiver (#84).
+    pool: Arc<CastConnectionPool>,
+    pool_sweeper: TokioMutex<Option<JoinHandle<()>>>,
     #[cfg(test)]
     test_control_transport: RwLock<Option<Arc<TestControlTransport>>>,
     #[cfg(test)]
@@ -247,6 +280,11 @@ impl CastService {
             session_monitors: TokioMutex::new(HashMap::new()),
             session_operations: RwLock::new(HashMap::new()),
             managed_sessions: RwLock::new(HashMap::new()),
+            pool: Arc::new(CastConnectionPool::new(
+                Arc::new(RustCastConnector),
+                PoolSettings::default(),
+            )),
+            pool_sweeper: TokioMutex::new(None),
             #[cfg(test)]
             test_control_transport: RwLock::new(None),
             #[cfg(test)]
@@ -418,8 +456,39 @@ impl CastService {
                 transport_id,
                 receiver_session_id,
                 media_session_id,
+                text_tracks: Vec::new(),
+                active_subtitle_id: None,
             },
         );
+    }
+
+    /// Record the text tracks LOAD offered and the one switched on.
+    pub(crate) fn set_session_text_tracks(
+        &self,
+        id: &str,
+        text_tracks: Vec<(String, u32)>,
+        active_subtitle_id: Option<String>,
+    ) {
+        if let Some(session) = self.managed_sessions.write().get_mut(id) {
+            session.text_tracks = text_tracks;
+            session.active_subtitle_id = active_subtitle_id;
+        }
+    }
+
+    pub(crate) fn set_active_subtitle(&self, id: &str, subtitle_id: Option<String>) {
+        if let Some(session) = self.managed_sessions.write().get_mut(id) {
+            session.active_subtitle_id = subtitle_id;
+        }
+    }
+
+    /// The receiver connection pool, for diagnostics and tests.
+    pub fn connection_pool(&self) -> &Arc<CastConnectionPool> {
+        &self.pool
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_connector(&self, connector: Arc<dyn CastConnector>) {
+        self.pool.set_connector(connector);
     }
 
     pub(crate) fn forget_session(&self, id: &str) {
@@ -492,54 +561,92 @@ impl CastService {
         Ok(volume as f32)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// The quality ceiling for a receiver: its own capability, lowered by the
+    /// chosen Cast quality. `None` for audio receivers, which get no video.
+    pub fn quality_limit(
+        device_type: CastDeviceType,
+        model: Option<&str>,
+        preferred_quality: Option<&str>,
+    ) -> Option<OutputLimit> {
+        if device_type == CastDeviceType::ChromecastAudio {
+            return None;
+        }
+        let model = model.map(str::to_ascii_lowercase).unwrap_or_default();
+        // Ultra and the 4K Google TV decode 2160p; the rest stop at 1080p.
+        let uhd = model.contains("ultra") || (model.contains("google tv") && !model.contains("hd"));
+        let (device_height, device_kbps) = if uhd { (2160, 40_000) } else { (1080, 20_000) };
+        let (chosen_height, chosen_kbps) = match preferred_quality
+            .map(|quality| quality.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("2160p") => (2160, 40_000),
+            Some("1080p") => (1080, 12_000),
+            Some("720p") => (720, 6_000),
+            Some("480p") => (480, 3_000),
+            _ => (u32::MAX, u32::MAX),
+        };
+        Some(OutputLimit {
+            max_height: device_height.min(chosen_height),
+            max_video_kbps: device_kbps.min(chosen_kbps),
+        })
+    }
+
+    /// Direct, remux, transcode or unsupported for this receiver and file,
+    /// with the receiver's profile, resolution and bitrate limits applied:
+    /// a source over a limit is converted within it, never sent as is.
     pub fn decide_playback(
         device_type: CastDeviceType,
         model: Option<&str>,
-        container: Option<&str>,
-        video_codec: Option<&str>,
-        audio_codec: Option<&str>,
-        source_height: Option<i32>,
-        is_hdr: bool,
+        media: &CastMediaProfile<'_>,
         transcode_incompatible: bool,
         preferred_quality: Option<&str>,
     ) -> CastPlaybackDecision {
+        let video_codec = media.video_codec;
         if device_type == CastDeviceType::ChromecastAudio && video_codec.is_some() {
-            return CastPlaybackDecision {
-                mode: CastPlaybackMode::Unsupported,
-                reason: "audio-only receiver cannot play a video stream",
-            };
+            return CastPlaybackDecision::new(
+                CastPlaybackMode::Unsupported,
+                "audio-only receiver cannot play a video stream",
+            );
         }
-
-        let requested_height = preferred_quality.and_then(|quality| {
-            match quality.trim().to_ascii_lowercase().as_str() {
-                "2160p" => Some(2160),
-                "1080p" => Some(1080),
-                "720p" => Some(720),
-                "480p" => Some(480),
-                _ => None,
-            }
-        });
-        if requested_height
-            .zip(source_height)
-            .is_some_and(|(target, source)| source > target)
-        {
-            return if transcode_incompatible {
+        // Apply a video ceiling unless analysis proved the file is audio-only.
+        let may_have_video = video_codec.is_some() || media.audio_codec.is_none();
+        let limit = may_have_video
+            .then(|| Self::quality_limit(device_type, model, preferred_quality))
+            .flatten();
+        let transcode = |reason| {
+            if transcode_incompatible {
                 CastPlaybackDecision {
                     mode: CastPlaybackMode::Transcode,
-                    reason: "source exceeds the configured Cast quality limit",
+                    reason,
+                    limit,
                 }
             } else {
-                CastPlaybackDecision {
-                    mode: CastPlaybackMode::Unsupported,
-                    reason: "quality reduction requires Cast transcoding, which is disabled",
-                }
-            };
+                CastPlaybackDecision::new(
+                    CastPlaybackMode::Unsupported,
+                    "quality reduction requires Cast transcoding, which is disabled",
+                )
+            }
+        };
+        if let Some(limit) = limit {
+            if media
+                .height
+                .is_some_and(|height| height > 0 && height.unsigned_abs() > limit.max_height)
+            {
+                return transcode("source resolution exceeds the receiver or Cast quality limit");
+            }
+            if media.bitrate.is_some_and(|bitrate| {
+                bitrate > 0
+                    && u64::from(bitrate.unsigned_abs())
+                        > u64::from(limit.max_video_kbps).saturating_mul(1000)
+            }) {
+                return transcode("source bitrate exceeds the receiver or Cast quality limit");
+            }
         }
 
-        let container = container.map(str::to_ascii_lowercase);
+        let container = media.container.map(str::to_ascii_lowercase);
         let video = video_codec.map(str::to_ascii_lowercase);
-        let audio = audio_codec.map(str::to_ascii_lowercase);
+        let audio = media.audio_codec.map(str::to_ascii_lowercase);
+        let is_hdr = media.is_hdr;
         let enhanced_model = model.is_some_and(|value| {
             let value = value.to_ascii_lowercase();
             value.contains("ultra")
@@ -595,15 +702,15 @@ impl CastService {
         let analysis_known = container.is_some() && (video.is_some() || audio.is_some());
 
         if analysis_known && container_direct && video_direct && audio_direct {
-            CastPlaybackDecision {
-                mode: CastPlaybackMode::Direct,
-                reason: "container and codecs match the receiver capability profile",
-            }
+            CastPlaybackDecision::new(
+                CastPlaybackMode::Direct,
+                "container and codecs match the receiver capability profile",
+            )
         } else if analysis_known && video_direct && audio_direct {
-            CastPlaybackDecision {
-                mode: CastPlaybackMode::Remux,
-                reason: "codecs are compatible but the container requires HLS remuxing",
-            }
+            CastPlaybackDecision::new(
+                CastPlaybackMode::Remux,
+                "codecs are compatible but the container requires HLS remuxing",
+            )
         } else if transcode_incompatible {
             CastPlaybackDecision {
                 mode: CastPlaybackMode::Transcode,
@@ -612,16 +719,17 @@ impl CastService {
                 } else {
                     "media analysis is incomplete; conservative Cast transcode selected"
                 },
+                limit,
             }
         } else {
-            CastPlaybackDecision {
-                mode: CastPlaybackMode::Unsupported,
-                reason: if analysis_known {
+            CastPlaybackDecision::new(
+                CastPlaybackMode::Unsupported,
+                if analysis_known {
                     "receiver compatibility requires transcoding, which is disabled"
                 } else {
                     "media analysis is incomplete and Cast transcoding is disabled"
                 },
-            }
+            )
         }
     }
 
@@ -790,20 +898,54 @@ impl CastService {
         )
     }
 
+    /// Launch the Default Media Receiver and LOAD `request` (with its metadata,
+    /// duration and text tracks) on the receiver's pooled connection.
     pub async fn cast_media(
         &self,
         operation: &Arc<CastSessionOperation>,
         address: &str,
         port: u16,
-        stream_url: &str,
-        content_type: &str,
-        start_position: f64,
+        request: CastLoadRequest,
     ) -> Result<CastLaunchResult> {
-        Self::validate_position(start_position)?;
-        let stream_url = stream_url.to_string();
-        let content_type = content_type.to_string();
-        self.run_device_command(operation, address, port, move |address, port| {
-            Self::cast_media_blocking(&address, port, &stream_url, &content_type, start_position)
+        Self::validate_position(request.start_position)?;
+        self.run_pooled(operation, address, port, move |link| link.launch(&request))
+            .await
+    }
+
+    /// Run a media command, then read the receiver's status on the same
+    /// connection so the session reflects what the receiver actually did
+    /// (#84). `None` when the receiver had nothing to report (after STOP, or
+    /// under the test transport).
+    #[allow(clippy::too_many_arguments)]
+    async fn media_command(
+        &self,
+        operation: &Arc<CastSessionOperation>,
+        address: &str,
+        port: u16,
+        transport_id: &str,
+        media_session_id: i32,
+        command: MediaCommand,
+        #[cfg_attr(not(test), allow(unused_variables))] action: &'static str,
+    ) -> Result<Option<CastRemoteStatus>> {
+        // Bound first: a guard in the `if let` would be held across `.await`.
+        #[cfg(test)]
+        let test_transport = self.test_control_transport.read().clone();
+        #[cfg(test)]
+        if let Some(transport) = test_transport {
+            return self
+                .run_device_command(operation, address, port, move |address, port| {
+                    transport(&address, port, action).map(|()| None)
+                })
+                .await;
+        }
+        let transport_id = transport_id.to_string();
+        self.run_pooled(operation, address, port, move |link| {
+            link.media(&transport_id, media_session_id, command)?;
+            if command == MediaCommand::Stop {
+                return Ok(None);
+            }
+            // The command took effect; a failed read-back only loses the sync.
+            Ok(link.status(&transport_id, media_session_id).ok())
         })
         .await
     }
@@ -815,17 +957,16 @@ impl CastService {
         port: u16,
         transport_id: &str,
         media_session_id: i32,
-    ) -> Result<()> {
-        #[cfg(test)]
-        let test_transport = self.test_control_transport.read().clone();
-        let transport_id = transport_id.to_string();
-        self.run_device_command(operation, address, port, move |address, port| {
-            #[cfg(test)]
-            if let Some(transport) = test_transport {
-                return transport(&address, port, "play");
-            }
-            Self::control_playback_blocking(&address, port, &transport_id, media_session_id, "play")
-        })
+    ) -> Result<Option<CastRemoteStatus>> {
+        self.media_command(
+            operation,
+            address,
+            port,
+            transport_id,
+            media_session_id,
+            MediaCommand::Play,
+            "play",
+        )
         .await
     }
 
@@ -836,23 +977,16 @@ impl CastService {
         port: u16,
         transport_id: &str,
         media_session_id: i32,
-    ) -> Result<()> {
-        #[cfg(test)]
-        let test_transport = self.test_control_transport.read().clone();
-        let transport_id = transport_id.to_string();
-        self.run_device_command(operation, address, port, move |address, port| {
-            #[cfg(test)]
-            if let Some(transport) = test_transport {
-                return transport(&address, port, "pause");
-            }
-            Self::control_playback_blocking(
-                &address,
-                port,
-                &transport_id,
-                media_session_id,
-                "pause",
-            )
-        })
+    ) -> Result<Option<CastRemoteStatus>> {
+        self.media_command(
+            operation,
+            address,
+            port,
+            transport_id,
+            media_session_id,
+            MediaCommand::Pause,
+            "pause",
+        )
         .await
     }
 
@@ -864,17 +998,17 @@ impl CastService {
         transport_id: &str,
         media_session_id: i32,
     ) -> Result<()> {
-        #[cfg(test)]
-        let test_transport = self.test_control_transport.read().clone();
-        let transport_id = transport_id.to_string();
-        self.run_device_command(operation, address, port, move |address, port| {
-            #[cfg(test)]
-            if let Some(transport) = test_transport {
-                return transport(&address, port, "stop");
-            }
-            Self::control_playback_blocking(&address, port, &transport_id, media_session_id, "stop")
-        })
+        self.media_command(
+            operation,
+            address,
+            port,
+            transport_id,
+            media_session_id,
+            MediaCommand::Stop,
+            "stop",
+        )
         .await
+        .map(drop)
     }
 
     pub async fn seek(
@@ -885,17 +1019,44 @@ impl CastService {
         transport_id: &str,
         media_session_id: i32,
         position: f64,
-    ) -> Result<()> {
+    ) -> Result<Option<CastRemoteStatus>> {
         Self::validate_position(position)?;
+        self.media_command(
+            operation,
+            address,
+            port,
+            transport_id,
+            media_session_id,
+            MediaCommand::Seek(position),
+            "seek",
+        )
+        .await
+    }
+
+    /// Switch the receiver's subtitle to `track_id`, or off (#85).
+    pub async fn set_text_track(
+        &self,
+        operation: &Arc<CastSessionOperation>,
+        address: &str,
+        port: u16,
+        transport_id: &str,
+        media_session_id: i32,
+        track_id: Option<u32>,
+    ) -> Result<()> {
+        // Bound first: a guard in the `if let` would be held across `.await`.
         #[cfg(test)]
         let test_transport = self.test_control_transport.read().clone();
+        #[cfg(test)]
+        if let Some(transport) = test_transport {
+            return self
+                .run_device_command(operation, address, port, move |address, port| {
+                    transport(&address, port, "set_text_track")
+                })
+                .await;
+        }
         let transport_id = transport_id.to_string();
-        self.run_device_command(operation, address, port, move |address, port| {
-            #[cfg(test)]
-            if let Some(transport) = test_transport {
-                return transport(&address, port, "seek");
-            }
-            Self::control_seek_blocking(&address, port, &transport_id, media_session_id, position)
+        self.run_pooled(operation, address, port, move |link| {
+            link.set_text_track(&transport_id, media_session_id, track_id)
         })
         .await
     }
@@ -908,14 +1069,19 @@ impl CastService {
         volume: f32,
     ) -> Result<()> {
         let volume = Self::validate_volume(volume as f64)?;
+        // Bound first: a guard in the `if let` would be held across `.await`.
         #[cfg(test)]
         let test_transport = self.test_control_transport.read().clone();
-        self.run_device_command(operation, address, port, move |address, port| {
-            #[cfg(test)]
-            if let Some(transport) = test_transport {
-                return transport(&address, port, "set_volume");
-            }
-            Self::control_volume_blocking(&address, port, volume)
+        #[cfg(test)]
+        if let Some(transport) = test_transport {
+            return self
+                .run_device_command(operation, address, port, move |address, port| {
+                    transport(&address, port, "set_volume")
+                })
+                .await;
+        }
+        self.run_pooled(operation, address, port, move |link| {
+            link.set_volume(volume)
         })
         .await
     }
@@ -927,16 +1093,19 @@ impl CastService {
         port: u16,
         muted: bool,
     ) -> Result<()> {
+        // Bound first: a guard in the `if let` would be held across `.await`.
         #[cfg(test)]
         let test_transport = self.test_control_transport.read().clone();
-        self.run_device_command(operation, address, port, move |address, port| {
-            #[cfg(test)]
-            if let Some(transport) = test_transport {
-                return transport(&address, port, "set_muted");
-            }
-            Self::control_mute_blocking(&address, port, muted)
-        })
-        .await
+        #[cfg(test)]
+        if let Some(transport) = test_transport {
+            return self
+                .run_device_command(operation, address, port, move |address, port| {
+                    transport(&address, port, "set_muted")
+                })
+                .await;
+        }
+        self.run_pooled(operation, address, port, move |link| link.set_muted(muted))
+            .await
     }
 
     pub async fn session_status(
@@ -948,8 +1117,31 @@ impl CastService {
         media_session_id: i32,
     ) -> Result<CastRemoteStatus> {
         let transport_id = transport_id.to_string();
+        self.run_pooled(operation, address, port, move |link| {
+            link.status(&transport_id, media_session_id)
+        })
+        .await
+    }
+
+    /// Run `op` on the receiver's pooled connection inside the command
+    /// executor (global slots, per-receiver lock, deadline).
+    async fn run_pooled<T>(
+        &self,
+        operation: &Arc<CastSessionOperation>,
+        address: &str,
+        port: u16,
+        op: impl FnMut(&mut dyn CastLink) -> Result<T, CastError> + Send + 'static,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+    {
+        let pool = Arc::clone(&self.pool);
         self.run_device_command(operation, address, port, move |address, port| {
-            Self::session_status_blocking(&address, port, &transport_id, media_session_id)
+            let address: IpAddr = address
+                .parse()
+                .context("Cast address must be a literal LAN IP address")?;
+            pool.run(SocketAddr::new(address, port), op)
+                .map_err(anyhow::Error::new)
         })
         .await
     }
@@ -1020,11 +1212,42 @@ impl CastService {
 
         match tokio::time::timeout(CAST_COMMAND_TIMEOUT, task).await {
             Ok(joined) => joined.context("Cast command worker failed")?,
-            Err(_) => anyhow::bail!(
-                "Cast command exceeded the {} second deadline",
-                CAST_COMMAND_TIMEOUT.as_secs()
-            ),
+            Err(_) => Err(anyhow::Error::new(CastError::new(
+                CastFailure::Timeout,
+                format!(
+                    "command exceeded the {} second deadline",
+                    CAST_COMMAND_TIMEOUT.as_secs()
+                ),
+            ))),
         }
+    }
+
+    /// Ping idle receiver connections and close those unused for a while
+    /// (#84). Runs on the blocking pool: a ping is socket I/O.
+    async fn start_pool_sweeper(&self) {
+        let mut sweeper = self.pool_sweeper.lock().await;
+        if sweeper.as_ref().is_some_and(|handle| !handle.is_finished()) {
+            return;
+        }
+        let pool = Arc::clone(&self.pool);
+        *sweeper = Some(tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(POOL_SWEEP_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                let pool = Arc::clone(&pool);
+                if let Ok(report) =
+                    tokio::task::spawn_blocking(move || pool.sweep(Instant::now())).await
+                    && (report.released > 0 || report.lost > 0)
+                {
+                    debug!(
+                        released = report.released,
+                        lost = report.lost,
+                        "Released idle or lost Cast receiver connections"
+                    );
+                }
+            }
+        }));
     }
 
     async fn discover_once(&self, timeout_ms: u64) -> Result<Vec<DiscoveredCastDevice>> {
@@ -1322,214 +1545,6 @@ impl CastService {
         }
         Ok(devices)
     }
-
-    fn cast_media_blocking(
-        address: &str,
-        port: u16,
-        stream_url: &str,
-        content_type: &str,
-        start_position: f64,
-    ) -> Result<CastLaunchResult> {
-        let device = RustCastDevice::connect_without_host_verification_with_timeouts(
-            address,
-            port,
-            CAST_CONNECT_TIMEOUT,
-            CAST_IO_TIMEOUT,
-        )
-        .context("Failed to connect to cast device")?;
-
-        device
-            .connection
-            .connect("receiver-0")
-            .context("Failed to connect to receiver")?;
-
-        let app = device
-            .receiver
-            .launch_app(&CastDeviceApp::DefaultMediaReceiver)
-            .context("Failed to launch media receiver")?;
-        let transport_id = app.transport_id.clone();
-
-        device
-            .connection
-            .connect(&transport_id)
-            .context("Failed to connect to media app")?;
-
-        let media = Media {
-            content_id: stream_url.to_string(),
-            content_type: content_type.to_string(),
-            stream_type: StreamType::Buffered,
-            duration: None,
-            metadata: None,
-        };
-
-        let status = device
-            .media
-            .load(&transport_id, &app.session_id, &media)
-            .context("Failed to load media on cast device")?;
-        let media_session_id = status
-            .entries
-            .first()
-            .map(|entry| entry.media_session_id)
-            .context("Cast receiver did not return a media session identifier")?;
-
-        if start_position > 0.0 {
-            device
-                .media
-                .seek(
-                    &transport_id,
-                    media_session_id,
-                    Some(start_position as f32),
-                    None,
-                )
-                .context("Failed to seek newly launched Cast media")?;
-        }
-
-        let duration = status
-            .entries
-            .first()
-            .and_then(|entry| entry.media.as_ref())
-            .and_then(|media| media.duration)
-            .map(f64::from)
-            .or_else(|| {
-                device
-                    .media
-                    .get_status(&transport_id, None)
-                    .ok()
-                    .and_then(|s| {
-                        s.entries
-                            .first()
-                            .and_then(|e| e.media.as_ref())
-                            .and_then(|m| m.duration)
-                            .map(|d| d as f64)
-                    })
-            });
-        Ok(CastLaunchResult {
-            duration,
-            receiver_transport_id: transport_id,
-            receiver_session_id: app.session_id,
-            media_session_id,
-        })
-    }
-
-    fn control_playback_blocking(
-        address: &str,
-        port: u16,
-        transport_id: &str,
-        media_session_id: i32,
-        command: &str,
-    ) -> Result<()> {
-        let device = RustCastDevice::connect_without_host_verification_with_timeouts(
-            address,
-            port,
-            CAST_CONNECT_TIMEOUT,
-            CAST_IO_TIMEOUT,
-        )
-        .context("Failed to connect to cast device")?;
-        device.connection.connect("receiver-0")?;
-        device.connection.connect(transport_id)?;
-
-        match command {
-            "play" => {
-                let _ = device.media.play(transport_id, media_session_id)?;
-            }
-            "pause" => {
-                let _ = device.media.pause(transport_id, media_session_id)?;
-            }
-            "stop" => {
-                let _ = device.media.stop(transport_id, media_session_id)?;
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn control_seek_blocking(
-        address: &str,
-        port: u16,
-        transport_id: &str,
-        media_session_id: i32,
-        position: f64,
-    ) -> Result<()> {
-        let device = RustCastDevice::connect_without_host_verification_with_timeouts(
-            address,
-            port,
-            CAST_CONNECT_TIMEOUT,
-            CAST_IO_TIMEOUT,
-        )
-        .context("Failed to connect to cast device")?;
-        device.connection.connect("receiver-0")?;
-        device.connection.connect(transport_id)?;
-        device
-            .media
-            .seek(transport_id, media_session_id, Some(position as f32), None)?;
-        Ok(())
-    }
-
-    fn control_volume_blocking(address: &str, port: u16, volume: f32) -> Result<()> {
-        let device = RustCastDevice::connect_without_host_verification_with_timeouts(
-            address,
-            port,
-            CAST_CONNECT_TIMEOUT,
-            CAST_IO_TIMEOUT,
-        )
-        .context("Failed to connect to cast device")?;
-        device.connection.connect("receiver-0")?;
-        device.receiver.set_volume(volume)?;
-        Ok(())
-    }
-
-    fn control_mute_blocking(address: &str, port: u16, muted: bool) -> Result<()> {
-        let device = RustCastDevice::connect_without_host_verification_with_timeouts(
-            address,
-            port,
-            CAST_CONNECT_TIMEOUT,
-            CAST_IO_TIMEOUT,
-        )
-        .context("Failed to connect to cast device")?;
-        device.connection.connect("receiver-0")?;
-        // Send both current level and muted state; some receivers ignore muted-only updates.
-        let current_level = device.receiver.get_status()?.volume.level.unwrap_or(1.0);
-        device.receiver.set_volume((current_level, muted))?;
-        Ok(())
-    }
-
-    fn session_status_blocking(
-        address: &str,
-        port: u16,
-        transport_id: &str,
-        media_session_id: i32,
-    ) -> Result<CastRemoteStatus> {
-        let device = RustCastDevice::connect_without_host_verification_with_timeouts(
-            address,
-            port,
-            CAST_CONNECT_TIMEOUT,
-            CAST_IO_TIMEOUT,
-        )
-        .context("Failed to connect to cast device")?;
-        device.connection.connect("receiver-0")?;
-        device.connection.connect(transport_id)?;
-        let media = device
-            .media
-            .get_status(transport_id, Some(media_session_id))?;
-        let entry = media
-            .entries
-            .iter()
-            .find(|entry| entry.media_session_id == media_session_id)
-            .context("The receiver no longer has this media session")?;
-        let receiver = device.receiver.get_status()?;
-        Ok(CastRemoteStatus {
-            player_state: entry.player_state.to_string(),
-            finished: entry.idle_reason == Some(rust_cast::channels::media::IdleReason::Finished),
-            current_position: entry.current_time.map(f64::from).unwrap_or(0.0),
-            duration: entry
-                .media
-                .as_ref()
-                .and_then(|media| media.duration)
-                .map(f64::from),
-            volume: receiver.volume.level.map(f64::from).unwrap_or(1.0),
-            is_muted: receiver.volume.muted.unwrap_or(false),
-        })
-    }
 }
 
 async fn persist_discovered_devices(
@@ -1593,6 +1608,7 @@ impl Service for CastService {
         if !(1..=3_650).contains(&self.config.discovery_retention_days) {
             anyhow::bail!("Cast discovery retention must be between 1 and 3650 days");
         }
+        self.start_pool_sweeper().await;
         if !settings.auto_discovery {
             info!("Cast service started (auto discovery disabled)");
             return Ok(());
@@ -1608,6 +1624,11 @@ impl Service for CastService {
         for (_, monitor) in self.session_monitors.lock().await.drain() {
             monitor.abort();
         }
+        if let Some(sweeper) = self.pool_sweeper.lock().await.take() {
+            sweeper.abort();
+        }
+        let pool = Arc::clone(&self.pool);
+        let _ = tokio::task::spawn_blocking(move || pool.release_all()).await;
         if let Some(handle) = self.discovery_task.write().await.take() {
             handle.abort();
         }
@@ -2075,11 +2096,14 @@ mod tests {
         let direct = CastService::decide_playback(
             CastDeviceType::Chromecast,
             Some("Chromecast"),
-            Some("mov,mp4,m4a"),
-            Some("h264"),
-            Some("aac"),
-            Some(1080),
-            false,
+            &CastMediaProfile {
+                container: Some("mov,mp4,m4a"),
+                video_codec: Some("h264"),
+                audio_codec: Some("aac"),
+                height: Some(1080),
+                bitrate: None,
+                is_hdr: false,
+            },
             false,
             Some("original"),
         );
@@ -2088,11 +2112,14 @@ mod tests {
         let remux = CastService::decide_playback(
             CastDeviceType::Chromecast,
             Some("Chromecast"),
-            Some("matroska,webm"),
-            Some("h264"),
-            Some("aac"),
-            Some(1080),
-            false,
+            &CastMediaProfile {
+                container: Some("matroska,webm"),
+                video_codec: Some("h264"),
+                audio_codec: Some("aac"),
+                height: Some(1080),
+                bitrate: None,
+                is_hdr: false,
+            },
             false,
             Some("original"),
         );
@@ -2101,11 +2128,14 @@ mod tests {
         let transcode = CastService::decide_playback(
             CastDeviceType::Chromecast,
             None,
-            Some("matroska,webm"),
-            Some("hevc"),
-            Some("dts"),
-            Some(2160),
-            true,
+            &CastMediaProfile {
+                container: Some("matroska,webm"),
+                video_codec: Some("hevc"),
+                audio_codec: Some("dts"),
+                height: Some(2160),
+                bitrate: None,
+                is_hdr: true,
+            },
             true,
             Some("1080p"),
         );
@@ -2114,15 +2144,207 @@ mod tests {
         let unsupported = CastService::decide_playback(
             CastDeviceType::Chromecast,
             None,
-            None,
-            None,
-            None,
-            None,
-            false,
+            &CastMediaProfile {
+                container: None,
+                video_codec: None,
+                audio_codec: None,
+                height: None,
+                bitrate: None,
+                is_hdr: false,
+            },
             false,
             Some("original"),
         );
         assert_eq!(unsupported.mode, CastPlaybackMode::Unsupported);
+    }
+
+    fn uhd_hevc(height: i32, bitrate: Option<i32>) -> CastMediaProfile<'static> {
+        CastMediaProfile {
+            container: Some("mov,mp4,m4a"),
+            video_codec: Some("hevc"),
+            audio_codec: Some("aac"),
+            height: Some(height),
+            bitrate,
+            is_hdr: false,
+        }
+    }
+
+    fn h264(height: i32, bitrate: Option<i32>) -> CastMediaProfile<'static> {
+        CastMediaProfile {
+            video_codec: Some("h264"),
+            ..uhd_hevc(height, bitrate)
+        }
+    }
+
+    #[test]
+    fn receiver_profile_and_chosen_quality_limit_direct_and_converted_playback() {
+        let limit = |height, kbps| {
+            Some(OutputLimit {
+                max_height: height,
+                max_video_kbps: kbps,
+            })
+        };
+        // A 1080p receiver: 4K is converted down to what it can show.
+        let decision = CastService::decide_playback(
+            CastDeviceType::Chromecast,
+            Some("Chromecast"),
+            &h264(2160, None),
+            true,
+            None,
+        );
+        assert_eq!(decision.mode, CastPlaybackMode::Transcode);
+        assert_eq!(decision.limit, limit(1080, 20_000));
+
+        // The same file plays directly on a 4K receiver.
+        let ultra = CastService::decide_playback(
+            CastDeviceType::Chromecast,
+            Some("Chromecast Ultra"),
+            &uhd_hevc(2160, Some(30_000_000)),
+            true,
+            Some("original"),
+        );
+        assert_eq!(ultra.mode, CastPlaybackMode::Direct, "{ultra:?}");
+        assert_eq!(ultra.limit, None);
+
+        // A chosen quality lowers the ceiling; bitrate alone can exceed it.
+        let rate = CastService::decide_playback(
+            CastDeviceType::Chromecast,
+            Some("Chromecast"),
+            &h264(720, Some(9_000_000)),
+            true,
+            Some("720p"),
+        );
+        assert_eq!(rate.mode, CastPlaybackMode::Transcode);
+        assert!(rate.reason.contains("bitrate"), "{rate:?}");
+        assert_eq!(rate.limit, limit(720, 6_000));
+        let within = CastService::decide_playback(
+            CastDeviceType::Chromecast,
+            Some("Chromecast"),
+            &h264(720, Some(5_000_000)),
+            true,
+            Some("720p"),
+        );
+        assert_eq!(within.mode, CastPlaybackMode::Direct);
+
+        // An HD Google TV decodes HEVC but not 4K.
+        let hd = CastService::decide_playback(
+            CastDeviceType::Chromecast,
+            Some("Chromecast with Google TV (HD)"),
+            &uhd_hevc(2160, None),
+            true,
+            None,
+        );
+        assert_eq!(hd.mode, CastPlaybackMode::Transcode);
+        assert_eq!(hd.limit, limit(1080, 20_000));
+
+        // A codec conversion also keeps to the limit, even when the size fits.
+        let codec = CastService::decide_playback(
+            CastDeviceType::Chromecast,
+            Some("Chromecast"),
+            &uhd_hevc(1080, None),
+            true,
+            None,
+        );
+        assert_eq!(codec.mode, CastPlaybackMode::Transcode);
+        assert_eq!(codec.limit, limit(1080, 20_000));
+
+        // Exact bitrate boundary: equal to limit stays direct, 1 bps over transcodes.
+        let exact = CastService::decide_playback(
+            CastDeviceType::Chromecast,
+            Some("Chromecast"),
+            &h264(720, Some(6_000_000)),
+            true,
+            Some("720p"),
+        );
+        assert_eq!(exact.mode, CastPlaybackMode::Direct);
+        let just_over = CastService::decide_playback(
+            CastDeviceType::Chromecast,
+            Some("Chromecast"),
+            &h264(720, Some(6_000_001)),
+            true,
+            Some("720p"),
+        );
+        assert_eq!(just_over.mode, CastPlaybackMode::Transcode);
+        assert_eq!(just_over.limit, limit(720, 6_000));
+
+        // Unanalysed files conservatively transcoded for a video receiver still obey the limit.
+        let unanalysed = CastService::decide_playback(
+            CastDeviceType::Chromecast,
+            Some("Chromecast"),
+            &CastMediaProfile::default(),
+            true,
+            Some("720p"),
+        );
+        assert_eq!(unanalysed.mode, CastPlaybackMode::Transcode);
+        assert_eq!(unanalysed.limit, limit(720, 6_000));
+
+        // Remux copies the video, so an oversized source never remuxes.
+        let mkv = CastService::decide_playback(
+            CastDeviceType::Chromecast,
+            Some("Chromecast"),
+            &CastMediaProfile {
+                container: Some("matroska,webm"),
+                ..h264(2160, None)
+            },
+            true,
+            None,
+        );
+        assert_eq!(mkv.mode, CastPlaybackMode::Transcode);
+    }
+
+    #[test]
+    fn unsupported_combinations_are_refused_with_a_reason() {
+        // Over the limit with conversion turned off.
+        let disabled = CastService::decide_playback(
+            CastDeviceType::Chromecast,
+            Some("Chromecast"),
+            &h264(2160, None),
+            false,
+            None,
+        );
+        assert_eq!(disabled.mode, CastPlaybackMode::Unsupported);
+        assert!(disabled.reason.contains("disabled"));
+        assert_eq!(disabled.limit, None);
+        let bitrate = CastService::decide_playback(
+            CastDeviceType::Chromecast,
+            Some("Chromecast"),
+            &h264(1080, Some(80_000_000)),
+            false,
+            None,
+        );
+        assert_eq!(bitrate.mode, CastPlaybackMode::Unsupported);
+        // Audio receivers get no video, and audio needs no picture limit.
+        let audio = CastService::decide_playback(
+            CastDeviceType::ChromecastAudio,
+            Some("Chromecast Audio"),
+            &CastMediaProfile {
+                container: Some("flac"),
+                audio_codec: Some("flac"),
+                bitrate: Some(1_500_000),
+                ..CastMediaProfile::default()
+            },
+            false,
+            Some("480p"),
+        );
+        assert_eq!(audio.mode, CastPlaybackMode::Direct);
+        assert_eq!(audio.limit, None);
+        assert_eq!(
+            CastService::quality_limit(CastDeviceType::ChromecastAudio, None, Some("720p")),
+            None
+        );
+        // Unknown size and bitrate never trip a limit on their own.
+        let unknown = CastService::decide_playback(
+            CastDeviceType::Chromecast,
+            None,
+            &CastMediaProfile {
+                height: None,
+                bitrate: None,
+                ..h264(0, None)
+            },
+            false,
+            Some("480p"),
+        );
+        assert_eq!(unknown.mode, CastPlaybackMode::Direct);
     }
 
     #[test]
@@ -2130,11 +2352,14 @@ mod tests {
         let decision = CastService::decide_playback(
             CastDeviceType::ChromecastAudio,
             Some("Chromecast Audio"),
-            Some("mp4"),
-            Some("h264"),
-            Some("aac"),
-            Some(1080),
-            false,
+            &CastMediaProfile {
+                container: Some("mp4"),
+                video_codec: Some("h264"),
+                audio_codec: Some("aac"),
+                height: Some(1080),
+                bitrate: None,
+                is_hdr: false,
+            },
             true,
             Some("original"),
         );

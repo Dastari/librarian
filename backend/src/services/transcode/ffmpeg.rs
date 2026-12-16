@@ -149,6 +149,23 @@ pub fn build_transcode_args(input: &Path, output_dir: &Path) -> Vec<String> {
     ]
 }
 
+/// [`build_transcode_args`] whose video stays within `limit`.
+pub fn build_limited_transcode_args(
+    input: &Path,
+    output_dir: &Path,
+    limit: Option<&OutputLimit>,
+) -> Vec<String> {
+    let mut args = build_transcode_args(input, output_dir);
+    if let Some(limit) = limit
+        && let Some(at) = args.iter().position(|arg| arg == "-c:a")
+    {
+        let mut extra = vec!["-vf".to_owned(), limit.scale_filter()];
+        extra.extend(limit.rate_args());
+        args.splice(at..at, extra);
+    }
+    args
+}
+
 /// How many segments a file of this length has.
 pub fn segment_count(duration_seconds: u32) -> u32 {
     duration_seconds.div_ceil(SEGMENT_SECONDS)
@@ -212,6 +229,36 @@ pub fn build_on_demand_transcode_args(
     )
 }
 
+/// A ceiling on an encode's picture height and video bitrate: a Cast receiver's
+/// quality limit (#85). Smaller sources keep their size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputLimit {
+    pub max_height: u32,
+    pub max_video_kbps: u32,
+}
+
+impl OutputLimit {
+    /// Names the variant in a session key.
+    pub fn key(&self) -> String {
+        format!("limit:{}p:{}k", self.max_height, self.max_video_kbps)
+    }
+
+    /// Scale down (never up) to the height, keeping an even width.
+    fn scale_filter(&self) -> String {
+        format!("scale=-2:'min(ih,{})'", self.max_height)
+    }
+
+    fn rate_args(&self) -> [String; 4] {
+        [
+            "-maxrate".to_owned(),
+            format!("{}k", self.max_video_kbps),
+            "-bufsize".to_owned(),
+            format!("{}k", self.max_video_kbps.saturating_mul(2)),
+        ]
+    }
+}
+
 /// [`build_on_demand_transcode_args`], optionally with a picture subtitle burned in. The
 /// subtitle input is seeked like the video, so its pictures stay on the file's timeline.
 pub fn build_on_demand_transcode_args_with_burn(
@@ -222,6 +269,28 @@ pub fn build_on_demand_transcode_args_with_burn(
     audio_only: bool,
     burn: Option<&BurnIn>,
 ) -> Vec<String> {
+    build_on_demand_transcode_args_limited(
+        input,
+        output_dir,
+        start_segment,
+        audio_stream,
+        audio_only,
+        burn,
+        None,
+    )
+}
+
+/// [`build_on_demand_transcode_args_with_burn`] whose video stays within `limit`.
+pub fn build_on_demand_transcode_args_limited(
+    input: &Path,
+    output_dir: &Path,
+    start_segment: u32,
+    audio_stream: Option<i32>,
+    audio_only: bool,
+    burn: Option<&BurnIn>,
+    limit: Option<&OutputLimit>,
+) -> Vec<String> {
+    let limit = limit.filter(|_| !audio_only);
     let offset = (start_segment * SEGMENT_SECONDS).to_string();
     let mut args: Vec<String> = ["-y", "-ss", &offset, "-i"].map(str::to_owned).to_vec();
     args.push(input.to_string_lossy().into_owned());
@@ -236,9 +305,12 @@ pub fn build_on_demand_transcode_args_with_burn(
             BurnIn::VobSub(_) => "[1:s:0]".to_owned(),
         };
         // `eof_action=pass` keeps the picture going after the last subtitle.
+        let scale = limit
+            .map(|limit| format!(",{}", limit.scale_filter()))
+            .unwrap_or_default();
         args.extend([
             "-filter_complex".to_owned(),
-            format!("[0:v:0]{subtitle}overlay=eof_action=pass[burned]"),
+            format!("[0:v:0]{subtitle}overlay=eof_action=pass{scale}[burned]"),
             "-map".to_owned(),
             "[burned]".to_owned(),
             "-map".to_owned(),
@@ -283,6 +355,12 @@ pub fn build_on_demand_transcode_args_with_burn(
             ]
             .map(str::to_owned),
         );
+        if let Some(limit) = limit {
+            if burn.is_none() {
+                args.extend(["-vf".to_owned(), limit.scale_filter()]);
+            }
+            args.extend(limit.rate_args());
+        }
     }
     args.extend(
         [
@@ -330,14 +408,16 @@ pub fn spawn_on_demand_transcode(
     audio_stream: Option<i32>,
     audio_only: bool,
     burn: Option<&BurnIn>,
+    limit: Option<&OutputLimit>,
 ) -> Result<Child> {
-    let args = build_on_demand_transcode_args_with_burn(
+    let args = build_on_demand_transcode_args_limited(
         input,
         output_dir,
         start_segment,
         audio_stream,
         audio_only,
         burn,
+        limit,
     );
     spawn_ffmpeg(ffmpeg_path, &args, session_id)
 }
@@ -406,10 +486,11 @@ pub fn spawn_hls_with_audio(
     session_id: &str,
     kind: TranscodeKind,
     audio_stream: Option<i32>,
+    limit: Option<&OutputLimit>,
 ) -> Result<Child> {
     let mut args = match kind {
         TranscodeKind::Remux => build_remux_args(input, output_dir),
-        TranscodeKind::Transcode => build_transcode_args(input, output_dir),
+        TranscodeKind::Transcode => build_limited_transcode_args(input, output_dir, limit),
     };
     if let Some(index) = audio_stream {
         anyhow::ensure!(
@@ -517,6 +598,72 @@ pub async fn subtitle_webvtt(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn output_limit_scales_down_and_caps_the_video_bitrate() {
+        let limit = OutputLimit {
+            max_height: 720,
+            max_video_kbps: 4000,
+        };
+        let joined = build_on_demand_transcode_args_limited(
+            Path::new("/in.mkv"),
+            Path::new("/out"),
+            0,
+            None,
+            false,
+            None,
+            Some(&limit),
+        )
+        .join(" ");
+        assert!(joined.contains("-vf scale=-2:'min(ih,720)'"), "{joined}");
+        assert!(joined.contains("-maxrate 4000k -bufsize 8000k"), "{joined}");
+        let burned = build_on_demand_transcode_args_limited(
+            Path::new("/in.mkv"),
+            Path::new("/out"),
+            0,
+            None,
+            false,
+            Some(&BurnIn::Stream(4)),
+            Some(&limit),
+        )
+        .join(" ");
+        assert!(
+            burned.contains("overlay=eof_action=pass,scale=-2:'min(ih,720)'[burned]"),
+            "{burned}"
+        );
+        assert!(!burned.contains("-vf"), "{burned}");
+        // Sound alone has no picture to limit.
+        let audio = build_on_demand_transcode_args_limited(
+            Path::new("/in.m4b"),
+            Path::new("/out"),
+            0,
+            None,
+            true,
+            None,
+            Some(&limit),
+        )
+        .join(" ");
+        assert!(
+            !audio.contains("maxrate") && !audio.contains("scale="),
+            "{audio}"
+        );
+        // Without a limit nothing changes.
+        let plain =
+            build_on_demand_transcode_args(Path::new("/in.mkv"), Path::new("/out"), 0, None, false)
+                .join(" ");
+        assert!(
+            !plain.contains("maxrate") && !plain.contains("-vf"),
+            "{plain}"
+        );
+        assert_eq!(limit.key(), "limit:720p:4000k");
+        let full =
+            build_limited_transcode_args(Path::new("/in.mkv"), Path::new("/out"), Some(&limit))
+                .join(" ");
+        assert!(
+            full.contains("-vf scale=-2:'min(ih,720)' -maxrate 4000k -bufsize 8000k -c:a aac"),
+            "{full}"
+        );
+    }
+
     #[test]
     fn burn_in_overlays_the_subtitle_and_keeps_the_audio() {
         let args = build_on_demand_transcode_args_with_burn(

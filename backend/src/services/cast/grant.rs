@@ -25,6 +25,10 @@ pub struct CastGrantClaims {
     pub issuer_session_id: String,
     pub issuer_roles: Vec<String>,
     pub expires_at: i64,
+    /// The quality ceiling a converted stream must keep to (#85). Signed with
+    /// the rest, so a receiver cannot lift it by editing its URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_limit: Option<crate::services::transcode::ffmpeg::OutputLimit>,
 }
 
 impl CastGrantClaims {
@@ -60,7 +64,16 @@ impl CastGrantClaims {
             issuer_roles,
             receiver_device_id,
             receiver_port,
+            output_limit: None,
         }
+    }
+
+    pub fn with_output_limit(
+        mut self,
+        limit: Option<crate::services::transcode::ffmpeg::OutputLimit>,
+    ) -> Self {
+        self.output_limit = limit;
+        self
     }
 }
 
@@ -218,6 +231,37 @@ mod tests {
             URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
         );
         assert!(signer.verify(&missing_authority, 1_000).is_err());
+    }
+
+    #[test]
+    fn the_output_limit_is_signed_and_absent_limits_stay_absent() {
+        use crate::services::transcode::ffmpeg::OutputLimit;
+        let signer = CastGrantSigner::derive(b"application-secret");
+        let limited = claims().with_output_limit(Some(OutputLimit {
+            max_height: 720,
+            max_video_kbps: 6_000,
+        }));
+        let token = signer.sign(&limited).unwrap();
+        assert_eq!(signer.verify(&token, 1_000).unwrap(), limited);
+
+        // Lifting the limit by rewriting the payload breaks the signature.
+        let (signed, signature) = token.rsplit_once('.').unwrap();
+        let payload = signed.strip_prefix("v2.").unwrap();
+        let mut claims_json: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+        claims_json.as_object_mut().unwrap().remove("outputLimit");
+        let lifted = format!(
+            "v2.{}.{signature}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims_json).unwrap())
+        );
+        assert!(signer.verify(&lifted, 1_000).is_err());
+
+        // Unlimited grants do not carry the field at all.
+        let plain = signer.sign(&claims()).unwrap();
+        let payload = plain.split('.').nth(1).unwrap();
+        let text = String::from_utf8(URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+        assert!(!text.contains("outputLimit"), "{text}");
+        assert_eq!(signer.verify(&plain, 1_000).unwrap().output_limit, None);
     }
 
     #[test]

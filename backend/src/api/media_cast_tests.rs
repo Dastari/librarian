@@ -24,7 +24,7 @@ use crate::services::auth::{AuthConfig, RegisterInput};
 use crate::services::cast::{CastGrantClaims, CastServiceConfig};
 use crate::services::graphql::GraphqlServiceConfig;
 use crate::services::transcode::TranscodeServiceConfig;
-use crate::services::{DatabaseServiceConfig, ServicesManager};
+use crate::services::{DatabaseServiceConfig, ObjectStorageServiceConfig, ServicesManager};
 
 /// The Default Media Receiver's page origin.
 const RECEIVER_ORIGIN: &str = "https://www.gstatic.com";
@@ -33,10 +33,12 @@ const WEB_ORIGIN: &str = "http://localhost:3003";
 const MEDIA_LEN: usize = 64 * 1024;
 
 struct Fixture {
-    _temp: tempfile::TempDir,
+    temp: tempfile::TempDir,
     services: Arc<ServicesManager>,
+    db: crate::db::Database,
     app: axum::Router,
     media: Vec<u8>,
+    library_id: String,
     file_id: String,
     other_file_id: String,
     claims: CastGrantClaims,
@@ -55,6 +57,10 @@ impl Fixture {
             .add_service(DatabaseServiceConfig {
                 database_url: format!("sqlite://{}", temp.path().join("cast.db").display()),
                 connect_timeout: std::time::Duration::from_secs(5),
+            })
+            .add_service(ObjectStorageServiceConfig {
+                backend: "local".into(),
+                local_path: temp.path().join("storage"),
             })
             .add_service(AuthConfig::for_tests())
             .add_service(GraphqlServiceConfig { server_port: 0 })
@@ -156,16 +162,18 @@ impl Fixture {
         let db = services.get_database().await.unwrap().pool().clone();
         let state = AppState {
             config: Arc::new(test_config(temp.path())),
-            db,
+            db: db.clone(),
             schema,
             services: services.clone(),
         };
         let app = build_app(state).await;
         Self {
-            _temp: temp,
+            temp,
             services,
+            db,
             app,
             media,
+            library_id,
             file_id,
             other_file_id,
             claims,
@@ -485,6 +493,355 @@ async fn receiver_reads_the_on_demand_hls_manifest_with_scoped_cors() {
     // A mode the session was not given is refused without CORS.
     let remux = url.replace("castMode=transcode", "castMode=remux");
     let (parts, _) = f.send(get(&remux).body(Body::empty()).unwrap()).await;
+    assert_eq!(parts.status, StatusCode::UNAUTHORIZED);
+    assert_no_receiver_cors(&parts);
+
+    // A signed quality limit is accepted, while stripping it from the payload fails closed.
+    let limited_claims = f
+        .claims
+        .clone()
+        .with_output_limit(Some(crate::services::transcode::ffmpeg::OutputLimit {
+            max_height: 720,
+            max_video_kbps: 6_000,
+        }));
+    let limited_grant = f
+        .services
+        .get_cast()
+        .await
+        .unwrap()
+        .mint_grant(&limited_claims)
+        .unwrap();
+    let limited_url = format!(
+        "/api/media/{}/hls/playlist.m3u8?castGrant={}&castMode=transcode",
+        f.file_id,
+        urlencoding::encode(&limited_grant)
+    );
+    let (parts, _) = f
+        .send(get(&limited_url).body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(parts.status, StatusCode::OK);
+    assert_receiver_cors(&parts);
+
+    let (signed, signature) = limited_grant.rsplit_once('.').unwrap();
+    let payload = signed.strip_prefix("v2.").unwrap();
+    use base64::Engine;
+    let mut claims_json: Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload)
+            .unwrap(),
+    )
+    .unwrap();
+    claims_json.as_object_mut().unwrap().remove("outputLimit");
+    let tampered = format!(
+        "v2.{}.{signature}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&claims_json).unwrap())
+    );
+    let tampered_url = format!(
+        "/api/media/{}/hls/playlist.m3u8?castGrant={}&castMode=transcode",
+        f.file_id,
+        urlencoding::encode(&tampered)
+    );
+    let (parts, _) = f
+        .send(get(&tampered_url).body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(parts.status, StatusCode::UNAUTHORIZED);
+    assert_no_receiver_cors(&parts);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn receiver_fetches_text_subtitles_with_scoped_cors_and_refuses_invalid_grants() {
+    use crate::graphql::entities::{CreateSubtitleInput, Subtitle};
+    let f = Fixture::new("DIRECT").await;
+    let srt_path = f.temp.path().join("movie.en.srt");
+    std::fs::write(
+        &srt_path,
+        "1\n00:00:01,000 --> 00:00:02,500\nHello Cast\n",
+    )
+    .unwrap();
+    let text_sub = Subtitle::insert(
+        &f.db,
+        CreateSubtitleInput {
+            media_file_id: f.file_id.clone(),
+            source_type: "external".into(),
+            stream_index: None,
+            file_path: Some(srt_path.display().to_string()),
+            codec: Some("srt".into()),
+            codec_long_name: None,
+            language: Some("en".into()),
+            title: Some("English".into()),
+            is_default: false,
+            is_forced: false,
+            is_hearing_impaired: false,
+            opensubtitles_id: None,
+            downloaded_at: None,
+            metadata: None,
+        },
+    )
+    .await
+    .unwrap();
+    let bitmap_sub = Subtitle::insert(
+        &f.db,
+        CreateSubtitleInput {
+            media_file_id: f.file_id.clone(),
+            source_type: "embedded".into(),
+            stream_index: Some(2),
+            file_path: None,
+            codec: Some("hdmv_pgs_subtitle".into()),
+            codec_long_name: None,
+            language: Some("en".into()),
+            title: None,
+            is_default: false,
+            is_forced: false,
+            is_hearing_impaired: false,
+            opensubtitles_id: None,
+            downloaded_at: None,
+            metadata: None,
+        },
+    )
+    .await
+    .unwrap();
+    let other_sub = Subtitle::insert(
+        &f.db,
+        CreateSubtitleInput {
+            media_file_id: f.other_file_id.clone(),
+            source_type: "external".into(),
+            stream_index: None,
+            file_path: Some(srt_path.display().to_string()),
+            codec: Some("srt".into()),
+            codec_long_name: None,
+            language: Some("en".into()),
+            title: None,
+            is_default: false,
+            is_forced: false,
+            is_hearing_impaired: false,
+            opensubtitles_id: None,
+            downloaded_at: None,
+            metadata: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let encoded_grant = urlencoding::encode(&f.grant);
+    let url = format!(
+        "/api/media/{}/subtitles/{}.vtt?castGrant={encoded_grant}",
+        f.file_id, text_sub.id
+    );
+    let (parts, _) = f.send(preflight(&url, RECEIVER_ORIGIN)).await;
+    assert_eq!(parts.status, StatusCode::NO_CONTENT);
+    assert_receiver_cors(&parts);
+
+    let (parts, body) = f.send(get(&url).body(Body::empty()).unwrap()).await;
+    assert_eq!(parts.status, StatusCode::OK);
+    assert_receiver_cors(&parts);
+    assert_eq!(
+        header(&parts, header::CONTENT_TYPE),
+        Some("text/vtt; charset=utf-8")
+    );
+    let vtt = String::from_utf8(body).unwrap();
+    assert!(vtt.starts_with("WEBVTT"), "{vtt}");
+    assert!(vtt.contains("Hello Cast"), "{vtt}");
+
+    // Bitmap subtitles are refused and foreign subtitles cannot be reached.
+    let bitmap_url = format!(
+        "/api/media/{}/subtitles/{}.vtt?castGrant={encoded_grant}",
+        f.file_id, bitmap_sub.id
+    );
+    let (parts, _) = f.send(get(&bitmap_url).body(Body::empty()).unwrap()).await;
+    assert_eq!(parts.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_receiver_cors(&parts);
+
+    let foreign_url = format!(
+        "/api/media/{}/subtitles/{}.vtt?castGrant={encoded_grant}",
+        f.file_id, other_sub.id
+    );
+    let (parts, _) = f
+        .send(get(&foreign_url).body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(parts.status, StatusCode::NOT_FOUND);
+
+    // Wrong peer, wrong file and missing grant get 401 without receiver CORS.
+    let (parts, _) = f
+        .send_from("192.168.1.77", preflight(&url, RECEIVER_ORIGIN))
+        .await;
+    assert_eq!(parts.status, StatusCode::UNAUTHORIZED);
+    assert_no_receiver_cors(&parts);
+    let (parts, _) = f
+        .send_from("192.168.1.77", get(&url).body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(parts.status, StatusCode::UNAUTHORIZED);
+    assert_no_receiver_cors(&parts);
+
+    let wrong_file = format!(
+        "/api/media/{}/subtitles/{}.vtt?castGrant={encoded_grant}",
+        f.other_file_id, other_sub.id
+    );
+    let (parts, _) = f
+        .send(get(&wrong_file).body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(parts.status, StatusCode::UNAUTHORIZED);
+    assert_no_receiver_cors(&parts);
+    f.stop().await;
+}
+
+#[tokio::test]
+async fn receiver_fetches_only_the_granted_files_cached_artwork_with_scoped_cors() {
+    use crate::graphql::entities::{
+        ArtworkCache, CreateArtworkCacheInput, CreateMovieInput, CreateStorageObjectInput,
+        MediaFile, Movie, StorageObject, UpdateMediaFileInput, UpdateMovieInput,
+    };
+    use graphql_orm_storage::{StorageNamespace, StoragePutRequest};
+
+    let f = Fixture::new("DIRECT").await;
+    let movie = Movie::insert(
+        &f.db,
+        CreateMovieInput {
+            library_id: f.library_id.clone(),
+            user_id: f.claims.user_id.clone(),
+            title: "Poster Film".into(),
+            sort_title: None,
+            original_title: None,
+            year: Some(2024),
+            tmdb_id: None,
+            imdb_id: None,
+            overview: None,
+            tagline: None,
+            runtime: None,
+            genres: Vec::new(),
+            locked_fields: None,
+            director: None,
+            cast_names: Vec::new(),
+            production_countries: Vec::new(),
+            spoken_languages: Vec::new(),
+            tmdb_rating: None,
+            tmdb_vote_count: None,
+            poster_url: None,
+            backdrop_url: None,
+            collection_id: None,
+            collection_name: None,
+            collection_poster_url: None,
+            release_date: None,
+            certification: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            monitored: false,
+            tmdb_status: None,
+            wanted: false,
+            ignored: None,
+            download_status: None,
+            has_file: true,
+            media_file_id: Some(f.file_id.clone()),
+            quality_profile_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    Movie::update_by_id(
+        &f.db,
+        &movie.id,
+        UpdateMovieInput {
+            poster_url: Some(Some(format!("/api/artwork/movie/{}/poster", movie.id))),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    MediaFile::update_by_id(
+        &f.db,
+        &f.file_id,
+        UpdateMediaFileInput {
+            movie_id: Some(Some(movie.id.clone())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Minimal valid 1x1 PNG (already smaller than CAST_ARTWORK_WIDTH=780).
+    let png: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0xF8,
+        0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D, 0xB0, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let storage = f.services.get_storage().await.unwrap();
+    let stored = storage
+        .storage()
+        .put_object(StoragePutRequest {
+            namespace: StorageNamespace::Derivatives,
+            file_name: Some("poster.png".into()),
+            mime_type: Some("image/png".into()),
+            bytes: png.clone(),
+        })
+        .await
+        .unwrap();
+    let storage_row = StorageObject::insert(
+        &f.db,
+        CreateStorageObjectInput {
+            object_id: stored.object_id.to_string(),
+            namespace: "derivatives".into(),
+            backend: "local".into(),
+            storage_key: stored.storage_key,
+            original_file_name: stored.original_file_name,
+            mime_type: stored.mime_type,
+            size_bytes: stored.size_bytes as i64,
+            sha256_hex: stored.sha256_hex,
+        },
+    )
+    .await
+    .unwrap();
+    ArtworkCache::insert(
+        &f.db,
+        CreateArtworkCacheInput {
+            entity_type: "movie".into(),
+            entity_id: movie.id.clone(),
+            artwork_type: "poster".into(),
+            storage_object_id: storage_row.id,
+            source_url: Some("https://image.example.test/poster.png".into()),
+            width: Some(1),
+            height: Some(1),
+        },
+    )
+    .await
+    .unwrap();
+
+    let encoded_grant = urlencoding::encode(&f.grant);
+    let url = format!(
+        "/api/media/{}/cast/artwork?castGrant={encoded_grant}",
+        f.file_id
+    );
+    let (parts, _) = f.send(preflight(&url, RECEIVER_ORIGIN)).await;
+    assert_eq!(parts.status, StatusCode::NO_CONTENT);
+    assert_receiver_cors(&parts);
+
+    let (parts, body) = f.send(get(&url).body(Body::empty()).unwrap()).await;
+    assert_eq!(parts.status, StatusCode::OK);
+    assert_receiver_cors(&parts);
+    assert_eq!(header(&parts, header::CONTENT_TYPE), Some("image/png"));
+    assert_eq!(body, png);
+
+    // Missing grant, wrong peer, or wrong file are rejected with 401 and no CORS.
+    let bare = format!("/api/media/{}/cast/artwork", f.file_id);
+    let (parts, _) = f.send(get(&bare).body(Body::empty()).unwrap()).await;
+    assert_eq!(parts.status, StatusCode::UNAUTHORIZED);
+    assert_no_receiver_cors(&parts);
+
+    let (parts, _) = f
+        .send_from("192.168.1.77", get(&url).body(Body::empty()).unwrap())
+        .await;
+    assert_eq!(parts.status, StatusCode::UNAUTHORIZED);
+    assert_no_receiver_cors(&parts);
+
+    let wrong_file = format!(
+        "/api/media/{}/cast/artwork?castGrant={encoded_grant}",
+        f.other_file_id
+    );
+    let (parts, _) = f
+        .send(get(&wrong_file).body(Body::empty()).unwrap())
+        .await;
     assert_eq!(parts.status, StatusCode::UNAUTHORIZED);
     assert_no_receiver_cors(&parts);
     f.stop().await;

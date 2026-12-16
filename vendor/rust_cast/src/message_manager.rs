@@ -82,6 +82,55 @@ pub struct CastMessage {
     pub payload: CastMessagePayload,
 }
 
+/// One message as it travels on the wire: a big-endian length, then the
+/// protobuf. Librarian extension, also used by protocol fixtures.
+pub fn encode_frame(message: CastMessage) -> Result<Vec<u8>, Error> {
+    let mut raw_message = cast_channel::CastMessage::new();
+
+    raw_message.set_protocol_version(ProtocolVersion::CASTV2_1_0);
+
+    raw_message.set_namespace(message.namespace);
+    raw_message.set_source_id(message.source);
+    raw_message.set_destination_id(message.destination);
+
+    match message.payload {
+        CastMessagePayload::String(payload) => {
+            raw_message.set_payload_type(PayloadType::STRING);
+            raw_message.set_payload_utf8(payload);
+        }
+
+        CastMessagePayload::Binary(payload) => {
+            raw_message.set_payload_type(PayloadType::BINARY);
+            raw_message.set_payload_binary(payload);
+        }
+    };
+
+    let message_content_buffer = utils::to_vec(&raw_message)?;
+    let mut frame = utils::write_u32_to_buffer(message_content_buffer.len() as u32)?;
+    frame.extend_from_slice(&message_content_buffer);
+
+    log::debug!("Message encoded: {:?}", raw_message);
+
+    Ok(frame)
+}
+
+/// Split wire bytes into messages; a trailing partial frame is ignored.
+/// Librarian extension for protocol fixtures.
+pub fn decode_frames(bytes: &[u8]) -> Result<Vec<CastMessage>, Error> {
+    let manager = MessageManager::new(std::io::Cursor::new(bytes.to_vec()));
+    let mut messages = Vec::new();
+    let mut offset = 0usize;
+    while bytes.len().saturating_sub(offset) >= 4 {
+        let length = utils::read_u32_from_buffer(&bytes[offset..offset + 4])? as usize;
+        if bytes.len() - offset - 4 < length {
+            break;
+        }
+        messages.push(manager.read()?);
+        offset += 4 + length;
+    }
+    Ok(messages)
+}
+
 /// Static structure that is responsible for (de)serializing and sending/receiving Cast protocol
 /// messages.
 pub struct MessageManager<S>
@@ -111,37 +160,9 @@ where
     ///
     /// * `message` - `CastMessage` instance to be sent to the Cast Device.
     pub fn send(&self, message: CastMessage) -> Result<(), Error> {
-        let mut raw_message = cast_channel::CastMessage::new();
-
-        raw_message.set_protocol_version(ProtocolVersion::CASTV2_1_0);
-
-        raw_message.set_namespace(message.namespace);
-        raw_message.set_source_id(message.source);
-        raw_message.set_destination_id(message.destination);
-
-        match message.payload {
-            CastMessagePayload::String(payload) => {
-                raw_message.set_payload_type(PayloadType::STRING);
-                raw_message.set_payload_utf8(payload);
-            }
-
-            CastMessagePayload::Binary(payload) => {
-                raw_message.set_payload_type(PayloadType::BINARY);
-                raw_message.set_payload_binary(payload);
-            }
-        };
-
-        let message_content_buffer = utils::to_vec(&raw_message)?;
-        let message_length_buffer =
-            utils::write_u32_to_buffer(message_content_buffer.len() as u32)?;
-
+        let frame = encode_frame(message)?;
         let writer = &mut *self.stream.borrow_mut();
-
-        writer.write_all(&message_length_buffer)?;
-        writer.write_all(&message_content_buffer)?;
-
-        log::debug!("Message sent: {:?}", raw_message);
-
+        writer.write_all(&frame)?;
         Ok(())
     }
 
@@ -219,6 +240,13 @@ where
                 None => self.message_buffer.borrow_mut().push(message),
             }
         }
+    }
+
+    /// Removes and returns every message received but not yet consumed. A long-lived connection
+    /// calls this after each request so unsolicited status broadcasts and heartbeats do not pile
+    /// up. Librarian extension.
+    pub fn take_buffered(&self) -> Vec<CastMessage> {
+        std::mem::take(&mut *self.message_buffer.borrow_mut())
     }
 
     /// Generates unique integer number that is used in some requests to map them with the response.

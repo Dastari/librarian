@@ -317,6 +317,9 @@ The system must optimize for these real user expectations:
 - **Receiver delivery**: each receiver is sent the server address that reaches it, receiver CORS
   is granted only to requests carrying a valid grant, and files are cast as the type analysis
   measured (Q157).
+- **Receiver sessions**: one pooled connection per receiver with reconnect and backoff, failures
+  shown as what to do next, and a LOAD with title, artwork, length, text subtitles and a signed
+  quality ceiling (Q158).
 
 ---
 
@@ -3336,5 +3339,39 @@ cannot speak.
   `audio/flac`, MP3 `audio/mpeg`, WebM/Matroska audio `audio/webm`/`audio/x-matroska`. Unanalysed files fall
   back to the extension, then to the stored kind. Video keeps `video/mp4`, `video/webm` and
   `video/x-matroska`.
-- **Not here:** session controls (play, pause, seek, volume from Librarian) are a separate change. Physical
-  receiver checks are listed in `docs/playback-acceptance.md`.
+- **Not here:** session controls are Q158. Physical receiver checks are listed in
+  `docs/playback-acceptance.md`.
+
+### Q158: How does Librarian hold a Cast session, and what does LOAD tell the receiver?
+**Answer:** One connection per receiver, failures named for what to do next, and a LOAD that carries the
+title, its length, its subtitles and a quality ceiling (`services/cast/connection.rs`,
+`services/cast/error.rs`, `graphql/entities/cast_load.rs`).
+- **Connections.** A pool keeps one TLS connection per receiver endpoint for LOAD, controls and the 5-second
+  status poll, at most 8 receivers (the longest-idle unused one is evicted). A reused connection that turns
+  out broken is replaced once and the request repeated (every receiver request is safe to repeat); a fresh
+  one that fails, or a timeout, is not. Failed connects back off (0.5 s doubling to 15 s) and requests in the
+  wait fail at once with "retrying". Idle connections are pinged every 5 seconds and closed after 30 seconds
+  unused; stopping the service closes them all. Commands still run through the bounded executor (global
+  slots, per-receiver lock, 15-second deadline).
+- **Failures.** Every receiver failure is one of a few kinds (unreachable, retrying, connection lost, timeout,
+  player would not open, media would not load, refused, session ended, busy, bad reply). People see only the
+  kind's message plus a log reference; the log gets the kind and a redacted detail (no addresses, URLs or
+  grants). A control or poll that finds the receiver no longer has the media session ends the session at once
+  as DISCONNECTED with that reason; connection trouble leaves the monitor's three-strike rule in charge.
+- **Status.** Play, pause and seek read the receiver's status back on the same connection and checkpoint
+  that, so a receiver that is still buffering, or already idle, is shown as it is.
+- **LOAD.** The title, kind and artwork come from the file's movie, episode (with its show), track (with its
+  album) or audiobook, else the file name. Cached artwork is served to the receiver by
+  `/api/media/{id}/cast/artwork?castGrant=`, which shares the receiver CORS of Q157 and picks the picture
+  from the granted file's own title, so a grant reaches no other artwork; a public HTTPS poster is passed as
+  is. The known length is sent; an unknown
+  or zero length is left to the receiver. Every text subtitle (embedded text or a sidecar; never PGS or VobSub)
+  is offered as a WebVTT track through `/api/media/{id}/subtitles/{sid}.vtt?castGrant=`, which shares the
+  receiver CORS of Q157; `castMedia(subtitleId)` picks one at launch and `castSetSubtitle` switches or clears
+  it with `EDIT_TRACKS_INFO`.
+- **Quality.** The receiver's ceiling (2160p/40 Mb/s for Ultra and 4K Google TV, else 1080p/20 Mb/s) is
+  lowered by the chosen Cast quality (2160p 40, 1080p 12, 720p 6, 480p 3 Mb/s). A source over it in height or
+  overall bitrate is transcoded within it (never remuxed, which copies the video), or refused when Cast
+  transcoding is off. Every Cast transcode keeps to the ceiling (`scale` down only, `-maxrate`/`-bufsize`),
+  and the ceiling travels signed in the grant, so a receiver cannot lift it by editing its URL; limited
+  variants are separate transcode sessions.

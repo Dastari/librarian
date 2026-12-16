@@ -22,6 +22,7 @@ const MESSAGE_TYPE_PLAY: &str = "PLAY";
 const MESSAGE_TYPE_PAUSE: &str = "PAUSE";
 const MESSAGE_TYPE_STOP: &str = "STOP";
 const MESSAGE_TYPE_SEEK: &str = "SEEK";
+const MESSAGE_TYPE_EDIT_TRACKS_INFO: &str = "EDIT_TRACKS_INFO";
 const MESSAGE_TYPE_MEDIA_STATUS: &str = "MEDIA_STATUS";
 const MESSAGE_TYPE_LOAD_CANCELLED: &str = "LOAD_CANCELLED";
 const MESSAGE_TYPE_LOAD_FAILED: &str = "LOAD_FAILED";
@@ -95,7 +96,7 @@ impl Metadata {
             },
             Metadata::TvShow(x) => proxies::media::Metadata {
                 series_title: x.series_title.clone(),
-                subtitle: x.episode_title.clone(),
+                title: x.episode_title.clone(),
                 season: x.season,
                 episode: x.episode,
                 images: x.images.iter().map(|i| i.encode()).collect(),
@@ -149,7 +150,7 @@ impl TryFrom<&proxies::media::Metadata> for Metadata {
             }),
             2 => Self::TvShow(TvShowMediaMetadata {
                 series_title: m.series_title.clone(),
-                episode_title: m.subtitle.clone(),
+                episode_title: m.title.clone().or_else(|| m.subtitle.clone()),
                 season: m.season,
                 episode: m.episode,
                 images: m.images.iter().map(Image::from).collect(),
@@ -551,6 +552,52 @@ impl Media {
             content_type: self.content_type.clone(),
             metadata,
             duration: self.duration,
+            tracks: None,
+        }
+    }
+}
+
+/// The kind of a media track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackType {
+    Text,
+    Audio,
+    Video,
+}
+
+/// A side-loaded or embedded track the receiver may switch on (Librarian
+/// extension: text tracks for WebVTT subtitles).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Track {
+    /// Unique within the loaded media.
+    pub track_id: u32,
+    pub track_type: TrackType,
+    /// For text tracks: `SUBTITLES`, `CAPTIONS`, `DESCRIPTIONS`, `CHAPTERS` or `METADATA`.
+    pub subtype: Option<String>,
+    /// The URL the receiver fetches the track from.
+    pub content_id: Option<String>,
+    /// MIME type of the track, e.g. `text/vtt`.
+    pub content_type: Option<String>,
+    pub name: Option<String>,
+    /// RFC 5646 language tag.
+    pub language: Option<String>,
+}
+
+impl Track {
+    fn encode(&self) -> proxies::media::Track {
+        proxies::media::Track {
+            track_id: self.track_id,
+            typ: match self.track_type {
+                TrackType::Text => "TEXT",
+                TrackType::Audio => "AUDIO",
+                TrackType::Video => "VIDEO",
+            }
+            .to_string(),
+            subtype: self.subtype.clone(),
+            track_content_id: self.content_id.clone(),
+            track_content_type: self.content_type.clone(),
+            name: self.name.clone(),
+            language: self.language.clone(),
         }
     }
 }
@@ -1086,6 +1133,52 @@ where
     where
         S: Into<Cow<'a, str>>,
     {
+        self.load_request(destination, session_id, media, queue, options, &[], None)
+    }
+
+    /// Loads media together with its side-loaded tracks, activating `active_track_ids` (an empty
+    /// list leaves every optional track off). Librarian extension.
+    pub fn load_with_tracks<S>(
+        &self,
+        destination: S,
+        session_id: S,
+        media: &Media,
+        tracks: &[Track],
+        active_track_ids: &[u32],
+        options: LoadOptions,
+    ) -> Result<Status, Error>
+    where
+        S: Into<Cow<'a, str>>,
+    {
+        self.load_request(
+            destination,
+            session_id,
+            media,
+            None,
+            options,
+            tracks,
+            Some(active_track_ids),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_request<S>(
+        &self,
+        destination: S,
+        session_id: S,
+        media: &Media,
+        queue: Option<&MediaQueue>,
+        options: LoadOptions,
+        tracks: &[Track],
+        active_track_ids: Option<&[u32]>,
+    ) -> Result<Status, Error>
+    where
+        S: Into<Cow<'a, str>>,
+    {
+        let mut encoded_media = media.encode();
+        if !tracks.is_empty() {
+            encoded_media.tracks = Some(tracks.iter().map(Track::encode).collect());
+        }
         let request_id = self.message_manager.generate_request_id().get();
 
         let payload = serde_json::to_string(&proxies::media::MediaRequest {
@@ -1093,12 +1186,13 @@ where
             session_id: session_id.into().to_string(),
             typ: MESSAGE_TYPE_LOAD.to_string(),
 
-            media: media.encode(),
+            media: encoded_media,
 
             current_time: options.current_time,
             autoplay: options.autoplay,
             custom_data: proxies::media::CustomData::new(),
             queue_data: queue.map(|qd| qd.encode()),
+            active_track_ids: active_track_ids.map(<[u32]>::to_vec),
         })?;
 
         self.message_manager.send(CastMessage {
@@ -1395,6 +1489,36 @@ where
         self.receive_status_entry(request_id, media_session_id)
     }
 
+    /// Chooses the active tracks of the loaded media (`EDIT_TRACKS_INFO`); an empty list turns
+    /// every optional track off. Librarian extension.
+    pub fn edit_tracks_info<S>(
+        &self,
+        destination: S,
+        media_session_id: i32,
+        active_track_ids: &[u32],
+    ) -> Result<StatusEntry, Error>
+    where
+        S: Into<Cow<'a, str>>,
+    {
+        let request_id = self.message_manager.generate_request_id().get();
+
+        let payload = serde_json::to_string(&proxies::media::EditTracksInfoRequest {
+            request_id,
+            media_session_id,
+            typ: MESSAGE_TYPE_EDIT_TRACKS_INFO.to_string(),
+            active_track_ids: active_track_ids.to_vec(),
+        })?;
+
+        self.message_manager.send(CastMessage {
+            namespace: CHANNEL_NAMESPACE.to_string(),
+            source: self.sender.to_string(),
+            destination: destination.into().to_string(),
+            payload: CastMessagePayload::String(payload),
+        })?;
+
+        self.receive_status_entry(request_id, media_session_id)
+    }
+
     pub fn can_handle(&self, message: &CastMessage) -> bool {
         message.namespace == CHANNEL_NAMESPACE
     }
@@ -1510,7 +1634,14 @@ where
                             .iter()
                             .position(|e| e.media_session_id == media_session_id);
 
-                        return Ok(position.map(|position| status.entries.remove(position)));
+                        // The reply to this request without the session means the receiver no
+                        // longer has it; waiting for another reply would only hit the timeout.
+                        return match position {
+                            Some(position) => Ok(Some(status.entries.remove(position))),
+                            None => Err(Error::Internal(
+                                "Media session is no longer available.".to_string(),
+                            )),
+                        };
                     }
                 }
                 MediaResponse::InvalidPlayerState(error) => {

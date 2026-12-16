@@ -26,6 +26,8 @@ struct TestMutations(
     CastDeviceMutations,
     CastSessionMutations,
     CastMutations,
+    SubtitleMutations,
+    CastSettingMutations,
 );
 type TestSchema = Schema<TestQuery, TestMutations, EmptySubscription>;
 
@@ -1542,4 +1544,935 @@ mod generated_writes {
         assert!(new.ended_at.is_none());
         f.services.stop_all().await.unwrap();
     }
+}
+
+// ---- Cast sessions (#84, #85): one pooled connection per receiver, synced
+// status, actionable failures, LOAD metadata/tracks and quality limits. The
+// receiver is the synthetic one in `services::cast::connection::fake`.
+
+use crate::services::cast::connection::fake::{FakeConnector, FakeReceiver};
+use crate::services::cast::{CastFailure, CastRemoteStatus};
+
+fn receiver_status(state: &str, position: f64) -> CastRemoteStatus {
+    CastRemoteStatus {
+        player_state: state.into(),
+        finished: false,
+        current_position: position,
+        duration: None,
+        volume: 0.5,
+        is_muted: false,
+    }
+}
+
+impl Fixture {
+    async fn fake_receiver(&self) -> (Arc<CastService>, Arc<FakeReceiver>) {
+        let cast = self.services.get_cast().await.unwrap();
+        let receiver = Arc::new(FakeReceiver::default());
+        cast.set_test_connector(Arc::new(FakeConnector(Arc::clone(&receiver))));
+        // The receiver fetches media from a synthetic LAN address.
+        cast.set_test_route(Arc::new(|_| Ok("192.168.1.10".parse().unwrap())));
+        (cast, receiver)
+    }
+
+    async fn session_row(&self, id: &str) -> CastSession {
+        CastSession::get(self.db.pool(), &id.to_string())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn execute(&self, query: String) -> async_graphql::Response {
+        self.schema
+            .execute(
+                Request::new(query)
+                    .data(AuthUser::from(self.authority.0.clone()))
+                    .data(self.authority.clone())
+                    .data(self.authority.subject()),
+            )
+            .await
+    }
+
+    async fn cast(&self, file_id: &str, extra: &str) -> Value {
+        let response = self
+            .execute(format!(
+                "mutation {{ castMedia(input:{{deviceId:\"{}\",mediaFileId:\"{file_id}\"{extra}}}) {{ success error session {{ id duration subtitleIds activeSubtitleId playbackDecision }} }} }}",
+                self.claims.receiver_device_id
+            ))
+            .await;
+        assert!(response.errors.is_empty(), "{response:?}");
+        response.data.into_json().unwrap()["castMedia"].clone()
+    }
+
+    async fn subtitle(&self, file_id: &str, source_type: &str, codec: &str, index: i32) -> String {
+        create(
+            &self.schema,
+            "Subtitle",
+            json!({
+                "mediaFileId": file_id, "sourceType": source_type, "codec": codec,
+                "streamIndex": index, "language": "en", "title": format!("{codec} track"),
+                "isDefault": false, "isForced": false, "isHearingImpaired": false
+            }),
+        )
+        .await
+    }
+}
+
+fn grant_of(url: &str) -> String {
+    let query = url.split_once('?').unwrap().1;
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(name, _)| name == "castGrant")
+        .map(|(_, value)| value.into_owned())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn controls_reuse_one_receiver_connection_and_sync_the_receiver_status() {
+    let f = Fixture::new().await;
+    let (cast, receiver) = f.fake_receiver().await;
+    let session_id = f.claims.session_id.clone();
+
+    *receiver.status.lock() = receiver_status("PAUSED", 42.0);
+    let response = f.command("castPause", "").await;
+    assert!(response.errors.is_empty(), "{response:?}");
+    let row = f.session_row(&session_id).await;
+    assert_eq!(
+        (row.player_state.as_str(), row.current_position),
+        ("PAUSED", 42.0)
+    );
+
+    // The receiver's own report wins over what the command implied.
+    *receiver.status.lock() = receiver_status("BUFFERING", 43.0);
+    assert!(f.command("castPlay", "").await.errors.is_empty());
+    assert_eq!(f.session_row(&session_id).await.player_state, "BUFFERING");
+
+    *receiver.status.lock() = receiver_status("PLAYING", 100.0);
+    assert!(
+        f.command("castSeek", ",position:100")
+            .await
+            .errors
+            .is_empty()
+    );
+    assert_eq!(f.session_row(&session_id).await.current_position, 100.0);
+    assert!(
+        f.command("castSetVolume", ",volume:0.75")
+            .await
+            .errors
+            .is_empty()
+    );
+    assert!(
+        f.command("castSetMuted", ",muted:true")
+            .await
+            .errors
+            .is_empty()
+    );
+    let row = f.session_row(&session_id).await;
+    assert_eq!((row.volume, row.is_muted), (0.75, true));
+    assert!(f.command("castStop", "").await.errors.is_empty());
+    let row = f.session_row(&session_id).await;
+    assert_eq!(row.player_state, "ENDED");
+
+    assert_eq!(
+        receiver.calls(),
+        [
+            "pause@1",
+            "status@1",
+            "play@1",
+            "status@1",
+            "seek:100@1",
+            "status@1",
+            "volume:0.75@1",
+            "muted:true@1",
+            "stop@1",
+        ]
+    );
+    // Nine requests, one connection.
+    assert_eq!(receiver.connects.load(Ordering::SeqCst), 1);
+    assert_eq!(cast.connection_pool().connections_opened(), 1);
+    f.services.stop_all().await.unwrap();
+    assert_eq!(
+        cast.connection_pool().open_connections(),
+        0,
+        "stop releases connections"
+    );
+}
+
+#[tokio::test]
+async fn a_lost_receiver_connection_reconnects_and_an_ended_receiver_session_is_reported() {
+    let f = Fixture::new().await;
+    let (cast, receiver) = f.fake_receiver().await;
+    let session_id = f.claims.session_id.clone();
+    assert!(f.command("castPlay", "").await.errors.is_empty());
+
+    // The socket dropped between commands: reconnect once, transparently.
+    receiver.fail_with(CastFailure::ConnectionLost);
+    let response = f.command("castPause", "").await;
+    assert!(response.errors.is_empty(), "{response:?}");
+    assert_eq!(cast.connection_pool().connections_opened(), 2);
+    assert_eq!(receiver.calls().last().unwrap(), "status@2");
+
+    // The receiver dropped the media session (another app took over).
+    receiver.fail_with(CastFailure::SessionEnded);
+    let response = f.command("castPlay", "").await;
+    let message = &response.errors[0].message;
+    assert!(
+        message.starts_with(CastFailure::SessionEnded.message()) && message.contains("reference"),
+        "{message}"
+    );
+    let row = f.session_row(&session_id).await;
+    assert_eq!(row.player_state, "DISCONNECTED");
+    assert!(row.ended_at.is_some());
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some(CastFailure::SessionEnded.message())
+    );
+    assert!(cast.managed_session(&session_id).is_none());
+    f.services.stop_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unreachable_receiver_gets_an_actionable_error_and_backoff() {
+    let f = Fixture::new().await;
+    let (_cast, receiver) = f.fake_receiver().await;
+    receiver
+        .refuse_connect
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = f.command("castPause", "").await;
+    let message = &first.errors[0].message;
+    assert!(
+        message.starts_with(CastFailure::Unreachable.message()),
+        "{message}"
+    );
+    assert!(!message.contains("192.168"), "{message}");
+    let second = f.command("castPause", "").await;
+    assert!(
+        second.errors[0]
+            .message
+            .starts_with(CastFailure::RetryLater.message()),
+        "{second:?}"
+    );
+    // A connection failure is not the end of the session; the monitor decides.
+    let row = f.session_row(&f.claims.session_id).await;
+    assert_eq!(row.player_state, "PLAYING");
+    assert!(row.ended_at.is_none());
+    f.services.stop_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn cast_media_sends_title_duration_and_text_tracks_and_switches_subtitles() {
+    let f = Fixture::new().await;
+    let (cast, receiver) = f.fake_receiver().await;
+    let file_id = f.claims.media_file_id.clone();
+    let text = f.subtitle(&file_id, "embedded", "subrip", 2).await;
+    let picture = f
+        .subtitle(&file_id, "embedded", "hdmv_pgs_subtitle", 3)
+        .await;
+    let sidecar = f.subtitle(&file_id, "external", "ass", 9).await;
+
+    let result = f.cast(&file_id, &format!(",subtitleId:\"{text}\"")).await;
+    assert_eq!(result["success"], true, "{result}");
+    let session = &result["session"];
+    let new_session = session["id"].as_str().unwrap().to_string();
+    assert_eq!(session["duration"], 10800.0);
+    assert_eq!(session["subtitleIds"], json!([text, sidecar]));
+    assert_eq!(session["activeSubtitleId"], text.as_str());
+    assert_eq!(session["playbackDecision"], "DIRECT");
+
+    let load = receiver.loads.lock()[0].clone();
+    assert!(
+        load.stream_url.starts_with(&format!(
+            "http://192.168.1.10:3001/api/media/{file_id}/stream?castGrant="
+        )),
+        "{}",
+        load.stream_url
+    );
+    assert_eq!(load.content_type, "video/mp4");
+    assert_eq!(load.duration, Some(10800.0));
+    assert_eq!(
+        load.metadata,
+        Some(crate::services::cast::CastMetadata::Generic {
+            title: "movie".into(),
+            subtitle: None,
+            images: Vec::new(),
+        })
+    );
+    // Text subtitles only, each behind the same grant; the picture one is left out.
+    assert_eq!(load.text_tracks.len(), 2);
+    assert!(
+        load.text_tracks
+            .iter()
+            .all(|track| !track.url.contains(&picture))
+    );
+    assert!(
+        load.text_tracks[0]
+            .url
+            .contains(&format!("/subtitles/{text}.vtt?castGrant="))
+    );
+    assert_eq!(load.text_tracks[0].language.as_deref(), Some("en"));
+    assert_eq!(load.active_text_track, Some(1));
+    let claims = cast
+        .verify_grant(
+            &grant_of(&load.text_tracks[1].url),
+            chrono::Utc::now().timestamp(),
+        )
+        .unwrap();
+    assert_eq!(claims.session_id, new_session);
+    assert_eq!(
+        claims.output_limit, None,
+        "direct play has nothing to limit"
+    );
+
+    let switch = |subtitle: String| {
+        let new_session = new_session.clone();
+        let f = &f;
+        async move {
+            f.execute(format!(
+                "mutation {{ castSetSubtitle(sessionId:\"{new_session}\", subtitleId:{subtitle}) {{ success session {{ activeSubtitleId }} }} }}"
+            ))
+            .await
+        }
+    };
+    let off = switch("null".into()).await;
+    assert!(off.errors.is_empty(), "{off:?}");
+    assert_eq!(
+        off.data.into_json().unwrap()["castSetSubtitle"]["session"]["activeSubtitleId"],
+        Value::Null
+    );
+    let on = switch(format!("\"{sidecar}\"")).await;
+    assert!(on.errors.is_empty(), "{on:?}");
+    let refused = switch(format!("\"{picture}\"")).await;
+    assert!(
+        refused.errors[0].message.contains("not offered"),
+        "{refused:?}"
+    );
+    let calls = receiver.calls();
+    assert!(calls.contains(&"text:None@1".to_string()), "{calls:?}");
+    assert!(calls.contains(&"text:Some(2)@1".to_string()), "{calls:?}");
+    assert_eq!(cast.connection_pool().connections_opened(), 1);
+
+    // A picture subtitle cannot be chosen at launch either.
+    let refused = f
+        .cast(&file_id, &format!(",subtitleId:\"{picture}\""))
+        .await;
+    assert_eq!(refused["success"], false);
+    assert!(refused["error"].as_str().unwrap().contains("text subtitle"));
+    f.services.stop_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_launch_is_explained_without_addresses_or_grants() {
+    let f = Fixture::new().await;
+    let (_cast, receiver) = f.fake_receiver().await;
+    receiver.fail_with(CastFailure::LoadFailed);
+    let result = f.cast(&f.claims.media_file_id, "").await;
+    assert_eq!(result["success"], false, "{result}");
+    let error = result["error"].as_str().unwrap();
+    assert!(
+        error.starts_with(CastFailure::LoadFailed.message()),
+        "{error}"
+    );
+    assert!(error.contains("reference"), "{error}");
+    for secret in ["192.168", "castGrant", "/api/media"] {
+        assert!(!error.contains(secret), "{secret} in {error}");
+    }
+    let failed = CastSession::query(f.db.pool())
+        .fetch_all()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|session| session.player_state == "FAILED")
+        .unwrap();
+    assert_eq!(failed.last_error.as_deref(), Some(error));
+    f.services.stop_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn converted_playback_is_limited_by_the_signed_grant_and_unknown_lengths_are_left_open() {
+    let f = Fixture::new().await;
+    let (cast, receiver) = f.fake_receiver().await;
+    create(
+        &f.schema,
+        "CastSetting",
+        json!({
+            "autoDiscoveryEnabled": false, "discoveryIntervalSeconds": 60, "defaultVolume": 0.5,
+            "transcodeIncompatible": true, "preferredQuality": "720p"
+        }),
+    )
+    .await;
+    // A 4K HEVC file whose length was never analysed.
+    let file_id = create(
+        &f.schema,
+        "MediaFile",
+        json!({
+            "libraryId": f.library_id, "path": "/cast-fixture/uhd.mkv", "size": 1000,
+            "container": "matroska,webm", "videoCodec": "hevc", "audioCodec": "aac",
+            "height": 2160, "bitrate": 60_000_000, "isHdr": false,
+            "addedAt": chrono::Utc::now().to_rfc3339()
+        }),
+    )
+    .await;
+    let result = f.cast(&file_id, "").await;
+    assert_eq!(result["success"], true, "{result}");
+    assert_eq!(result["session"]["playbackDecision"], "TRANSCODE");
+    assert_eq!(result["session"]["duration"], Value::Null);
+
+    let load = receiver.loads.lock()[0].clone();
+    assert!(
+        load.stream_url.contains("/hls/playlist.m3u8?castGrant="),
+        "{}",
+        load.stream_url
+    );
+    assert!(
+        load.stream_url.ends_with("&castMode=transcode"),
+        "{}",
+        load.stream_url
+    );
+    assert_eq!(load.content_type, "application/vnd.apple.mpegurl");
+    assert_eq!(load.duration, None, "an unknown length is not invented");
+    let claims = cast
+        .verify_grant(&grant_of(&load.stream_url), chrono::Utc::now().timestamp())
+        .unwrap();
+    assert_eq!(
+        claims.output_limit,
+        Some(crate::services::transcode::ffmpeg::OutputLimit {
+            max_height: 720,
+            max_video_kbps: 6_000,
+        })
+    );
+    f.services.stop_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn cast_media_sends_movie_episode_track_and_audiobook_metadata_with_scoped_artwork() {
+    let f = Fixture::new().await;
+    let (cast, receiver) = f.fake_receiver().await;
+    let now = chrono::Utc::now().to_rfc3339();
+
+    // 1. Movie with cached poster -> scoped /api/media/{id}/cast/artwork URL with valid grant.
+    let movie_file = create(
+        &f.schema,
+        "MediaFile",
+        json!({
+            "libraryId": f.library_id, "path": "/cast-fixture/arrival.mp4", "size": 1000,
+            "duration": 6960, "container": "mp4", "videoCodec": "h264", "audioCodec": "aac",
+            "isHdr": false, "addedAt": now
+        }),
+    )
+    .await;
+    let movie = Movie::insert(
+        &f.db,
+        CreateMovieInput {
+            library_id: f.library_id.clone(),
+            user_id: f.claims.user_id.clone(),
+            title: "Synthetic Arrival".into(),
+            sort_title: None,
+            original_title: None,
+            year: Some(2016),
+            tmdb_id: None,
+            imdb_id: None,
+            overview: None,
+            tagline: None,
+            runtime: None,
+            genres: Vec::new(),
+            locked_fields: None,
+            director: None,
+            cast_names: Vec::new(),
+            production_countries: Vec::new(),
+            spoken_languages: Vec::new(),
+            tmdb_rating: None,
+            tmdb_vote_count: None,
+            poster_url: None,
+            backdrop_url: None,
+            collection_id: None,
+            collection_name: None,
+            collection_poster_url: None,
+            release_date: None,
+            certification: None,
+            digital_release_date: None,
+            physical_release_date: None,
+            monitored: false,
+            tmdb_status: None,
+            wanted: false,
+            ignored: None,
+            download_status: None,
+            has_file: true,
+            media_file_id: Some(movie_file.clone()),
+            quality_profile_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    Movie::update_by_id(
+        &f.db,
+        &movie.id,
+        UpdateMovieInput {
+            poster_url: Some(Some(format!("/api/artwork/movie/{}/poster", movie.id))),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    MediaFile::update_by_id(
+        &f.db,
+        &movie_file,
+        UpdateMediaFileInput {
+            movie_id: Some(Some(movie.id.clone())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let result = f.cast(&movie_file, "").await;
+    assert_eq!(result["success"], true, "{result}");
+    let movie_session = result["session"]["id"].as_str().unwrap().to_string();
+    let movie_load = receiver.loads.lock().last().unwrap().clone();
+    match movie_load.metadata {
+        Some(crate::services::cast::CastMetadata::Movie {
+            title,
+            release_date,
+            images,
+            ..
+        }) => {
+            assert_eq!(title, "Synthetic Arrival");
+            assert_eq!(release_date.as_deref(), Some("2016"));
+            assert_eq!(images.len(), 1);
+            assert!(
+                images[0].starts_with(&format!(
+                    "http://192.168.1.10:3001/api/media/{movie_file}/cast/artwork?castGrant="
+                )),
+                "{}",
+                images[0]
+            );
+            let claims = cast
+                .verify_grant(&grant_of(&images[0]), chrono::Utc::now().timestamp())
+                .unwrap();
+            assert_eq!(claims.session_id, movie_session);
+            assert_eq!(claims.media_file_id, movie_file);
+        }
+        other => panic!("expected Movie metadata, got {other:?}"),
+    }
+
+    // 2. Episode + Show with remote HTTPS poster -> passed through as is.
+    let ep_file = create(
+        &f.schema,
+        "MediaFile",
+        json!({
+            "libraryId": f.library_id, "path": "/cast-fixture/s01e02.mp4", "size": 1000,
+            "duration": 2700, "container": "mp4", "videoCodec": "h264", "audioCodec": "aac",
+            "isHdr": false, "addedAt": now
+        }),
+    )
+    .await;
+    let show = Show::insert(
+        &f.db,
+        CreateShowInput {
+            library_id: f.library_id.clone(),
+            user_id: f.claims.user_id.clone(),
+            name: "Synthetic Show".into(),
+            sort_name: None,
+            year: Some(2025),
+            tvmaze_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            imdb_id: None,
+            overview: None,
+            network: None,
+            runtime: None,
+            genres: Vec::new(),
+            locked_fields: None,
+            poster_url: Some("https://image.example.test/show.jpg".into()),
+            backdrop_url: None,
+            content_rating: None,
+            status: None,
+            auto_download: false,
+            auto_download_mode: AutoDownloadMode::None,
+            quality_profile_id: None,
+            path: None,
+        },
+    )
+    .await
+    .unwrap();
+    let episode = Episode::insert(
+        &f.db,
+        CreateEpisodeInput {
+            show_id: show.id.clone(),
+            season: 1,
+            episode: 2,
+            absolute_number: None,
+            title: Some("Second Contact".into()),
+            overview: None,
+            air_date: None,
+            air_stamp: None,
+            runtime: None,
+            locked_fields: None,
+            still_url: None,
+            tvmaze_id: None,
+            tmdb_id: None,
+            tvdb_id: None,
+            wanted: false,
+            ignored: None,
+            media_file_id: Some(ep_file.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    MediaFile::update_by_id(
+        &f.db,
+        &ep_file,
+        UpdateMediaFileInput {
+            episode_id: Some(Some(episode.id.clone())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let result = f.cast(&ep_file, "").await;
+    assert_eq!(result["success"], true, "{result}");
+    let ep_load = receiver.loads.lock().last().unwrap().clone();
+    assert_eq!(
+        ep_load.metadata,
+        Some(crate::services::cast::CastMetadata::Episode {
+            series_title: Some("Synthetic Show".into()),
+            episode_title: Some("Second Contact".into()),
+            season: Some(1),
+            episode: Some(2),
+            images: vec!["https://image.example.test/show.jpg".into()],
+        })
+    );
+
+    // 3. Music track + album with cached cover.
+    let track_file = create(
+        &f.schema,
+        "MediaFile",
+        json!({
+            "libraryId": f.library_id, "path": "/cast-fixture/song.flac", "size": 1000,
+            "duration": 215, "container": "flac", "audioCodec": "flac",
+            "isHdr": false, "addedAt": now
+        }),
+    )
+    .await;
+    let artist = Artist::insert(
+        &f.db,
+        CreateArtistInput {
+            library_id: f.library_id.clone(),
+            user_id: f.claims.user_id.clone(),
+            name: "Synthetic Band".into(),
+            sort_name: None,
+            musicbrainz_id: None,
+            bio: None,
+            disambiguation: None,
+            locked_fields: None,
+            image_url: None,
+            album_count: None,
+            track_count: None,
+            total_duration_secs: None,
+        },
+    )
+    .await
+    .unwrap();
+    let album = Album::insert(
+        &f.db,
+        CreateAlbumInput {
+            artist_id: artist.id.clone(),
+            library_id: f.library_id.clone(),
+            user_id: f.claims.user_id.clone(),
+            name: "Synthetic LP".into(),
+            sort_name: None,
+            year: Some(2023),
+            musicbrainz_id: None,
+            album_type: None,
+            genres: Vec::new(),
+            label: None,
+            country: None,
+            release_date: None,
+            locked_fields: None,
+            cover_url: None,
+            track_count: None,
+            disc_count: None,
+            total_duration_secs: None,
+            auto_download: false,
+            auto_download_mode: AutoDownloadMode::None,
+            quality_profile_id: None,
+            has_files: true,
+            size_bytes: None,
+            path: None,
+        },
+    )
+    .await
+    .unwrap();
+    Album::update_by_id(
+        &f.db,
+        &album.id,
+        UpdateAlbumInput {
+            cover_url: Some(Some(format!("/api/artwork/album/{}/cover", album.id))),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let track = Track::insert(
+        &f.db,
+        CreateTrackInput {
+            album_id: album.id.clone(),
+            library_id: f.library_id.clone(),
+            title: "Opening Track".into(),
+            track_number: 1,
+            disc_number: Some(1),
+            musicbrainz_id: None,
+            isrc: None,
+            duration_secs: Some(215),
+            explicit: false,
+            artist_name: Some("Synthetic Band".into()),
+            artist_id: Some(artist.id.clone()),
+            wanted: false,
+            ignored: None,
+            media_file_id: Some(track_file.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    MediaFile::update_by_id(
+        &f.db,
+        &track_file,
+        UpdateMediaFileInput {
+            track_id: Some(Some(track.id.clone())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let result = f.cast(&track_file, "").await;
+    assert_eq!(result["success"], true, "{result}");
+    let track_load = receiver.loads.lock().last().unwrap().clone();
+    match track_load.metadata {
+        Some(crate::services::cast::CastMetadata::Track {
+            title,
+            artist,
+            album,
+            images,
+        }) => {
+            assert_eq!(title, "Opening Track");
+            assert_eq!(artist.as_deref(), Some("Synthetic Band"));
+            assert_eq!(album.as_deref(), Some("Synthetic LP"));
+            assert_eq!(images.len(), 1);
+            assert!(
+                images[0].contains(&format!("/api/media/{track_file}/cast/artwork?castGrant="))
+            );
+        }
+        other => panic!("expected Track metadata, got {other:?}"),
+    }
+
+    // 4. Audiobook chapter with cached cover.
+    let book_file = create(
+        &f.schema,
+        "MediaFile",
+        json!({
+            "libraryId": f.library_id, "path": "/cast-fixture/book.m4b", "size": 1000,
+            "duration": 3600, "container": "mov,mp4,m4a", "audioCodec": "aac",
+            "isHdr": false, "addedAt": now
+        }),
+    )
+    .await;
+    let book = Audiobook::insert(
+        &f.db,
+        CreateAudiobookInput {
+            library_id: f.library_id.clone(),
+            user_id: f.claims.user_id.clone(),
+            title: "Synthetic Novel".into(),
+            sort_title: None,
+            author_name: Some("Synthetic Author".into()),
+            narrator_name: None,
+            narrators: Vec::new(),
+            locked_fields: None,
+            description: None,
+            publisher: None,
+            published_date: None,
+            language: None,
+            isbn: None,
+            asin: None,
+            audible_id: None,
+            goodreads_id: None,
+            total_duration_secs: Some(3600),
+            chapter_count: Some(1),
+            series_name: None,
+            series_position: None,
+            chapter_source: None,
+            file_shape: None,
+            chapter_check_state: None,
+            chapter_check: None,
+            provider_chapters: None,
+            cover_url: None,
+            auto_download: false,
+            auto_download_mode: AutoDownloadMode::None,
+            quality_profile_id: None,
+            has_files: true,
+            size_bytes: None,
+            path: None,
+        },
+    )
+    .await
+    .unwrap();
+    Audiobook::update_by_id(
+        &f.db,
+        &book.id,
+        UpdateAudiobookInput {
+            cover_url: Some(Some(format!("/api/artwork/audiobook/{}/cover", book.id))),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let chapter = Chapter::insert(
+        &f.db,
+        CreateChapterInput {
+            audiobook_id: book.id.clone(),
+            chapter_number: 1,
+            title: Some("Chapter One".into()),
+            start_time_secs: 0.0,
+            end_time_secs: Some(3600.0),
+            duration_secs: Some(3600),
+            file_offset_secs: None,
+            wanted: false,
+            ignored: None,
+            media_file_id: Some(book_file.clone()),
+        },
+    )
+    .await
+    .unwrap();
+    MediaFile::update_by_id(
+        &f.db,
+        &book_file,
+        UpdateMediaFileInput {
+            chapter_id: Some(Some(chapter.id.clone())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let result = f.cast(&book_file, "").await;
+    assert_eq!(result["success"], true, "{result}");
+    let book_load = receiver.loads.lock().last().unwrap().clone();
+    match book_load.metadata {
+        Some(crate::services::cast::CastMetadata::Generic {
+            title,
+            subtitle,
+            images,
+        }) => {
+            assert_eq!(title, "Synthetic Novel");
+            assert_eq!(subtitle.as_deref(), Some("Chapter One"));
+            assert_eq!(images.len(), 1);
+            assert!(
+                images[0].contains(&format!("/api/media/{book_file}/cast/artwork?castGrant="))
+            );
+        }
+        other => panic!("expected Generic audiobook metadata, got {other:?}"),
+    }
+    assert_eq!(cast.connection_pool().connections_opened(), 1);
+    f.services.stop_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn receiver_duration_fallback_populates_session_when_source_duration_is_unknown() {
+    let f = Fixture::new().await;
+    let (_cast, receiver) = f.fake_receiver().await;
+    *receiver.reported_duration.lock() = Some(3600.0);
+    let file_id = create(
+        &f.schema,
+        "MediaFile",
+        json!({
+            "libraryId": f.library_id, "path": "/cast-fixture/unknown-len.mp4", "size": 1000,
+            "container": "mp4", "videoCodec": "h264", "audioCodec": "aac",
+            "isHdr": false, "addedAt": chrono::Utc::now().to_rfc3339()
+        }),
+    )
+    .await;
+
+    let result = f.cast(&file_id, "").await;
+    assert_eq!(result["success"], true, "{result}");
+    assert_eq!(result["session"]["duration"], 3600.0);
+    let load = receiver.loads.lock()[0].clone();
+    assert_eq!(load.duration, None, "LOAD does not invent an unknown length");
+    let session_id = result["session"]["id"].as_str().unwrap();
+    assert_eq!(f.session_row(session_id).await.duration, Some(3600.0));
+    f.services.stop_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn monitor_retires_session_immediately_when_receiver_reports_session_ended() {
+    let f = Fixture::new().await;
+    let (cast, receiver) = f.fake_receiver().await;
+    receiver.fail_with(CastFailure::SessionEnded);
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        monitor_cast_session(
+            Arc::clone(&f.services),
+            Arc::clone(&cast),
+            f.claims.session_id.clone(),
+            f.claims.receiver_address.clone(),
+            f.claims.receiver_port,
+            "transport-1".into(),
+            7,
+            f.claims.clone(),
+        ),
+    )
+    .await
+    .expect("monitor should retire immediately on SessionEnded");
+
+    let row = f.session_row(&f.claims.session_id).await;
+    assert_eq!(row.player_state, "DISCONNECTED");
+    assert!(row.ended_at.is_some());
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some(CastFailure::SessionEnded.message())
+    );
+    assert!(cast.managed_session(&f.claims.session_id).is_none());
+    assert!(
+        receiver.calls().iter().all(|call| !call.starts_with("stop@")),
+        "must not send STOP after receiver already dropped the session: {:?}",
+        receiver.calls()
+    );
+    f.services.stop_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn full_synthetic_cast_session_reuses_one_connection_and_recovers_after_loss() {
+    let f = Fixture::new().await;
+    let (cast, receiver) = f.fake_receiver().await;
+    let file_id = f.claims.media_file_id.clone();
+    let sub_id = f.subtitle(&file_id, "embedded", "subrip", 2).await;
+
+    let launched = f.cast(&file_id, &format!(",subtitleId:\"{sub_id}\"")).await;
+    assert_eq!(launched["success"], true, "{launched}");
+    let session_id = launched["session"]["id"].as_str().unwrap().to_string();
+
+    let run_cmd = |field: &str, args: &str| {
+        let session_id = session_id.clone();
+        let f = &f;
+        let query = format!(
+            "mutation {{ {field}(sessionId:\"{session_id}\"{args}) {{ success error }} }}"
+        );
+        async move { f.execute(query).await }
+    };
+    *receiver.status.lock() = receiver_status("PLAYING", 10.0);
+    assert!(run_cmd("castPlay", "").await.errors.is_empty());
+    *receiver.status.lock() = receiver_status("PAUSED", 12.0);
+    assert!(run_cmd("castPause", "").await.errors.is_empty());
+    *receiver.status.lock() = receiver_status("PLAYING", 250.0);
+    assert!(run_cmd("castSeek", ",position:250").await.errors.is_empty());
+    assert!(run_cmd("castSetSubtitle", ",subtitleId:null").await.errors.is_empty());
+    assert!(run_cmd("castStop", "").await.errors.is_empty());
+
+    assert_eq!(cast.connection_pool().connections_opened(), 1);
+    assert_eq!(receiver.connects.load(Ordering::SeqCst), 1);
+
+    // Receiver socket drops before the next launch; pool transparently reconnects once.
+    receiver.fail_with(CastFailure::ConnectionLost);
+    let relaunched = f.cast(&file_id, "").await;
+    assert_eq!(relaunched["success"], true, "{relaunched}");
+    assert_eq!(cast.connection_pool().connections_opened(), 2);
+    f.services.stop_all().await.unwrap();
 }

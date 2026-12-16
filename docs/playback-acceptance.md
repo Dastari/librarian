@@ -282,6 +282,29 @@ model and firmware during a LAN run:
 Record model, firmware, network layout (single subnet, VLAN, IPv6 ULA) and each
 outcome with the run's evidence. Until then the physical behaviour is unverified.
 
+### Physical Chromecast session checks (design.md Q158)
+
+The pool, failure kinds and LOAD payload are covered in-process with a
+synthetic receiver and wire fixtures (`services/cast/connection.rs`,
+`services/cast/error.rs`, `graphql/entities/cast_tests.rs`). On real receivers:
+
+1. **One connection.** Cast, then play, pause, seek, change volume and stop
+   while counting TLS connections to port 8009 on the server (`ss -tn`): one per
+   receiver, closed about 30 seconds after the last use.
+2. **Receiver loss.** Power the receiver off mid-title: controls answer "did not
+   answer" and then "retrying"; the session ends DISCONNECTED within about 15
+   seconds. Power it back on and cast again without restarting Librarian.
+3. **Another app takes over.** Start YouTube on the receiver during a cast: the
+   next control or poll ends the session with "another app took it over".
+4. **Metadata.** The receiver shows the title, poster (movie, episode's show,
+   album or audiobook cover) and the length; a file with no analysed length
+   plays with the receiver's own length.
+5. **Subtitles.** Cast with a text subtitle chosen, switch to another and off;
+   a sidecar ASS and an embedded SRT both show. PGS subtitles are not offered.
+6. **Quality.** With Cast quality 720p and transcoding on, cast a 1080p or 4K
+   title: the receiver gets a 720p transcode (check the segment's resolution);
+   a 1080p receiver never receives a 4K direct stream.
+
 ## Recorded VM qualification — 2026-10-27
 
 - Normal SQLite backend: 497 library tests passed, one existing ignored test.

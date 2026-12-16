@@ -33,6 +33,8 @@ pub struct SessionKey {
     pub audio_stream: Option<i32>,
     /// The burned-in subtitle of this variant (`BurnIn::key`), if any.
     pub burn: Option<String>,
+    /// The output limit of this variant (`OutputLimit::key`), if any.
+    pub limit: Option<String>,
 }
 
 impl SessionKey {
@@ -42,12 +44,18 @@ impl SessionKey {
             kind,
             audio_stream,
             burn: None,
+            limit: None,
         }
     }
 
     /// The same variant with a subtitle burned in.
     pub fn with_burn(mut self, burn: Option<String>) -> Self {
         self.burn = burn;
+        self
+    }
+
+    pub fn with_limit(mut self, limit: Option<String>) -> Self {
+        self.limit = limit;
         self
     }
 }
@@ -63,6 +71,8 @@ pub struct TranscodeSession {
     pub audio_stream: Option<i32>,
     /// See [`SessionKey::burn`].
     pub burn: Option<String>,
+    /// See [`SessionKey::limit`].
+    pub limit: Option<String>,
     child: Option<Child>,
     /// Segments are encoded on request, so this session has no fixed `ffmpeg`
     /// run: its encoder restarts wherever someone seeks to.
@@ -87,6 +97,7 @@ impl TranscodeSession {
             kind,
             audio_stream: None,
             burn: None,
+            limit: None,
             child: Some(child),
             on_demand: false,
             encoder_start: 0,
@@ -109,6 +120,7 @@ impl TranscodeSession {
             kind,
             audio_stream,
             burn: None,
+            limit: None,
             child: None,
             on_demand: true,
             encoder_start: 0,
@@ -119,6 +131,7 @@ impl TranscodeSession {
     fn key(&self) -> SessionKey {
         SessionKey::new(&self.media_file_id, self.kind, self.audio_stream)
             .with_burn(self.burn.clone())
+            .with_limit(self.limit.clone())
     }
 }
 

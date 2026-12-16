@@ -117,11 +117,27 @@ impl TranscodeService {
         kind: TranscodeKind,
         audio_stream: Option<i32>,
     ) -> Result<PathBuf> {
+        self.get_or_start_session_limited(media_file_id, input_path, kind, audio_stream, None)
+            .await
+    }
+
+    /// [`Self::get_or_start_session_with_audio`] for a variant whose transcoded
+    /// video stays within `limit` (a Cast quality limit). Remuxes ignore it.
+    pub async fn get_or_start_session_limited(
+        &self,
+        media_file_id: &str,
+        input_path: &Path,
+        kind: TranscodeKind,
+        audio_stream: Option<i32>,
+        limit: Option<&ffmpeg::OutputLimit>,
+    ) -> Result<PathBuf> {
         anyhow::ensure!(
             audio_stream.is_none_or(|index| index >= 0),
             "negative audio stream index"
         );
-        let key = SessionKey::new(media_file_id, kind, audio_stream);
+        let limit = limit.filter(|_| kind == TranscodeKind::Transcode);
+        let key = SessionKey::new(media_file_id, kind, audio_stream)
+            .with_limit(limit.map(ffmpeg::OutputLimit::key));
         let start_lock = self.start_lock(&key).await;
         let _start = start_lock.lock().await;
         if let Some(dir) = self.sessions.touch_variant(&key).await {
@@ -141,6 +157,7 @@ impl TranscodeService {
             &session_id,
             kind,
             audio_stream,
+            limit,
         ) {
             Ok(child) => child,
             Err(error) => {
@@ -168,6 +185,7 @@ impl TranscodeService {
             child,
         );
         session.audio_stream = audio_stream;
+        session.limit = limit.map(ffmpeg::OutputLimit::key);
         self.sessions.insert(session).await;
         Ok(output_dir)
     }
@@ -225,13 +243,15 @@ impl TranscodeService {
         segment: u32,
         audio_only: bool,
         burn: Option<&ffmpeg::BurnIn>,
+        limit: Option<&ffmpeg::OutputLimit>,
     ) -> Result<Option<PathBuf>> {
         anyhow::ensure!(
             audio_stream.is_none_or(|index| index >= 0),
             "negative audio stream index"
         );
         let key = SessionKey::new(media_file_id, kind, audio_stream)
-            .with_burn(burn.map(ffmpeg::BurnIn::key));
+            .with_burn(burn.map(ffmpeg::BurnIn::key))
+            .with_limit(limit.map(ffmpeg::OutputLimit::key));
         let start_lock = self.start_lock(&key).await;
         let _start = start_lock.lock().await;
         self.ensure_on_demand_session(&key).await?;
@@ -254,6 +274,7 @@ impl TranscodeService {
                     audio_stream,
                     audio_only,
                     burn,
+                    limit,
                 )?;
                 self.sessions.set_encoder(&key, child).await;
                 dir
@@ -277,8 +298,24 @@ impl TranscodeService {
         kind: TranscodeKind,
         audio_stream: Option<i32>,
     ) -> Option<PathBuf> {
+        self.touch_session_limited(media_file_id, kind, audio_stream, None)
+            .await
+    }
+
+    /// [`Self::touch_session_with_audio`] for a limited variant.
+    pub async fn touch_session_limited(
+        &self,
+        media_file_id: &str,
+        kind: TranscodeKind,
+        audio_stream: Option<i32>,
+        limit: Option<&ffmpeg::OutputLimit>,
+    ) -> Option<PathBuf> {
+        let limit = limit.filter(|_| kind == TranscodeKind::Transcode);
         self.sessions
-            .touch_variant(&SessionKey::new(media_file_id, kind, audio_stream))
+            .touch_variant(
+                &SessionKey::new(media_file_id, kind, audio_stream)
+                    .with_limit(limit.map(ffmpeg::OutputLimit::key)),
+            )
             .await
     }
 

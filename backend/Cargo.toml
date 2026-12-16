@@ -129,7 +129,7 @@ base64 = "0.23.1"
 rand = "0.10.3"
 
 # Chromecast/Google Cast support
-rust_cast = { version = "0.21.0", path = "../vendor/rust_cast" }
+rust_cast = { version = "0.21.0", path = "../vendor/rust_cast", features = ["thread_safe"] }
 
 # mDNS device discovery
 mdns-sd = "0.21.7"

@@ -1406,6 +1406,11 @@ input CastMediaInput {
 	mediaFileId: String!
 	episodeId: String
 	startPosition: Float
+	"""
+	A text subtitle (`Subtitle` id) to show from the start. Every text
+	subtitle of the file is offered to the receiver either way.
+	"""
+	subtitleId: String
 }
 
 type CastSession {
@@ -4868,6 +4873,12 @@ type LegacyCastSession {
 	lastError: String
 	playbackDecision: String
 	playbackReason: String
+	"""
+	Subtitles offered to the receiver, which `castSetSubtitle` can switch
+	between (#85). Empty once the session is no longer managed.
+	"""
+	subtitleIds: [String!]!
+	activeSubtitleId: String
 }
 
 """
@@ -7013,6 +7024,11 @@ type Mutation {
 	castSeek(sessionId: String!, position: Float!): CastSessionOperationResult!
 	castSetVolume(sessionId: String!, volume: Float!): CastSessionOperationResult!
 	castSetMuted(sessionId: String!, muted: Boolean!): CastSessionOperationResult!
+	"""
+	Show one of the subtitles offered at launch on the receiver, or none
+	when `subtitleId` is null (#85).
+	"""
+	castSetSubtitle(sessionId: String!, subtitleId: String): CastSessionOperationResult!
 	createFullBackup: CreateFullBackupResult!
 	verifyBackupSnapshot(snapshotId: String!): VerifyBackupSnapshotResult!
 	"""
