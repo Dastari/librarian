@@ -497,13 +497,13 @@ async fn receiver_reads_the_on_demand_hls_manifest_with_scoped_cors() {
     assert_no_receiver_cors(&parts);
 
     // A signed quality limit is accepted, while stripping it from the payload fails closed.
-    let limited_claims = f
-        .claims
-        .clone()
-        .with_output_limit(Some(crate::services::transcode::ffmpeg::OutputLimit {
-            max_height: 720,
-            max_video_kbps: 6_000,
-        }));
+    let limited_claims =
+        f.claims
+            .clone()
+            .with_output_limit(Some(crate::services::transcode::ffmpeg::OutputLimit {
+                max_height: 720,
+                max_video_kbps: 6_000,
+            }));
     let limited_grant = f
         .services
         .get_cast()
@@ -516,9 +516,7 @@ async fn receiver_reads_the_on_demand_hls_manifest_with_scoped_cors() {
         f.file_id,
         urlencoding::encode(&limited_grant)
     );
-    let (parts, _) = f
-        .send(get(&limited_url).body(Body::empty()).unwrap())
-        .await;
+    let (parts, _) = f.send(get(&limited_url).body(Body::empty()).unwrap()).await;
     assert_eq!(parts.status, StatusCode::OK);
     assert_receiver_cors(&parts);
 
@@ -555,11 +553,7 @@ async fn receiver_fetches_text_subtitles_with_scoped_cors_and_refuses_invalid_gr
     use crate::graphql::entities::{CreateSubtitleInput, Subtitle};
     let f = Fixture::new("DIRECT").await;
     let srt_path = f.temp.path().join("movie.en.srt");
-    std::fs::write(
-        &srt_path,
-        "1\n00:00:01,000 --> 00:00:02,500\nHello Cast\n",
-    )
-    .unwrap();
+    std::fs::write(&srt_path, "1\n00:00:01,000 --> 00:00:02,500\nHello Cast\n").unwrap();
     let text_sub = Subtitle::insert(
         &f.db,
         CreateSubtitleInput {
@@ -657,9 +651,7 @@ async fn receiver_fetches_text_subtitles_with_scoped_cors_and_refuses_invalid_gr
         "/api/media/{}/subtitles/{}.vtt?castGrant={encoded_grant}",
         f.file_id, other_sub.id
     );
-    let (parts, _) = f
-        .send(get(&foreign_url).body(Body::empty()).unwrap())
-        .await;
+    let (parts, _) = f.send(get(&foreign_url).body(Body::empty()).unwrap()).await;
     assert_eq!(parts.status, StatusCode::NOT_FOUND);
 
     // Wrong peer, wrong file and missing grant get 401 without receiver CORS.
@@ -678,9 +670,7 @@ async fn receiver_fetches_text_subtitles_with_scoped_cors_and_refuses_invalid_gr
         "/api/media/{}/subtitles/{}.vtt?castGrant={encoded_grant}",
         f.other_file_id, other_sub.id
     );
-    let (parts, _) = f
-        .send(get(&wrong_file).body(Body::empty()).unwrap())
-        .await;
+    let (parts, _) = f.send(get(&wrong_file).body(Body::empty()).unwrap()).await;
     assert_eq!(parts.status, StatusCode::UNAUTHORIZED);
     assert_no_receiver_cors(&parts);
     f.stop().await;
@@ -839,9 +829,7 @@ async fn receiver_fetches_only_the_granted_files_cached_artwork_with_scoped_cors
         "/api/media/{}/cast/artwork?castGrant={encoded_grant}",
         f.other_file_id
     );
-    let (parts, _) = f
-        .send(get(&wrong_file).body(Body::empty()).unwrap())
-        .await;
+    let (parts, _) = f.send(get(&wrong_file).body(Body::empty()).unwrap()).await;
     assert_eq!(parts.status, StatusCode::UNAUTHORIZED);
     assert_no_receiver_cors(&parts);
     f.stop().await;

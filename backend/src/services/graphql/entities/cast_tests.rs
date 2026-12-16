@@ -2364,9 +2364,7 @@ async fn cast_media_sends_movie_episode_track_and_audiobook_metadata_with_scoped
             assert_eq!(title, "Synthetic Novel");
             assert_eq!(subtitle.as_deref(), Some("Chapter One"));
             assert_eq!(images.len(), 1);
-            assert!(
-                images[0].contains(&format!("/api/media/{book_file}/cast/artwork?castGrant="))
-            );
+            assert!(images[0].contains(&format!("/api/media/{book_file}/cast/artwork?castGrant=")));
         }
         other => panic!("expected Generic audiobook metadata, got {other:?}"),
     }
@@ -2394,7 +2392,10 @@ async fn receiver_duration_fallback_populates_session_when_source_duration_is_un
     assert_eq!(result["success"], true, "{result}");
     assert_eq!(result["session"]["duration"], 3600.0);
     let load = receiver.loads.lock()[0].clone();
-    assert_eq!(load.duration, None, "LOAD does not invent an unknown length");
+    assert_eq!(
+        load.duration, None,
+        "LOAD does not invent an unknown length"
+    );
     let session_id = result["session"]["id"].as_str().unwrap();
     assert_eq!(f.session_row(session_id).await.duration, Some(3600.0));
     f.services.stop_all().await.unwrap();
@@ -2431,7 +2432,10 @@ async fn monitor_retires_session_immediately_when_receiver_reports_session_ended
     );
     assert!(cast.managed_session(&f.claims.session_id).is_none());
     assert!(
-        receiver.calls().iter().all(|call| !call.starts_with("stop@")),
+        receiver
+            .calls()
+            .iter()
+            .all(|call| !call.starts_with("stop@")),
         "must not send STOP after receiver already dropped the session: {:?}",
         receiver.calls()
     );
@@ -2452,9 +2456,8 @@ async fn full_synthetic_cast_session_reuses_one_connection_and_recovers_after_lo
     let run_cmd = |field: &str, args: &str| {
         let session_id = session_id.clone();
         let f = &f;
-        let query = format!(
-            "mutation {{ {field}(sessionId:\"{session_id}\"{args}) {{ success error }} }}"
-        );
+        let query =
+            format!("mutation {{ {field}(sessionId:\"{session_id}\"{args}) {{ success error }} }}");
         async move { f.execute(query).await }
     };
     *receiver.status.lock() = receiver_status("PLAYING", 10.0);
@@ -2463,7 +2466,12 @@ async fn full_synthetic_cast_session_reuses_one_connection_and_recovers_after_lo
     assert!(run_cmd("castPause", "").await.errors.is_empty());
     *receiver.status.lock() = receiver_status("PLAYING", 250.0);
     assert!(run_cmd("castSeek", ",position:250").await.errors.is_empty());
-    assert!(run_cmd("castSetSubtitle", ",subtitleId:null").await.errors.is_empty());
+    assert!(
+        run_cmd("castSetSubtitle", ",subtitleId:null")
+            .await
+            .errors
+            .is_empty()
+    );
     assert!(run_cmd("castStop", "").await.errors.is_empty());
 
     assert_eq!(cast.connection_pool().connections_opened(), 1);
