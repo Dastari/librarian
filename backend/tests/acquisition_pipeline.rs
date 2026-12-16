@@ -1126,6 +1126,291 @@ fn an_rss_feed_grabs_exactly_what_is_wanted() {
 const AUTO_DOWNLOAD_NOTIFICATIONS: &str = "query N { notifications(where: { category: { eq: \"auto_download\" }, \
     notificationType: { eq: \"SUCCESS\" } }) { edges { node { title notificationType message torrentId libraryId } } } }";
 
+// ---------------------------------------------------------------------------
+// Readiness and truthful outcomes (design.md Q157)
+// ---------------------------------------------------------------------------
+
+const OUTCOME_FIELDS: &str = "success error queued searched outcome retryScheduled detail upcoming \
+    blockers { area level title detail fixPath fixLabel }";
+
+async fn search_outcome(admin: &mut GqlClient, show_id: &str) -> Value {
+    admin
+        .query(
+            &format!(
+                "mutation S($id: String!) {{ searchMissing(input: {{ showId: $id }}) \
+                 {{ {OUTCOME_FIELDS} }} }}"
+            ),
+            json!({ "id": show_id }),
+        )
+        .await["searchMissing"]
+        .clone()
+}
+
+async fn readiness(admin: &mut GqlClient, show_id: &str) -> Value {
+    admin
+        .query(
+            "query R($id: String!) { acquisitionReadiness(input: { showId: $id }) { \
+               ready schedulerEnabled usableSources watchedFeeds qualityProfile \
+               suggestedDownloadDir checks { area level title detail fixPath fixLabel } } }",
+            json!({ "id": show_id }),
+        )
+        .await["acquisitionReadiness"]
+        .clone()
+}
+
+fn check<'a>(report: &'a Value, area: &str) -> &'a Value {
+    report["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["area"] == area)
+        .unwrap_or_else(|| panic!("no {area} check in {report}"))
+}
+
+async fn create_episode_airing(
+    admin: &mut GqlClient,
+    show_id: &str,
+    episode: i32,
+    air_date: chrono::DateTime<chrono::Utc>,
+) {
+    let created = admin
+        .query(
+            r#"mutation C($input: CreateEpisodeInput!) {
+                 createEpisode(input: $input) { success error }
+               }"#,
+            json!({ "input": {
+                "showId": show_id, "season": 1, "episode": episode,
+                "title": format!("E{episode}"),
+                "airDate": air_date.format("%Y-%m-%d").to_string(),
+                "wanted": true
+            }}),
+        )
+        .await;
+    assert_eq!(created["createEpisode"]["success"], true, "{created}");
+}
+
+#[test]
+fn a_request_with_no_searchable_source_is_blocked_with_its_fix_not_promised() {
+    common::run_app_test(|| async {
+        let indexer = MockIndexer::start().await;
+        let app = start_app(&TestAppOptions {
+            with_auto_download: true,
+            ..Default::default()
+        })
+        .await;
+        let mut admin = app.admin_client().await;
+        let world = World::library_only(&app, &mut admin).await;
+        let show = world
+            .create_show(&mut admin, "Sourceless Show", "WANTED", None)
+            .await;
+        world
+            .create_episode(&mut admin, &show, 1, 1, "Pilot", true)
+            .await;
+
+        let report = readiness(&mut admin, &show).await;
+        assert_eq!(report["ready"], false, "{report}");
+        assert_eq!(report["usableSources"], 0);
+        assert_eq!(report["schedulerEnabled"], false);
+        assert_eq!(check(&report, "SOURCES")["level"], "BLOCKED");
+        assert_eq!(check(&report, "SCHEDULER")["level"], "WARNING");
+        assert_eq!(check(&report, "CLIENT")["level"], "READY");
+        assert_eq!(check(&report, "DOWNLOAD_FOLDER")["level"], "READY");
+        assert_eq!(check(&report, "SESSION_FOLDER")["level"], "READY");
+        assert!(report["qualityProfile"].is_string(), "{report}");
+
+        let result = search_outcome(&mut admin, &show).await;
+        assert_eq!(result["success"], false, "{result}");
+        assert_eq!(result["outcome"], "BLOCKED", "{result}");
+        assert_eq!(result["retryScheduled"], false);
+        assert_eq!(result["blockers"][0]["area"], "SOURCES");
+        assert_eq!(result["blockers"][0]["fixPath"], "/settings/sources");
+        assert_eq!(indexer.total_searches(), 0);
+
+        app.shutdown().await;
+        indexer.shutdown().await;
+    });
+}
+
+#[test]
+fn outcomes_distinguish_unavailable_filtered_waiting_and_queued() {
+    common::run_app_test(|| async {
+        // The indexer starts empty: the mock answers every query with its whole catalogue.
+        let indexer = MockIndexer::start().await;
+        let app = start_app(&TestAppOptions {
+            with_auto_download: true,
+            ..Default::default()
+        })
+        .await;
+        let mut admin = app.admin_client().await;
+        let world = World::build(&app, &mut admin, &indexer).await;
+        let strict = create_profile(
+            &mut admin,
+            json!({ "name": "1080p only", "allowedResolutions": ["1080p"],
+                    "allowSeasonPacks": false, "isDefault": false }),
+        )
+        .await;
+
+        // Ready: one source, sign-in present; the key is never echoed back.
+        let nothing = world
+            .create_show(&mut admin, "Nowhere Show", "WANTED", Some(&strict))
+            .await;
+        world
+            .create_episode(&mut admin, &nothing, 1, 1, "Pilot", true)
+            .await;
+        let report = readiness(&mut admin, &nothing).await;
+        assert_eq!(report["ready"], true, "{report}");
+        assert_eq!(report["usableSources"], 1);
+        assert_eq!(report["qualityProfile"], "1080p only");
+        assert!(
+            !report.to_string().contains(&indexer.api_key),
+            "the API key must never appear: {report}"
+        );
+
+        // Nothing found, automatic downloads off: no retry is promised.
+        let result = search_outcome(&mut admin, &nothing).await;
+        assert_eq!(result["success"], true, "{result}");
+        assert_eq!(result["outcome"], "UNAVAILABLE", "{result}");
+        assert_eq!(result["retryScheduled"], false, "{result}");
+        assert!(
+            result["detail"]
+                .as_str()
+                .unwrap()
+                .contains("no release found")
+        );
+
+        // Found, but below the profile.
+        indexer
+            .add_release(
+                "Filtered Show S01E01 720p WEB-DL x264-GRP",
+                "e01.720p.mkv",
+                32 * 1024,
+            )
+            .await;
+        let filtered = world
+            .create_show(&mut admin, "Filtered Show", "WANTED", Some(&strict))
+            .await;
+        world
+            .create_episode(&mut admin, &filtered, 1, 1, "Pilot", true)
+            .await;
+        let result = search_outcome(&mut admin, &filtered).await;
+        assert_eq!(result["outcome"], "FILTERED", "{result}");
+        assert_eq!(result["queued"], 0);
+
+        // Not aired yet: nothing to search, and it is waiting, not done.
+        let upcoming = world
+            .create_show(&mut admin, "Future Show", "WANTED", Some(&strict))
+            .await;
+        create_episode_airing(
+            &mut admin,
+            &upcoming,
+            1,
+            chrono::Utc::now() + chrono::Duration::days(7),
+        )
+        .await;
+        let before = indexer.total_searches();
+        let result = search_outcome(&mut admin, &upcoming).await;
+        assert_eq!(result["outcome"], "WAITING_FOR_RELEASE", "{result}");
+        assert_eq!(result["upcoming"], 1);
+        assert_eq!(
+            result["retryScheduled"], false,
+            "automatic downloads are off"
+        );
+        assert_eq!(indexer.total_searches(), before);
+
+        // With automatic downloads on, the same results promise a retry.
+        set_auto_download_setting(&mut admin, "auto_download.enabled", "true").await;
+        let result = search_outcome(&mut admin, &upcoming).await;
+        assert_eq!(result["retryScheduled"], true, "{result}");
+        let result = search_outcome(&mut admin, &filtered).await;
+        assert_eq!(result["outcome"], "FILTERED", "{result}");
+        assert_eq!(result["retryScheduled"], true, "{result}");
+
+        app.shutdown().await;
+        indexer.shutdown().await;
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unwritable_download_folder_blocks_requests_until_it_is_repaired_without_a_restart() {
+    use std::os::unix::fs::PermissionsExt;
+    // Root ignores permission bits, so there is nothing to prove.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    common::run_app_test(|| async {
+        let indexer = MockIndexer::start().await;
+        let release = indexer
+            .add_release(
+                "Repair Show S01E01 1080p WEB-DL x264-GRP",
+                "e01.mkv",
+                32 * 1024,
+            )
+            .await;
+        let app = start_app(&TestAppOptions {
+            with_auto_download: true,
+            ..Default::default()
+        })
+        .await;
+        let mut admin = app.admin_client().await;
+        let world = World::build(&app, &mut admin, &indexer).await;
+        let no_packs = create_profile(&mut admin, json!({ "allowSeasonPacks": false })).await;
+        let show = world
+            .create_show(&mut admin, "Repair Show", "WANTED", Some(&no_packs))
+            .await;
+        world
+            .create_episode(&mut admin, &show, 1, 1, "Pilot", true)
+            .await;
+
+        // The test's own download folder (a temporary directory) becomes read-only, with a file
+        // already in it, and the client restarts and finds it unusable.
+        let downloads = app.path("downloads");
+        std::fs::write(downloads.join("kept.bin"), b"existing").expect("existing file");
+        std::fs::set_permissions(&downloads, std::fs::Permissions::from_mode(0o500))
+            .expect("chmod");
+        app.services
+            .restart_one("torrent")
+            .await
+            .expect("torrent restart");
+
+        let report = readiness(&mut admin, &show).await;
+        assert_eq!(report["ready"], false, "{report}");
+        let folder = check(&report, "DOWNLOAD_FOLDER");
+        assert_eq!(folder["level"], "BLOCKED", "{report}");
+        assert_eq!(folder["fixPath"], "/settings/downloads");
+
+        let before = indexer.total_searches();
+        let result = search_outcome(&mut admin, &show).await;
+        assert_eq!(result["outcome"], "BLOCKED", "{result}");
+        assert_eq!(result["success"], false);
+        assert_eq!(result["blockers"][0]["area"], "DOWNLOAD_FOLDER", "{result}");
+        assert_eq!(
+            indexer.total_searches(),
+            before,
+            "nothing is searched while nothing could be downloaded"
+        );
+
+        // Repaired: the next request is accepted with no restart, and the old file is intact.
+        std::fs::set_permissions(&downloads, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod back");
+        let result = search_outcome(&mut admin, &show).await;
+        assert_eq!(result["outcome"], "QUEUED", "{result}");
+        assert_eq!(result["queued"], 1);
+        assert!(
+            !torrent_by_hash(&mut admin, &release.info_hash)
+                .await
+                .is_null()
+        );
+        assert_eq!(
+            std::fs::read(downloads.join("kept.bin")).expect("kept"),
+            b"existing"
+        );
+
+        app.shutdown().await;
+        indexer.shutdown().await;
+    });
+}
+
 fn torrent_query() -> String {
     format!(
         "query T($hash: String!) {{ torrents(where: {{ infoHash: {{ eq: $hash }} }}) \

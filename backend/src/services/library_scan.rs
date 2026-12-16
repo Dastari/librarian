@@ -248,6 +248,13 @@ struct SelectedImportMatch {
     candidate: MatchCandidate,
 }
 
+#[derive(Debug, Clone)]
+enum ImportMatchSelection {
+    Matched(Box<SelectedImportMatch>),
+    Ambiguous { reason: String },
+    Unmatched,
+}
+
 /// A person's choice of what one downloaded file is. Imported as a manual match.
 #[derive(Debug, Clone)]
 pub struct ManualFileTarget {
@@ -384,8 +391,58 @@ impl TorrentImportLink {
     }
 }
 
+/// Which download client a source import came from (design.md Q158). Recorded on every
+/// `PendingFileMatch` and source `MediaFile` as `sourceType`, so a file is always traceable to
+/// the torrent or Usenet download that produced it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImportSourceKind {
+    #[default]
+    Torrent,
+    Usenet,
+}
+
+impl ImportSourceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Torrent => "torrent",
+            Self::Usenet => "usenet",
+        }
+    }
+}
+
+tokio::task_local! {
+    /// Set for the duration of one Usenet import so the shared source helpers record
+    /// `sourceType = "usenet"`. Torrent imports never set it and keep their behaviour exactly.
+    static IMPORT_SOURCE: ImportSourceKind;
+}
+
+fn current_import_source() -> ImportSourceKind {
+    IMPORT_SOURCE.try_with(|kind| *kind).unwrap_or_default()
+}
+
+impl TorrentImportLink {
+    /// The wanted-target linkage a Usenet grab recorded on its `UsenetDownload` row.
+    fn from_usenet(row: &crate::graphql::entities::UsenetDownload) -> Self {
+        Self {
+            user_id: Some(row.user_id.clone()),
+            name: Some(row.nzb_name.clone()),
+            library_id: row.library_id.clone(),
+            movie_id: row.movie_id.clone(),
+            episode_id: row.episode_id.clone(),
+            track_id: row.track_id.clone(),
+            chapter_id: row.chapter_id.clone(),
+            show_id: row.show_id.clone(),
+            album_id: row.album_id.clone(),
+            audiobook_id: row.audiobook_id.clone(),
+            season: row.season,
+            better_copies: false,
+        }
+    }
+}
+
 /// Private proof established before the processing/error boundary. Status writes use
 /// this persisted ID and owner, never a fresh system lookup of an untrusted hash.
+/// For a Usenet import `id` and `info_hash` are both the `UsenetDownload` id.
 #[derive(Debug, Clone)]
 struct AuthorizedTorrentImport {
     id: String,
@@ -393,6 +450,7 @@ struct AuthorizedTorrentImport {
     owner_id: String,
     actor: AuthUser,
     link: TorrentImportLink,
+    kind: ImportSourceKind,
 }
 
 /// A concrete import target derived from the recorded torrent linkage.
@@ -12089,7 +12147,113 @@ impl LibraryScanService {
             owner_id,
             actor,
             link,
+            kind: ImportSourceKind::Torrent,
         })
+    }
+
+    /// The Usenet counterpart of [`Self::authorize_torrent_import`]: the same owner and library
+    /// checks against the persisted `UsenetDownload` row.
+    async fn authorize_usenet_import(
+        db: &crate::db::Database,
+        actor: &AuthUser,
+        download_id: &str,
+    ) -> Result<AuthorizedTorrentImport> {
+        let actor = if actor.user_id == "system" && actor.is_admin() {
+            actor.clone()
+        } else {
+            crate::services::graphql::entities::torrent::current_torrent_user(db, actor)
+                .await
+                .map_err(|error| anyhow::anyhow!(error.message))?
+        };
+        let row =
+            crate::graphql::entities::UsenetDownload::get(db.pool(), &download_id.to_string())
+                .await?
+                .context("Usenet download not found or access denied")?;
+        let link = TorrentImportLink::from_usenet(&row);
+        let owner_id = Self::torrent_import_owner(&actor, &link)?;
+        if User::get(db.pool(), &owner_id).await?.is_none() {
+            anyhow::bail!("Usenet import owner is unavailable");
+        }
+        if let Some(id) = row.library_id.as_deref() {
+            let library = crate::graphql::entities::Library::get(db.pool(), &id.to_string())
+                .await?
+                .context("Usenet import library is unavailable")?;
+            if library.user_id != owner_id {
+                anyhow::bail!(
+                    "Usenet import library does not belong to the persisted source owner"
+                );
+            }
+        }
+        Ok(AuthorizedTorrentImport {
+            id: row.id.clone(),
+            info_hash: row.id,
+            owner_id,
+            actor,
+            link,
+            kind: ImportSourceKind::Usenet,
+        })
+    }
+
+    /// Import the finished files of a Usenet download through the same pipeline as a torrent's
+    /// (design.md Q158): archives unpacked into bounded staging, the recorded wanted linkage
+    /// used first, no-clobber placement, `PendingFileMatch` provenance with
+    /// `sourceType = "usenet"`, and the outcome written to the row's `postProcessStatus`.
+    pub async fn process_usenet_source_files(
+        &self,
+        auth_user: &AuthUser,
+        download_id: &str,
+        files: Vec<SourceFileImport>,
+    ) -> SourceProcessSummary {
+        IMPORT_SOURCE
+            .scope(
+                ImportSourceKind::Usenet,
+                self.run_usenet_import(auth_user, download_id, files),
+            )
+            .await
+    }
+
+    async fn run_usenet_import(
+        &self,
+        auth_user: &AuthUser,
+        download_id: &str,
+        files: Vec<SourceFileImport>,
+    ) -> SourceProcessSummary {
+        // Same per-source lock as torrent imports: a second completion of the same download
+        // waits for the first and then finds its files already placed.
+        let lock = self
+            .torrent_import_locks
+            .lock()
+            .await
+            .entry(format!("usenet:{download_id}"))
+            .or_default()
+            .clone();
+        let _one_at_a_time = lock.lock().await;
+        let admission = async {
+            let database = self.database().await?;
+            Self::authorize_usenet_import(database.pool(), auth_user, download_id).await
+        }
+        .await;
+        let import = match admission {
+            Ok(import) => import,
+            Err(error) => return Self::failed_source_summary(error),
+        };
+        match self
+            .process_torrent_source_files_inner(&import, None, files, None, None, None)
+            .await
+        {
+            Ok(summary) => summary,
+            Err(error) => {
+                let message = error.to_string();
+                if let Err(status_error) = self
+                    .update_torrent_post_process_status(&import, "failed", Some(&message), 0, 1)
+                    .await
+                {
+                    warn!(download_id = %import.id, error = %status_error,
+                        "Failed to record Usenet post-processing failure");
+                }
+                Self::failed_source_summary(error)
+            }
+        }
     }
 
     fn torrent_import_owner(caller: &AuthUser, link: &TorrentImportLink) -> Result<String> {
@@ -12371,6 +12535,7 @@ impl LibraryScanService {
 
         let mut library_cache: HashMap<String, LibraryRow> = HashMap::new();
         let mut imported_files: HashMap<String, String> = HashMap::new();
+        let mut ambiguous_reasons: Vec<String> = Vec::new();
 
         for import in &import_files {
             let file = &import.file;
@@ -12545,14 +12710,40 @@ impl LibraryScanService {
                     }
                 };
 
-                self.select_import_match(
-                    auth_user,
-                    &media_file_id,
-                    file,
-                    libraries,
-                    torrent_library_id.is_some(),
-                )
-                .await?
+                match self
+                    .select_import_match(
+                        auth_user,
+                        &media_file_id,
+                        file,
+                        libraries,
+                        torrent_library_id.is_some(),
+                    )
+                    .await?
+                {
+                    ImportMatchSelection::Matched(found) => Some(*found),
+                    ImportMatchSelection::Ambiguous { reason } => {
+                        ambiguous_reasons.push(reason.clone());
+                        diagnostics.unmatched.push(UnmatchedImportFile {
+                            source_path: file.source_path.clone(),
+                            reason: reason.clone(),
+                        });
+                        let _ = self
+                            .upsert_pending_file_match(
+                                auth_user,
+                                &owner_id,
+                                info_hash,
+                                file,
+                                None,
+                                Some(&reason),
+                                None,
+                                None,
+                            )
+                            .await;
+                        messages.push(format!("{} for '{}'", reason, file.source_path));
+                        continue;
+                    }
+                    ImportMatchSelection::Unmatched => None,
+                }
             };
 
             let Some(selected) = selected else {
@@ -12854,6 +13045,8 @@ impl LibraryScanService {
             "completed"
         } else if processed > 0 {
             "partial"
+        } else if failed > 0 && !diagnostics.archive_failures.is_empty() {
+            "failed"
         } else {
             "unmatched"
         };
@@ -12881,6 +13074,9 @@ impl LibraryScanService {
         } else if let Some(reason) = linked.review.as_ref() {
             status = "needs_review";
             error = Some(reason.clone());
+        } else if processed == 0 && !ambiguous_reasons.is_empty() {
+            status = "needs_review";
+            error = Some(ambiguous_reasons.join("; "));
         } else if let Some(summary) = linked.summary.as_ref()
             && processed > 0
         {
@@ -12932,6 +13128,16 @@ impl LibraryScanService {
             failed,
         )
         .await?;
+
+        if status == "needs_review" {
+            self.notify_import_review(
+                &owner_id,
+                import,
+                torrent_library_id.as_deref(),
+                error.as_deref(),
+            )
+            .await;
+        }
 
         Ok(SourceProcessSummary {
             success: all_held || (failed == 0 && processed > 0),
@@ -13670,7 +13876,7 @@ impl LibraryScanService {
                     .and_then(Self::parse_season_from_release_name)
             });
 
-        let mut used: HashSet<String> = HashSet::new();
+        let mut by_episode: HashMap<String, Vec<(&ImportFile, i32, i32)>> = HashMap::new();
         for item in video {
             let hint = Self::parse_episode_hint(&item.file.source_path);
             let season = hint.season.or(fallback_season);
@@ -13693,17 +13899,29 @@ impl LibraryScanService {
                 );
                 continue;
             };
-            if !used.insert(episode.id.clone()) {
-                plan.unmatched_reasons.insert(
-                    item.file.source_path.clone(),
-                    format!(
-                        "another file in this release already matched '{}'",
-                        Self::episode_display_name(show_name, episode)
-                    ),
-                );
+            by_episode
+                .entry(episode.id.clone())
+                .or_default()
+                .push((item, season, episode_number));
+        }
+
+        let mut ambiguous_labels: Vec<String> = Vec::new();
+        for (episode_id, items) in by_episode {
+            let Some(episode) = episodes.iter().find(|row| row.id == episode_id) else {
+                continue;
+            };
+            let label = Self::episode_display_name(show_name, episode);
+            if items.len() > 1 {
+                ambiguous_labels.push(format!("{label} ({} files)", items.len()));
+                for (item, _, _) in items {
+                    plan.unmatched_reasons.insert(
+                        item.file.source_path.clone(),
+                        format!("Ambiguous: multiple video files in this release match '{label}'"),
+                    );
+                }
                 continue;
             }
-            let label = Self::episode_display_name(show_name, episode);
+            let (item, season, episode_number) = items[0];
             plan.targets.insert(
                 item.file.source_path.clone(),
                 LinkedImportTarget {
@@ -13718,6 +13936,27 @@ impl LibraryScanService {
                     ),
                 },
             );
+        }
+
+        if !ambiguous_labels.is_empty() {
+            ambiguous_labels.sort();
+            plan.review = Some(format!(
+                "Ambiguous import for '{show_name}': multiple competing video files matched {}; manual review required",
+                ambiguous_labels.join(", ")
+            ));
+        } else if linked_episode.is_some()
+            && video.len() > 1
+            && plan.targets.is_empty()
+            && !plan.unmatched_reasons.is_empty()
+        {
+            let target_label = linked_episode
+                .as_ref()
+                .map(|ep| Self::episode_display_name(show_name, ep))
+                .unwrap_or_else(|| show_name.to_string());
+            plan.review = Some(format!(
+                "Ambiguous import for '{target_label}': {} video files could not be assigned unambiguously; manual review required",
+                video.len()
+            ));
         }
 
         Ok(())
@@ -14959,7 +15198,7 @@ impl LibraryScanService {
                         "isHdr": false,
                         "addedAt": added_at,
                         "metadata": serde_json::json!({
-                            "sourceType": "torrent",
+                            "sourceType": current_import_source().as_str(),
                             "sourceId": info_hash,
                             "sourceOwnerId": owner_id,
                             "unmatchedReason": "Completed torrent file awaiting match"
@@ -15165,7 +15404,7 @@ impl LibraryScanService {
         file: &SourceFileImport,
         libraries: Vec<LibraryRow>,
         explicit_library: bool,
-    ) -> Result<Option<SelectedImportMatch>> {
+    ) -> Result<ImportMatchSelection> {
         let mut ranked = Vec::<SelectedImportMatch>::new();
         for library in libraries {
             let normalized_type = Self::normalize_library_type(&library.library_type);
@@ -15203,13 +15442,45 @@ impl LibraryScanService {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         let Some(best) = ranked.first().cloned() else {
-            return Ok(None);
+            return Ok(ImportMatchSelection::Unmatched);
         };
 
-        let second_score = ranked
-            .get(1)
-            .map(|item| item.candidate.score)
-            .unwrap_or(0.0);
+        let second = ranked
+            .iter()
+            .skip(1)
+            .find(|item| item.candidate.target_id != best.candidate.target_id);
+        let second_score = second.map(|item| item.candidate.score).unwrap_or(0.0);
+        if best.candidate.score >= 0.70
+            && let Some(runner_up) = second
+            && best.candidate.score - second_score < 0.10
+        {
+            let first_name = best
+                .candidate
+                .target_name
+                .as_deref()
+                .unwrap_or(&best.candidate.target_id);
+            let second_name = runner_up
+                .candidate
+                .target_name
+                .as_deref()
+                .unwrap_or(&runner_up.candidate.target_id);
+            let reason = format!(
+                "Ambiguous match between '{first_name}' ({:.0}%) and '{second_name}' ({:.0}%): manual review required",
+                best.candidate.score * 100.0,
+                second_score * 100.0,
+            );
+            info!(
+                media_file_id = %media_file_id,
+                source_path = %file.source_path,
+                first = %first_name,
+                second = %second_name,
+                first_score = best.candidate.score,
+                second_score,
+                "Surfacing ambiguous import for manual review: {reason}"
+            );
+            return Ok(ImportMatchSelection::Ambiguous { reason });
+        }
+
         let accepted = if explicit_library {
             best.candidate.score >= 0.70
         } else {
@@ -15232,9 +15503,9 @@ impl LibraryScanService {
                 best.candidate.target_id,
                 best.candidate.score
             );
-            Ok(Some(best))
+            Ok(ImportMatchSelection::Matched(Box::new(best)))
         } else {
-            Ok(None)
+            Ok(ImportMatchSelection::Unmatched)
         }
     }
 
@@ -15519,7 +15790,7 @@ impl LibraryScanService {
         let input = serde_json::json!({
             "userId": owner_id,
             "sourcePath": file.source_path.clone(),
-            "sourceType": "torrent",
+            "sourceType": current_import_source().as_str(),
             "sourceId": info_hash,
             "sourceFileIndex": file.file_index,
             "fileSize": file.file_size,
@@ -15531,7 +15802,15 @@ impl LibraryScanService {
             "matchType": candidate.map(Self::import_match_type).or(Some("unmatched")),
             "matchConfidence": candidate.map(|c| c.score),
             "matchAttempts": existing.as_ref().map(|e| e.1 + 1).unwrap_or(1),
-            "verificationStatus": if candidate.is_some() { Some("matched") } else { Some("unmatched") },
+            "verificationStatus": if candidate.is_some() {
+                Some("matched")
+            } else if unmatched_reason
+                .is_some_and(|reason| reason.to_ascii_lowercase().starts_with("ambiguous"))
+            {
+                Some("needs_review")
+            } else {
+                Some("unmatched")
+            },
             "verificationReason": unmatched_reason,
             "copiedAt": copied_at,
             "copyError": copy_error.or(unmatched_reason),
@@ -15596,13 +15875,13 @@ impl LibraryScanService {
     ) -> Result<Option<(String, i32, i32)>> {
         let where_input = if let Some(index) = file_index {
             serde_json::json!({
-                "sourceType": { "eq": "torrent" },
+                "sourceType": { "eq": current_import_source().as_str() },
                 "sourceId": { "eq": info_hash },
                 "sourceFileIndex": { "eq": index }
             })
         } else {
             serde_json::json!({
-                "sourceType": { "eq": "torrent" },
+                "sourceType": { "eq": current_import_source().as_str() },
                 "sourceId": { "eq": info_hash },
                 "sourcePath": { "eq": source_path }
             })
@@ -15653,6 +15932,107 @@ impl LibraryScanService {
             }))
     }
 
+    async fn notify_import_review(
+        &self,
+        owner_id: &str,
+        import: &AuthorizedTorrentImport,
+        library_id: Option<&str>,
+        reason: Option<&str>,
+    ) {
+        use crate::graphql::entities::{
+            CreateNotificationInput, Notification, NotificationWhereInput, UpdateNotificationInput,
+        };
+        use graphql_orm::graphql::filters::{DateFilter, StringFilter};
+
+        let Ok(database) = self.database().await else {
+            return;
+        };
+        let db = database.pool();
+        let name = import
+            .link
+            .name
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or(&import.info_hash);
+        let title = format!("Import needs review: {name}");
+        let message = reason
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or("Import matched multiple candidates and needs manual review.")
+            .to_string();
+        let existing = Notification::query(db.pool())
+            .filter(NotificationWhereInput {
+                user_id: Some(StringFilter {
+                    eq: Some(owner_id.to_string()),
+                    ..Default::default()
+                }),
+                category: Some(StringFilter {
+                    eq: Some("import_review".to_string()),
+                    ..Default::default()
+                }),
+                title: Some(StringFilter {
+                    eq: Some(title.clone()),
+                    ..Default::default()
+                }),
+                resolved_at: Some(DateFilter {
+                    is_null: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .fetch_all()
+            .await
+            .ok()
+            .and_then(|rows| rows.into_iter().next());
+        if let Some(open) = existing {
+            if open.message != message {
+                let _ = Notification::update_by_id(
+                    db,
+                    &open.id,
+                    UpdateNotificationInput {
+                        message: Some(message),
+                        ..Default::default()
+                    },
+                )
+                .await;
+            }
+            return;
+        }
+        let torrent_id = (import.kind == ImportSourceKind::Torrent).then(|| import.id.clone());
+        if let Err(error) = Notification::insert(
+            db,
+            CreateNotificationInput {
+                user_id: owner_id.to_string(),
+                notification_type: "WARNING".to_string(),
+                category: "import_review".to_string(),
+                title,
+                message,
+                library_id: library_id.map(ToString::to_string),
+                torrent_id,
+                media_file_id: None,
+                pending_match_id: None,
+                action_type: Some("review_import".to_string()),
+                action_data: Some(
+                    serde_json::json!({
+                        "sourceType": import.kind.as_str(),
+                        "sourceId": import.info_hash,
+                    })
+                    .to_string(),
+                ),
+                read_at: None,
+                resolved_at: None,
+                resolution: None,
+            },
+        )
+        .await
+        {
+            warn!(
+                source_id = %import.info_hash,
+                error = %error,
+                "Could not create manual-review notification for ambiguous import"
+            );
+        }
+    }
+
     async fn update_torrent_post_process_status(
         &self,
         import: &AuthorizedTorrentImport,
@@ -15662,7 +16042,53 @@ impl LibraryScanService {
         _failed: i32,
     ) -> Result<()> {
         let database = self.database().await?;
+        if import.kind == ImportSourceKind::Usenet {
+            return Self::record_usenet_import_status(database.pool(), import, status, error).await;
+        }
         Self::record_torrent_import_status(database.pool(), import, status, error).await
+    }
+
+    async fn record_usenet_import_status(
+        db: &crate::db::Database,
+        import: &AuthorizedTorrentImport,
+        status: &str,
+        error: Option<&str>,
+    ) -> Result<()> {
+        use crate::graphql::entities::{UpdateUsenetDownloadInput, UsenetDownload};
+        let import = import.clone();
+        let status = status.to_string();
+        let error = error.map(str::to_string);
+        let authority = DbAuthContext {
+            user_id: Some(import.owner_id.clone()),
+            actor_id: Some(import.actor.user_id.clone()),
+            subject: Some(import.actor.user_id.clone()),
+            roles: import.actor.role.iter().cloned().collect(),
+            ..Default::default()
+        };
+        db.transaction_with_auth(TransactionMode::StateMachine, Some(&authority), move |tx| {
+            Box::pin(async move {
+                let row = tx
+                    .find_by_id::<UsenetDownload>(&import.id)
+                    .await?
+                    .ok_or_else(OrmPublicError::forbidden)?;
+                if row.user_id != import.owner_id || row.library_id != import.link.library_id {
+                    return Err(OrmPublicError::forbidden());
+                }
+                tx.update_by_id::<UsenetDownload>(
+                    &import.id,
+                    UpdateUsenetDownloadInput {
+                        post_process_status: Some(Some(status)),
+                        error_message: Some(error),
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .ok_or_else(OrmPublicError::forbidden)?;
+                Ok(())
+            })
+        })
+        .await
+        .context("Authorized Usenet import status update failed")
     }
 
     async fn record_torrent_import_status(

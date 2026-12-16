@@ -17,6 +17,7 @@ pub mod quality;
 pub mod recommendations;
 pub mod server_update;
 pub mod subtitles;
+pub mod usenet;
 
 pub use account::AccountMutations;
 pub use artwork::ArtworkMutations;
@@ -35,6 +36,7 @@ pub use quality::QualityMutations;
 pub use recommendations::RecommendationMutations;
 pub use server_update::{ServerUpdateMutations, ServerUpdateQueries};
 pub use subtitles::SubtitleActionMutations;
+pub use usenet::UsenetMutations;
 
 #[cfg(test)]
 mod auth_session_tests;

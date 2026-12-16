@@ -5,14 +5,30 @@ import { TooltipProvider } from "glass-ux/tooltip";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import { AddAudiobookDocument, OwnedAudiobooksByAudibleDocument, SearchAudiobooksDocument } from "@/graphql/generated/graphql";
+import { AcquisitionReadinessDocument, AddAudiobookDocument, OwnedAudiobooksByAudibleDocument, SearchAudiobooksDocument } from "@/graphql/generated/graphql";
 
 import { ProviderSearchDialog } from "../ProviderSearchDialog";
 
-const mocks = vi.hoisted(() => ({ addBook: vi.fn(), onAdded: vi.fn(), owned: undefined as unknown }));
+const mocks = vi.hoisted(() => ({ addBook: vi.fn(), onAdded: vi.fn(), owned: undefined as unknown, navigate: vi.fn() }));
 const results = { searchAudiobooks: [{ provider: "openlibrary", providerId: "OL1W", title: "The Long Way", authorName: "An Author", year: 2001, coverUrl: "https://covers.test/one.jpg", description: "Blurb" }] };
+const readiness = {
+  acquisitionReadiness: {
+    ready: true,
+    schedulerEnabled: false,
+    usableSources: 1,
+    watchedFeeds: 0,
+    qualityProfile: "Any Quality",
+    suggestedDownloadDir: null,
+    checks: [{ area: "SOURCES", level: "READY", title: "1 source can search", detail: null, fixPath: null, fixLabel: null }],
+  },
+};
 
 vi.mock("@apollo/client/react", () => ({
+  useQuery: (document: unknown, options?: { skip?: boolean }) => ({
+    data: !options?.skip && document === AcquisitionReadinessDocument ? readiness : undefined,
+    loading: false,
+    error: undefined,
+  }),
   useLazyQuery: (document: unknown) => [vi.fn(), { data: document === SearchAudiobooksDocument ? results : document === OwnedAudiobooksByAudibleDocument ? mocks.owned : undefined, loading: false, error: undefined }],
   useMutation: (document: unknown) => [document === AddAudiobookDocument ? mocks.addBook : vi.fn()],
 }));
@@ -20,6 +36,7 @@ vi.mock("@/hooks/useDebouncedValue", () => ({ useDebouncedValue: (value: string)
 vi.mock("@/features/downloads/ReleaseSearchDialog", () => ({ ReleaseSearchDialog: () => null }));
 vi.mock("@tanstack/react-router", async (original) => ({
   ...(await original<typeof import("@tanstack/react-router")>()),
+  useNavigate: () => mocks.navigate,
   Link: ({ children, className }: { children?: ReactNode; className?: string }) => <a href="/page" className={className}>{children}</a>,
 }));
 
@@ -43,6 +60,7 @@ describe("adding from a provider search", () => {
     await waitFor(() => expect(mocks.addBook).toHaveBeenCalledWith({ variables: { input: { libraryId: "library-1", providerId: "OL1W", autoDownloadMode: "NONE" } } }));
     expect(await screen.findByText("The Long Way is in your library")).toBeInTheDocument();
     expect(screen.getByText("Download automatically")).toBeInTheDocument();
+    expect(screen.getByText("1 source, Any Quality quality. Automatic downloads are off.")).toBeInTheDocument();
     expect(baseElement.querySelector('img[src*="one.jpg"]')).toBeTruthy();
     expect(mocks.onAdded).toHaveBeenCalledOnce();
 

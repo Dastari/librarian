@@ -78,6 +78,9 @@ describe("table state as server queries", () => {
     const { where, orderBy } = downloadsVariables(state({ filters: [{ id: "import", value: options("waiting", "failed") }], search: "silo", sorting: [{ id: "size", desc: true }] }), "seeding");
     expect(where).toEqual({ and: [{ state: { eq: "seeding" } }, { or: [{ postProcessStatus: { inList: ["failed"] } }, { postProcessStatus: { isNull: true } }] }, { name: { contains: "silo" } }] });
     expect(orderBy).toEqual([{ totalBytes: "DESC" }]);
+
+    const attention = downloadsVariables(state(), "failed");
+    expect(attention.where).toEqual({ and: [{ or: [{ state: { eq: "error" } }, { postProcessStatus: { inList: ["failed", "needs_review"] } }] }] });
   });
 
   it("activity: unread preset, level filter, message search", () => {

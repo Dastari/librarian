@@ -96,20 +96,28 @@ fn search_missing_runs_a_real_pass_when_the_service_is_registered() {
         );
         assert_eq!(empty["searchMissing"]["queued"], 0);
 
-        // A real target with no indexers configured: the hunt runs and finds
-        // nothing, which is success with zero grabs — not an error.
+        // A real target with no indexers configured: nothing could ever be found, so the request
+        // is refused as blocked, with the fix, instead of reading as a search that will come good
+        // (design.md Q157).
         let library_id = create_library(&mut admin, &admin_id).await;
         let show_id = create_show(&mut admin, &admin_id, &library_id, "Sweep Show").await;
 
         let searched = admin
             .query(
                 "mutation S($id: String!) { searchMissing(input: { showId: $id }) \
-                 { success error queued searched } }",
+                 { success error queued searched outcome retryScheduled \
+                   blockers { area level fixPath } } }",
                 json!({ "id": show_id }),
             )
             .await;
-        assert_eq!(searched["searchMissing"]["success"], true, "{searched}");
-        assert_eq!(searched["searchMissing"]["queued"], 0);
+        let searched = &searched["searchMissing"];
+        assert_eq!(searched["success"], false, "{searched}");
+        assert_eq!(searched["outcome"], "BLOCKED", "{searched}");
+        assert_eq!(searched["retryScheduled"], false);
+        assert_eq!(searched["searched"], 0);
+        assert_eq!(searched["queued"], 0);
+        assert_eq!(searched["blockers"][0]["area"], "SOURCES", "{searched}");
+        assert_eq!(searched["blockers"][0]["fixPath"], "/settings/sources");
 
         // The whole-library pass has the same shape.
         let triggered = admin

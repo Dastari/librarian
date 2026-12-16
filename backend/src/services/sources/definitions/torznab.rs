@@ -71,6 +71,8 @@ pub struct TorznabSource {
     /// `fallback_capabilities` until then (or forever, if `t=caps` fails).
     capabilities: OnceLock<SourceCapabilities>,
     fallback_capabilities: SourceCapabilities,
+    /// A Newznab Usenet indexer (definition `newznab`, Q158): its releases are NZBs.
+    usenet: bool,
 }
 
 impl TorznabSource {
@@ -125,7 +127,15 @@ impl TorznabSource {
             rate_limiter: RateLimitedClient::for_indexer(),
             capabilities: OnceLock::new(),
             fallback_capabilities,
+            usenet: false,
         })
+    }
+
+    /// The same Newznab API client for a Usenet indexer (NZBGeek and other Newznab sites): it
+    /// reports itself as a Usenet indexer so its releases are sent to the news servers.
+    pub fn into_usenet(mut self) -> Self {
+        self.usenet = true;
+        self
     }
 
     /// Torznab indexers conventionally expose the endpoint at `<base>/api`.
@@ -305,11 +315,15 @@ impl Source for TorznabSource {
     }
 
     fn source_type(&self) -> SourceType {
-        SourceType::TorrentIndexer
+        if self.usenet {
+            SourceType::UsenetIndexer
+        } else {
+            SourceType::TorrentIndexer
+        }
     }
 
     fn definition_id(&self) -> &str {
-        "torznab"
+        if self.usenet { "newznab" } else { "torznab" }
     }
 
     fn site_link(&self) -> &str {

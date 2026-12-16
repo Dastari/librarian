@@ -1401,6 +1401,13 @@ impl WriteInputTransform for AppWriteInputTransform {
             {
                 self.prepare_network_server_create(ctx, db, input).await?;
             }
+            if entity_name == "UsenetServer"
+                && let Some(input) = input.downcast_mut::<CreateUsenetServerInput>()
+                && let Some(password) = input.encrypted_password.take()
+            {
+                // A news server password is stored like a source's credentials (Q158).
+                input.encrypted_password = Some(self.protect_server_password(ctx, password).await?);
+            }
             if entity_name == "AppSetting"
                 && let Some(input) = input.downcast_mut::<CreateAppSettingInput>()
                 && crate::services::subtitles::provider::SECRET_SETTING_KEYS
@@ -1488,6 +1495,13 @@ impl WriteInputTransform for AppWriteInputTransform {
                 && let Some(link) = input.link.take()
             {
                 input.link = Some(self.protect_feed_secret(ctx, link).await?);
+            }
+            if entity_name == "UsenetServer"
+                && let Some(input) = input.downcast_mut::<UpdateUsenetServerInput>()
+                && let Some(Some(password)) = input.encrypted_password.as_mut()
+            {
+                let plaintext = std::mem::take(password);
+                *password = self.protect_server_password(ctx, plaintext).await?;
             }
             if entity_name == "NetworkServer"
                 && let Some(input) = input.downcast_mut::<UpdateNetworkServerInput>()

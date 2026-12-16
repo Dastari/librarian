@@ -191,8 +191,9 @@ Librarian's currently supported acquisition paths converge into the same pipelin
 - **RSS feeds** (`RssFeed`, admin-managed in Settings › Sources beside the indexers) are polled by the
   auto-download worker, kept as a catalogue of what is available (Q90–Q92) and matched exactly against wanted shows
   and movies (Q82); source definitions remain separate
-- **Usenet/IRC:** not currently supported acquisition paths; settings or entities must not be presented
-  as a working downloader
+- **Usenet** (built-in NNTP downloader, Q158): Newznab indexers (NZBGeek-compatible) plus admin-managed news
+  servers; NZBs are fetched, verified and repaired with PAR2, unpacked and imported like torrents
+- **IRC:** not a supported acquisition path; settings or entities must not be presented as a working downloader
 - **Manual Download** and direct add
 - **Library Scanning** (existing files on disk)
 
@@ -221,7 +222,7 @@ types reserved for future protocols are schema vocabulary, not a claim that thos
 
 #### Source Types
 - **Torrent Indexer** — Private/public torrent trackers (e.g., IPTorrents)
-- **Usenet Indexer** — reserved schema value; unavailable without an NNTP/NZB acquisition client
+- **Usenet Indexer** — a Newznab API (definition `newznab`, e.g. NZBGeek); downloads need an enabled news server (Q158)
 - **RSS Feed** — an `RssFeed` row polled on its own interval (Q82); only admins may create or edit one, because
   the server fetches its address. Shown and added in Settings › Sources as a kind of source, but stored as its own
   entity (Q90). Separate from the `RssFeed` source-type vocabulary
@@ -1066,7 +1067,7 @@ remain ordinary generated notification mutations.
 ### Q56: How does the generic Torznab/Newznab client source (`sources/definitions/torznab.rs`) resolve categories and capabilities before it has ever queried the indexer?
 **Answer:** `TorznabSource` is constructed with a conservative, generic `SourceCapabilities` (search + TV/movie/music/book search with common ID params; categories = the six round-thousands Torznab buckets, or the configured `DefaultCategories` setting if present) computed synchronously at construction time, since the `Source::capabilities()` trait method is synchronous (`&self -> &SourceCapabilities`) and can't await a network call. `test_connection()` calls `t=caps`, parses `<categories>`/`<searching>` into a real `SourceCapabilities` (an *identity* `CategoryMapping` table: `tracker_id == torznab_cat` as strings, since a genuine Torznab endpoint already speaks the standard numbering), and caches it once via `OnceLock` — it is never re-fetched for the lifetime of that source instance (a fresh instance is created on every `SourcesService` reload, so this isn't a "permanently stale" problem). If `t=caps` errors, returns a Newznab `<error>` other than an auth failure (code 100/101), or fails to parse, the source fails **soft**: it keeps the constructor-time fallback capabilities and `test_connection()` still returns `Ok(true)` (only an actual HTTP failure or an auth-error code returns `Ok(false)`). One practical consequence: category requests made *before* a successful `t=caps` call get mapped to their parent round-thousands bucket (e.g. requesting Torznab cat `5030` maps to `"5000"` in the outbound `cat=` param) rather than the indexer's real subcat id, via the existing `SourceCapabilities::map_torznab_to_tracker` parent-bucket fallback (reused, not reimplemented) — this is intentional and covered by `torznab::tests::build_query_params_includes_core_fields`.
 
-`TorznabSource::tracker_type()` always returns `TrackerType::Private` (there's no protocol-level signal to distinguish public/private Torznab-proxied indexers, and requiring an `ApiKey` credential is the closer semantic fit of the three variants). Scope is intentionally `SourceType::TorrentIndexer` only — real Newznab/usenet (NZB download + NNTP posting) is an explicit Tier-2 follow-on per `docs/tier1-features-plan.md` §3, since no NNTP client exists anywhere in this codebase.
+`TorznabSource::tracker_type()` always returns `TrackerType::Private` (there's no protocol-level signal to distinguish public/private Torznab-proxied indexers, and requiring an `ApiKey` credential is the closer semantic fit of the three variants). Scope is intentionally `SourceType::TorrentIndexer` only — real Newznab/usenet (NZB download + NNTP posting) is an explicit Tier-2 follow-on per `docs/tier1-features-plan.md` §3, since no NNTP client existed then. Usenet indexers now use the same parser through the `newznab` definition (`TorznabSource::into_usenet`, Q158).
 
 ### Q57: How does the backend decide whether a media file needs HLS remuxing or transcoding for browser playback?
 **Answer:** `api/media.rs`'s `needs_transcode(container, video_codec, audio_codec) -> TranscodeDecision` (`None`/`Remux`/`Transcode`), computed from three independent predicates:
@@ -1127,8 +1128,8 @@ analysis-issue facts and the frontend consumes the generated `ContentStatus` con
 reimplementing the reducer.
 
 ### Q65: Which unfinished platform/source capabilities may the product advertise?
-**Answer:** Only qualified capabilities. Usenet/NNTP acquisition, automated archive extraction,
-first-party AirPlay control, DLNA AVTransport playback, and Windows service/tray lifecycle are not
+**Answer:** Only qualified capabilities. Automated archive extraction (outside the torrent and
+Usenet imports), first-party AirPlay control, DLNA AVTransport playback, and Windows service/tray lifecycle are not
 currently supported and must be labelled unavailable or omitted from product promises. DLNA devices may
 remain visible as `discoveryOnly`; Safari may expose its own media-element AirPlay control, but this is
 not a Librarian protocol adapter. These capabilities become supported only after their automated
@@ -3722,4 +3723,127 @@ completes with issues. A provider that fails is a failed request (`PROVIDER_REQU
 of each asking again. Choosing the episode (Match on the file) or any later link closes the issue.
 Each scan, or a retry, asks again: the same hold counts once more on the same issue, and an issue a
 person resolved stays resolved. Candidates with equal scores are always listed in the same order.
+
+### Q157: How does Librarian know a request can really download, and what does it say happened?
+**Answer:** By checking everything a download depends on before accepting a request, and by reporting what the search
+truly did instead of promising a download (`services/acquisition_readiness.rs`; issues #55 and #56).
+- **Readiness** (`acquisitionReadiness(input)`, admin-only, read-only) reports, for a kind of media, a library or one
+  title: the scheduler (`auto_download.enabled`); the sources that can search that kind, and each enabled source whose
+  required credentials are empty (named by key, e.g. "Needs: ApiKey"), whose saved sign-in cannot be decrypted, or whose
+  sign-in was refused; the download client; the download folder; the session folder; the download disk's stored
+  free-space reading (Q146); and the quality profile that applies. Each check is `READY`, `WARNING` or `BLOCKED`, says
+  why, and links to the screen that fixes it. Credential values never leave the server.
+- **Folders are inspected, not probed.** A local folder is checked with `faccessat(W_OK|X_OK, AT_EACCESS)`, so the answer
+  is for the account Librarian runs as (named with its uid). A missing folder is fine when its nearest existing parent is
+  writable (a fresh install makes it on the first download); otherwise it is blocked, and a writable default is
+  suggested (`DOWNLOADS_PATH` or `./data/downloads`, then `downloads` beside the database). A share folder is looked up
+  only: an unreachable share is *offline* (the setting is kept and downloads wait, Q103), while a share that answers
+  without the folder is a *bad path*. A session folder the client could not use (it fell back to a temporary folder) or
+  that is on a share is a warning: downloads work, progress does not survive a restart (Q106). Nothing is changed
+  for anyone: no setting is rewritten and no existing torrent or path is touched.
+- **A repaired folder is used without a restart.** The client remembers a download folder that was unusable at start;
+  every add, `searchMissing` and scheduled pass probes it again (make, write and remove a probe file) and clears the
+  problem once it works. While it is still unusable a pass searches nothing (no backoff is spent and no grab is recorded
+  as failed).
+- **Accepting a request:** `searchMissing` refuses with `outcome: BLOCKED`, `success: false` and the blockers when no
+  source can search (and no RSS feed is watched), the client is not running, or the download folder cannot be used.
+  Automatic downloads being off is not a blocker for a search someone starts.
+- **Outcomes:** `QUEUED` (sent to the client, or already there), `SCHEDULED` (left for the next pass), `WAITING_FOR_RELEASE`
+  (wanted but not aired or released yet; `upcoming` counts them), `FILTERED` (releases found, none acceptable: profile,
+  wrong title, blocklist, pack contents), `UNAVAILABLE` (nothing found), `BLOCKED`, `FAILED` (a grab failed) and
+  `NOTHING_MISSING`. `retryScheduled` is true only when automatic downloads are on and something is left, so "it will
+  download when a match turns up" is said only when the scheduler will look again. With no searchable source but RSS
+  feeds watched and automatic downloads on, a request is `SCHEDULED` (a feed may list it).
+- **UI:** the after-add dialog shows the readiness for the title (one line when nothing needs doing, otherwise each
+  blocker and warning with its fix); the outcome toast comes from one helper (`features/acquisition/readiness.ts`) used
+  by the after-add dialog and a title's Search now; Settings › Downloads shows the client and folder problems.
+- **Limits:** the share check cannot prove a share folder writable without writing (the client's start-up and add-time
+  probes do); feeds are counted, not matched to the title's library; albums and audiobooks are never reported as waiting
+  for release.
+
+### Q158: How does a Usenet (NZB) release get from an indexer into the library?
+**Answer:** Through the same hunt, linkage and import as a torrent, with its own downloader
+(`services/usenet/`; issue #58).
+- **Sources and servers are separate.** A Usenet indexer is a `newznab` source (Newznab API, NZBGeek-compatible:
+  `t=caps`, `t=tvsearch`/`search`, `t=get`). A news server is a `UsenetServer` row (host, port, TLS, username,
+  connections, priority); its password is encrypted on write like source credentials and can never be read back.
+  `testSource` checks the indexer and `testUsenetServer` (admin-only) checks the server (connect, sign in, `DATE`),
+  each recording its own last error.
+- **Readiness** adds a `NEWS_SERVER` area: Usenet indexers with no enabled news server that has a usable password
+  cannot download, so they do not count as usable sources (blocked when nothing else can download, otherwise a
+  warning naming them); each enabled server whose password is missing or unreadable, or whose last check failed, is a
+  warning.
+- **Dispatch by protocol.** A release from a `UsenetIndexer` source is queued as a `UsenetDownload` instead of being
+  sent to the torrent client, carrying the same linkage (`libraryId`, show/season/episode, movie, album, track,
+  audiobook, chapter) as a torrent grab, the indexer id, redacted details and guid, and the NZB itself. The NZB is
+  fetched only from the source's own site through `Source::download`; the stored `nzbUrl` keeps no API key. An NZB
+  already queued or completed (same SHA-256) is not queued again; one that already failed is refused.
+- **NZBs are untrusted.** File names that are absolute, contain `..`, separators, drive letters or control characters,
+  message ids that could inject NNTP commands, entities, duplicate names and oversized lists are refused before
+  anything is written. yEnc names inside articles are ignored; the NZB's checked name is used.
+  `UsenetDownload` has no generated GraphQL write roots: only the server's grab and the worker write it (through
+  the entity layer), and the worker refuses any row whose job folder is not directly inside a `usenet` folder
+  (`<download dir>/usenet/<folder>`). `UsenetServer` has the admin-only generated roots.
+- **Download, verify, repair.** The worker (`usenet::worker`, woken on queue and polled) downloads articles over
+  pooled connections per server, falling back by priority when an article is missing, checks each part's CRC, then
+  verifies against the PAR2 index. Recovery volumes are fetched only when something is damaged; repair is
+  Reed–Solomon over GF(2^16) (PAR2 2.0), and obfuscated names are restored from the PAR2 set only when the recorded
+  name is safe. A set that cannot be repaired, or a release without PAR2 whose articles are damaged, fails without
+  importing.
+- **Import** goes through the torrent importer (`process_usenet_source_files`): archives are unpacked, targets come
+  from the linkage, files are placed without overwriting anything, episodes are linked and `PendingFileMatch` rows
+  record `sourceType: "usenet"` and the download id. Organisation being off does not stop the import. After a
+  completed import the job folder is removed.
+- **Failures and restarts.** A refused sign-in, a missing password, no news server, a hostile NZB, an unrepairable set
+  or a failed extraction fail at once with a reason that never contains the password; an unreachable server is
+  retried with backoff up to five times. A failed download's release is blocklisted (by its guid) so the next hunt
+  picks another. Progress is kept in the job folder: after a restart finished files are not fetched again, and a job
+  already importing re-imports without downloading. A per-download lock makes duplicate completions import once.
+- **Limits:** no frontend screens for news servers yet (GraphQL only); resume granularity is a whole file; all
+  recovery volumes are fetched together; the import conflict-approval flow is torrent-only; RAR unpacking follows the
+  shared extractor's support.
+
+### Q160: How does Librarian recover from failed or rejected releases without duplicate downloads, and prove scheduled premieres?
+**Answer:** Through persisted per-target failure and retry bounds, clock-aware search budgeting, protocol-agnostic
+recovery for both torrents and Usenet, explicit cancellation, and manual-review surfacing for ambiguous imports
+(`jobs/auto_recovery.rs`, `jobs/auto_download.rs`, `jobs/download_monitor.rs`, `services/usenet/`, `services/library_scan.rs`;
+issues #59 and #60).
+- **Persisted failure reasons and bounded retries across restarts.** Every failed grab or failed download records its
+  redacted reason, release title, timestamp and attempt count in `app_settings` (`auto_download.retry_state`), bounded
+  by `auto_download.max_retries_per_target` (default 3, clamped 1–20). Already-processed dead downloads are marked in
+  `auto_download.handled_failures` (`torrent:<info_hash>` / `usenet:<id>`) so restarts never re-trigger duplicate
+  re-hunts. Unresolved torrent import retries are likewise capped (`MAX_IMPORT_RETRIES = 5`), after which the torrent
+  moves to `needs_review` with its persisted error. Automatic passes stop retrying an exhausted target and leave an open
+  warning notification; a manual search (`searchMissing`) explicitly clears exhaustion for that target.
+- **Eligible alternatives and blocklists.** During a hunt pass, if the top-ranked release fails to grab, the hunt tries
+  eligible lower-ranked alternatives in order (bounded per pass and by the target's remaining retry cap). Permanent
+  release failures (corrupt/refused NZB, corrupt `.torrent`, HTTP 404/410, already-failed NZB, unsafe site link) are
+  added to `ReleaseBlocklist` immediately. Corrupt archives that fail extraction with zero imported files mark
+  `postProcessStatus = "failed"` on both torrents and Usenet downloads, and the retry sweep handles both dead torrents
+  and failed Usenet downloads uniformly (blocklist, persist attempt, clear backoff, scoped re-hunt to the failed
+  episode/target).
+- **Concurrent limits, persisted search budget, and cancellation.** Automatic sweeps, air-time passes and retries share
+  a persisted, clock-aware hourly search budget (`auto_download.search_budget`, bounded by
+  `auto_download.hourly_search_budget`) so restarts cannot burst past the hourly limit; manual searches stay exempt.
+  Active torrent and Usenet grabs both count against `auto_download.max_concurrent_grabs` and block duplicate grabs for
+  the same wanted target. `cancelUsenetDownload(id, blocklist)` transitions an active/queued NZB download to
+  `cancelled`, signals its in-flight worker token so download/verify/import halts without importing, cleans the job
+  folder, optionally blocklists the release, and never resumes after restart. `deleteTorrent` and target unmonitoring
+  (`NONE` / `ignored` / `wanted = false` / `auto_download.enabled = false`) stop further grabs and retries; pass
+  cancellation tokens halt sweeps cleanly.
+- **Ambiguous imports surface for manual review.** Competing video files matching the same episode in a linked release,
+  multiple unparseable video files on a single-episode grab, or closely scored competing candidates (within 10 percentage
+  points, even when a library is explicit) refuse to guess: `PendingFileMatch` rows record `verificationStatus =
+  "needs_review"` with the ambiguity reason, `postProcessStatus` becomes `"needs_review"`, an open `import_review`
+  warning notification is created, payload files stay untouched, and automatic discovery does not spawn duplicate grabs.
+- **Restart idempotency and controllable-clock premiere verification.** Startup torrent seeding marks every row with a
+  non-null `postProcessStatus` as already processed, and Usenet resume skips completed/cancelled rows, preventing
+  duplicate active grabs or duplicate imports across restarts. `AutoDownloadServiceConfig.clock` injects a controllable
+  UTC clock (system clock in production) so CI exercises air stamps (including positive/negative/compact timezone
+  offsets crossing UTC midnight), date-only records, grace periods, late availability, backoff retries, corrupt-then-good
+  releases, two-episode premieres, unrelated-title isolation, restart idempotency, and verified playback over both
+  torrent and NZB fixtures with zero external services or live credentials.
+- **Limits:** `auto_download.retry_state`, `auto_download.handled_failures` and `auto_download.search_budget` are stored
+  in `app_settings` (30-day retention) rather than dedicated tables; frontend UI controls for `cancelUsenetDownload` and
+  `max_retries_per_target` follow in a web slice.
 

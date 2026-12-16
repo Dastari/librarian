@@ -7,6 +7,8 @@ import { toast } from "glass-ux/toast";
 import { useState } from "react";
 
 import { Artwork } from "@/components/ui";
+import { AcquisitionReadinessPanel } from "@/features/acquisition/AcquisitionReadinessPanel";
+import { useSearchOutcomeToast } from "@/features/acquisition/useSearchOutcomeToast";
 import { ReleaseSearchDialog, type ReleaseTarget } from "@/features/downloads/ReleaseSearchDialog";
 import {
   EntityAlbumUpdateDocument, EntityAudiobookUpdateDocument, EntityChapterUpdateManyDocument, EntityMovieUpdateDocument, EntityShowUpdateDocument,
@@ -60,6 +62,7 @@ export function AfterAddDialog({ added, onDone }: { added: AddedTitle | null; on
   const [updateAlbum] = useMutation(EntityAlbumUpdateDocument);
   const [updateChapters] = useMutation(EntityChapterUpdateManyDocument);
   const [searchMissing] = useMutation(SearchMissingDocument);
+  const showOutcome = useSearchOutcomeToast();
 
   const automate = async () => {
     if (!added) return;
@@ -76,8 +79,9 @@ export function AfterAddDialog({ added, onDone }: { added: AddedTitle | null; on
       }
       const { data } = await searchMissing({ variables: { input: scope(added) } });
       const result = data?.searchMissing;
-      if (result?.success) toast.success(result.queued ? `Downloading ${added.title}` : `${added.title} will download as soon as a match turns up`);
-      else toast.warning(result?.error ?? "Automatic downloads are on, but the first search did not run");
+      // What the search really did (design.md Q157): never "will download" unless the scheduler will.
+      if (result) showOutcome(result, added.title);
+      else toast.warning("Downloads are turned on for this title, but the first search did not run");
       onDone();
     } catch (error) {
       toast.danger(errorMessage(error));
@@ -97,6 +101,7 @@ export function AfterAddDialog({ added, onDone }: { added: AddedTitle | null; on
               <ListRow icon={<IconSearch />} title="Choose a release" meta="See what's available and pick one yourself." disabled={automating} onClick={() => setFinding(true)} />
               <ListRow icon={<IconSparkle />} title="Download automatically" meta={added ? AUTOMATIC[added.kind] : undefined} disabled={automating} onClick={() => void automate()} />
             </div>
+            <AcquisitionReadinessPanel input={added ? scope(added) : undefined} skip={!added} />
           </Dialog.Body>
           <Dialog.Footer>
             <Button variant="ghost" disabledReason={automating ? "Turning on downloads" : undefined} onClick={onDone}>Not now</Button>

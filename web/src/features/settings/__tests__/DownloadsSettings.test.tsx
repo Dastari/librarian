@@ -5,6 +5,7 @@ import { useReducer } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  AcquisitionReadinessDocument,
   AppSettingsByCategoryDocument,
   EntityAppSettingCreateDocument,
   EntityAppSettingUpdateDocument,
@@ -13,9 +14,12 @@ import {
 } from "@/graphql/generated/graphql";
 import { renderWithProviders } from "@/test";
 
+import { parseBlocklistReason } from "../BlockedReleases";
 import { DownloadsSettings, minutesToSeconds, secondsToMinutes } from "../DownloadsSettings";
+import { parseRetryState } from "../RecoveryFailures";
 
-vi.mock("@/lib/auth/useSession", () => ({ useIsAdmin: () => true, useSession: () => ({ status: "authenticated", user: null, expiresAt: null }) }));
+const sessionState = vi.hoisted(() => ({ admin: true }));
+vi.mock("@/lib/auth/useSession", () => ({ useIsAdmin: () => sessionState.admin, useSession: () => ({ status: "authenticated", user: { id: "user-1", role: sessionState.admin ? "admin" : "member" }, expiresAt: null }) }));
 
 const setting = (key: string, value: string, category: string) => ({
   __typename: "AppSettingEdge" as const,
@@ -54,6 +58,13 @@ const createMock = (key: string, value: string, category: string) => {
   return { called, mock: { request: { query: EntityAppSettingCreateDocument, variables: { input: { key, value, category } } }, result: called } };
 };
 
+/** Nothing to fix: the client's readiness notice stays hidden. */
+const readinessMock = {
+  request: { query: AcquisitionReadinessDocument, variables: {} },
+  variableMatcher: () => true,
+  result: { data: { acquisitionReadiness: { __typename: "AcquisitionReadiness", ready: true, schedulerEnabled: true, usableSources: 1, watchedFeeds: 0, qualityProfile: null, suggestedDownloadDir: null, checks: [] } } },
+};
+
 const base = (extra: unknown[] = []) => [
   categoryMock("torrent", TORRENT),
   categoryMock("auto_download", [
@@ -62,6 +73,7 @@ const base = (extra: unknown[] = []) => [
     ["auto_download.search_backoff_minutes", "360"],
   ]),
   blocklistMock,
+  readinessMock,
   ...extra,
 ];
 
@@ -69,7 +81,7 @@ const mount = (extra: unknown[] = []) => renderWithProviders(<DownloadsSettings 
 
 /** A server that has never been given an automatic-downloads setting. */
 const mountFresh = (extra: unknown[] = []) => renderWithProviders(<DownloadsSettings />, {
-  mocks: [categoryMock("torrent", TORRENT), categoryMock("auto_download", []), blocklistMock, ...extra] as never,
+  mocks: [categoryMock("torrent", TORRENT), categoryMock("auto_download", []), blocklistMock, readinessMock, ...extra] as never,
 });
 
 /** Duration and size fields read what was typed and commit on blur. */
@@ -372,6 +384,87 @@ describe("DownloadsSettings", () => {
     act(() => refresh());
     expect(screen.getByDisplayValue("/data/session")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  });
+
+  it("defaults max_retries_per_target to 3, writes edited values, and enforces server bounds 1..20", async () => {
+    const retries = createMock("auto_download.max_retries_per_target", "6", "auto_download");
+    await mountFresh([retries.mock]);
+    await screen.findByDisplayValue("/data/session");
+
+    const input = (await screen.findAllByLabelText("Retry attempts per failed item")).find((node) => node.tagName === "INPUT")!;
+    expect(input).toHaveValue("3");
+
+    // Glass NumberField clamps out-of-range numbers on blur to the server's 1..20 bounds.
+    await setNumber("Retry attempts per failed item", "0");
+    expect(input).toHaveValue("1");
+
+    await setNumber("Retry attempts per failed item", "21");
+    expect(input).toHaveValue("20");
+
+    // Clearing the value is rejected by the form schema.
+    await userEvent.clear(input);
+    await userEvent.tab();
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => expect(input).toHaveAttribute("aria-invalid", "true"));
+    expect(retries.called).not.toHaveBeenCalled();
+
+    await setNumber("Retry attempts per failed item", "6");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("Settings saved")).toBeInTheDocument();
+    expect(retries.called).toHaveBeenCalled();
+  });
+
+  it("exposes persisted retry_state failure reasons and blocklist detail strings", async () => {
+    const retryState = JSON.stringify({
+      entries: {
+        "episode:ep-9": {
+          attempts: 3,
+          lastReason: "Archive extraction failed: corrupt volume",
+          lastFailedAt: "2026-11-08T12:10:00Z",
+          lastRelease: "Show.S01E01.Corrupt",
+          exhausted: true,
+        },
+      },
+    });
+    expect(parseRetryState("not-json")).toEqual([]);
+    expect(parseBlocklistReason("import_failed: corrupt archive")).toMatchObject({ code: "import_failed", label: "Import failed", detail: "corrupt archive" });
+    expect(parseBlocklistReason("Usenet download failed: cancelled by user")).toMatchObject({ code: "cancelled", label: "Cancelled", detail: "cancelled by user" });
+    expect(parseBlocklistReason("Usenet download failed: missing articles")).toMatchObject({ code: "usenet_failed", label: "Usenet failed", detail: "missing articles" });
+
+    const spies = [
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({ x: 0, y: 0, top: 0, left: 0, bottom: 800, right: 1440, width: 1440, height: 800, toJSON: () => ({}) }),
+      vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(1440),
+      vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(800),
+      vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1440),
+      vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(800),
+    ];
+    try {
+      await renderWithProviders(<DownloadsSettings />, {
+        mocks: [
+          categoryMock("torrent", TORRENT),
+          categoryMock("auto_download", [["auto_download.max_retries_per_target", "3"], ["auto_download.retry_state", retryState]]),
+          blocklistMock,
+          readinessMock,
+        ] as never,
+      });
+      expect(await screen.findByText("Recovery failures")).toBeInTheDocument();
+      expect(await screen.findByText("Show.S01E01.Corrupt")).toBeInTheDocument();
+      expect(screen.getByText("Archive extraction failed: corrupt volume")).toBeInTheDocument();
+      expect(screen.getByText("Retries exhausted")).toBeInTheDocument();
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  });
+
+  it("withholds download settings from non-administrators", async () => {
+    sessionState.admin = false;
+    try {
+      await renderWithProviders(<DownloadsSettings />, { mocks: [] });
+      expect(await screen.findByText("Administrator access required")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    } finally {
+      sessionState.admin = true;
+    }
   });
 
 });

@@ -31,6 +31,7 @@
 #![allow(unused_imports)]
 
 pub mod account_security;
+pub mod acquisition_readiness;
 pub mod artwork;
 pub mod artwork_choice;
 pub mod auth;
@@ -74,6 +75,7 @@ pub mod tool_url;
 pub mod torrent;
 pub mod transcode;
 pub mod updates;
+pub mod usenet;
 pub mod video_preview;
 pub mod whisper;
 pub mod write_rules;
