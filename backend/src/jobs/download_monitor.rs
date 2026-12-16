@@ -897,10 +897,14 @@ async fn blocklist_and_rehunt(
                 guid: torrent.source_url.clone(),
                 title: torrent.name.clone(),
                 source_id: torrent.source_indexer_id.clone(),
-                reason: format!(
-                    "{reason}: {}",
-                    crate::services::redact::redact_text(detail_reason)
-                ),
+                reason: if detail_reason.trim() == reason {
+                    reason.to_owned()
+                } else {
+                    format!(
+                        "{reason}: {}",
+                        crate::services::redact::redact_text(detail_reason)
+                    )
+                },
                 show_id: torrent.show_id.clone(),
                 movie_id: torrent.movie_id.clone(),
                 album_id: torrent.album_id.clone(),
