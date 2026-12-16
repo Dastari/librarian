@@ -497,13 +497,13 @@ async fn receiver_reads_the_on_demand_hls_manifest_with_scoped_cors() {
     assert_no_receiver_cors(&parts);
 
     // A signed quality limit is accepted, while stripping it from the payload fails closed.
-    let limited_claims = f
-        .claims
-        .clone()
-        .with_output_limit(Some(crate::services::transcode::ffmpeg::OutputLimit {
-            max_height: 720,
-            max_video_kbps: 6_000,
-        }));
+    let limited_claims =
+        f.claims
+            .clone()
+            .with_output_limit(Some(crate::services::transcode::ffmpeg::OutputLimit {
+                max_height: 720,
+                max_video_kbps: 6_000,
+            }));
     let limited_grant = f
         .services
         .get_cast()
@@ -516,9 +516,7 @@ async fn receiver_reads_the_on_demand_hls_manifest_with_scoped_cors() {
         f.file_id,
         urlencoding::encode(&limited_grant)
     );
-    let (parts, _) = f
-        .send(get(&limited_url).body(Body::empty()).unwrap())
-        .await;
+    let (parts, _) = f.send(get(&limited_url).body(Body::empty()).unwrap()).await;
     assert_eq!(parts.status, StatusCode::OK);
     assert_receiver_cors(&parts);
 
@@ -555,11 +553,7 @@ async fn receiver_fetches_text_subtitles_with_scoped_cors_and_refuses_invalid_gr
     use crate::graphql::entities::{CreateSubtitleInput, Subtitle};
     let f = Fixture::new("DIRECT").await;
     let srt_path = f.temp.path().join("movie.en.srt");
-    std::fs::write(
-        &srt_path,
-        "1\n00:00:01,000 --> 00:00:02,500\nHello Cast\n",
-    )
-    .unwrap();
+    std::fs::write(&srt_path, "1\n00:00:01,000 --> 00:00:02,500\nHello Cast\n").unwrap();
     let text_sub = Subtitle::insert(
         &f.db,
         CreateSubtitleInput {
@@ -657,9 +651,7 @@ async fn receiver_fetches_text_subtitles_with_scoped_cors_and_refuses_invalid_gr
         "/api/media/{}/subtitles/{}.vtt?castGrant={encoded_grant}",
         f.file_id, other_sub.id
     );
-    let (parts, _) = f
-        .send(get(&foreign_url).body(Body::empty()).unwrap())
-        .await;
+    let (parts, _) = f.send(get(&foreign_url).body(Body::empty()).unwrap()).await;
     assert_eq!(parts.status, StatusCode::NOT_FOUND);
 
     // Wrong peer, wrong file and missing grant get 401 without receiver CORS.
@@ -678,9 +670,7 @@ async fn receiver_fetches_text_subtitles_with_scoped_cors_and_refuses_invalid_gr
         "/api/media/{}/subtitles/{}.vtt?castGrant={encoded_grant}",
         f.other_file_id, other_sub.id
     );
-    let (parts, _) = f
-        .send(get(&wrong_file).body(Body::empty()).unwrap())
-        .await;
+    let (parts, _) = f.send(get(&wrong_file).body(Body::empty()).unwrap()).await;
     assert_eq!(parts.status, StatusCode::UNAUTHORIZED);
     assert_no_receiver_cors(&parts);
     f.stop().await;
@@ -839,9 +829,7 @@ async fn receiver_fetches_only_the_granted_files_cached_artwork_with_scoped_cors
         "/api/media/{}/cast/artwork?castGrant={encoded_grant}",
         f.other_file_id
     );
-    let (parts, _) = f
-        .send(get(&wrong_file).body(Body::empty()).unwrap())
-        .await;
+    let (parts, _) = f.send(get(&wrong_file).body(Body::empty()).unwrap()).await;
     assert_eq!(parts.status, StatusCode::UNAUTHORIZED);
     assert_no_receiver_cors(&parts);
     f.stop().await;
@@ -1012,4 +1000,372 @@ async fn create(schema: &crate::graphql::LibrarianSchema, entity: &str, input: V
     let data = response.data.into_json().unwrap();
     assert_eq!(data[&field]["success"], true, "{data}");
     data[&field][&node]["id"].as_str().unwrap().into()
+}
+
+#[tokio::test]
+async fn dlna_direct_stream_serves_head_range_dlna_headers_and_enforces_grants() {
+    let f = Fixture::new("DIRECT").await;
+    let url = format!(
+        "/api/media/{}/stream?castGrant={}",
+        f.file_id,
+        urlencoding::encode(&f.grant)
+    );
+
+    // HEAD with getcontentFeatures.dlna.org: 1 and transferMode.dlna.org: Streaming
+    let req = Request::builder()
+        .method(Method::HEAD)
+        .uri(&url)
+        .header("getcontentFeatures.dlna.org", "1")
+        .header("transferMode.dlna.org", "Streaming")
+        .body(Body::empty())
+        .unwrap();
+    let res = f.send(req, RECEIVER_IP).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers().get(header::CONTENT_LENGTH).unwrap(),
+        &MEDIA_LEN.to_string()
+    );
+    assert_eq!(res.headers().get(header::ACCEPT_RANGES).unwrap(), "bytes");
+    assert_eq!(
+        res.headers().get("transfermode.dlna.org").unwrap(),
+        "Streaming"
+    );
+    let features = res
+        .headers()
+        .get("contentfeatures.dlna.org")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(features.contains("DLNA.ORG_OP=01"), "{features}");
+    assert!(features.contains("DLNA.ORG_CI=0"), "{features}");
+    let body = to_bytes(res.into_body(), 1024).await.unwrap();
+    assert!(body.is_empty());
+
+    // HEAD with Range returns 206 + Content-Range + empty body
+    let req = Request::builder()
+        .method(Method::HEAD)
+        .uri(&url)
+        .header(header::RANGE, "bytes=0-1023")
+        .header("getcontentFeatures.dlna.org", "1")
+        .body(Body::empty())
+        .unwrap();
+    let res = f.send(req, RECEIVER_IP).await;
+    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(res.headers().get(header::CONTENT_LENGTH).unwrap(), "1024");
+    assert_eq!(
+        res.headers().get(header::CONTENT_RANGE).unwrap(),
+        &format!("bytes 0-1023/{MEDIA_LEN}")
+    );
+    assert!(to_bytes(res.into_body(), 1024).await.unwrap().is_empty());
+
+    // GET with Range serves exact slice and DLNA headers
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(&url)
+        .header(header::RANGE, "bytes=1024-2047")
+        .header("transferMode.dlna.org", "Background")
+        .body(Body::empty())
+        .unwrap();
+    let res = f.send(req, RECEIVER_IP).await;
+    assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        res.headers().get("transfermode.dlna.org").unwrap(),
+        "Background"
+    );
+    let slice = to_bytes(res.into_body(), 4096).await.unwrap();
+    assert_eq!(&slice[..], &f.media[1024..2048]);
+
+    // Invalid DLNA request headers are rejected cleanly.
+    let bad_features = Request::builder()
+        .method(Method::HEAD)
+        .uri(&url)
+        .header("getcontentFeatures.dlna.org", "0")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        f.send(bad_features, RECEIVER_IP).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let bad_mode = Request::builder()
+        .method(Method::HEAD)
+        .uri(&url)
+        .header("transferMode.dlna.org", "Interactive")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        f.send(bad_mode, RECEIVER_IP).await.status(),
+        StatusCode::NOT_ACCEPTABLE
+    );
+
+    // Wrong peer IP is refused on HEAD with 401 and no DLNA headers.
+    let wrong_peer = Request::builder()
+        .method(Method::HEAD)
+        .uri(&url)
+        .header("getcontentFeatures.dlna.org", "1")
+        .body(Body::empty())
+        .unwrap();
+    let res = f.send(wrong_peer, "192.168.1.99").await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    assert!(res.headers().get("contentfeatures.dlna.org").is_none());
+
+    f.services.stop_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn dlna_progressive_stream_enforces_grants_headers_streaming_and_slot_limits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let media: Vec<u8> = (0..MEDIA_LEN).map(|i| (i % 251) as u8).collect();
+    let movie = temp.path().join("movie.mkv");
+    std::fs::write(&movie, &media).unwrap();
+
+    // Synthetic executable standing in for ffmpeg: answers `-version` with 0,
+    // and emits deterministic synthetic MPEG-TS payload bytes (slow enough for
+    // one concurrent test when `-ss 1` is passed).
+    let fake_ffmpeg = temp.path().join("fake-ffmpeg.sh");
+    std::fs::write(
+        &fake_ffmpeg,
+        "#!/bin/sh\nif [ \"$1\" = \"-version\" ]; then echo 'ffmpeg synthetic'; exit 0; fi\nprintf 'G_SYNTHETIC_TS_STREAM_ARGS:%s\\n' \"$*\"\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"1.000\" ]; then sleep 2; fi\ndone\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_ffmpeg).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_ffmpeg, perms).unwrap();
+
+    let mut transcode_cfg = TranscodeServiceConfig {
+        cache_path: temp.path().join("cache"),
+        ffmpeg_path: fake_ffmpeg.display().to_string(),
+        ..Default::default()
+    };
+    transcode_cfg.idle_timeout_minutes = 5;
+    let services = ServicesManager::builder()
+        .add_service(DatabaseServiceConfig {
+            database_url: format!("sqlite://{}", temp.path().join("dlna.db").display()),
+            connect_timeout: std::time::Duration::from_secs(5),
+        })
+        .add_service(ObjectStorageServiceConfig {
+            backend: "local".into(),
+            local_path: temp.path().join("storage"),
+        })
+        .add_service(AuthConfig::for_tests())
+        .add_service(GraphqlServiceConfig { server_port: 0 })
+        .add_service(CastServiceConfig {
+            auto_discovery: false,
+            ..Default::default()
+        })
+        .add_service(transcode_cfg)
+        .add_api_routes("media", |_| crate::api::media::router())
+        .start()
+        .await
+        .unwrap();
+
+    let auth = services.get_auth().await.unwrap();
+    let login = auth
+        .register(RegisterInput {
+            email: "dlna-media@example.test".into(),
+            name: "DLNA Media".into(),
+            password: "dlna-media-fixture-password".into(),
+            invite_token: None,
+        })
+        .await
+        .unwrap();
+    let authority = auth
+        .authenticate_access_token(&login.tokens.access_token)
+        .await
+        .unwrap();
+    let schema = services
+        .get_graphql()
+        .await
+        .unwrap()
+        .schema()
+        .await
+        .unwrap();
+    let library_id = create(
+        &schema,
+        "Library",
+        json!({
+            "userId": authority.user_id, "name": "DLNA films", "path": temp.path().display().to_string(),
+            "libraryType": "movies", "autoScan": false, "autoOrganize": false,
+            "namingPattern": "", "scanIntervalMinutes": 60, "watchForChanges": false, "scanning": false
+        }),
+    )
+    .await;
+    let file_id = create(
+        &schema,
+        "MediaFile",
+        json!({
+            "libraryId": library_id, "path": movie.display().to_string(), "size": MEDIA_LEN,
+            "duration": 600, "container": "matroska,webm",
+            "videoCodec": "h264", "audioCodec": "aac", "contentType": "video",
+            "isHdr": false, "addedAt": chrono::Utc::now().to_rfc3339()
+        }),
+    )
+    .await;
+    let dlna_details = crate::services::cast::describe::DiscoveryDetails {
+        protocol: crate::services::cast::describe::PROTOCOL_DLNA.into(),
+        dlna: Some(crate::services::cast::describe::DlnaEndpoints {
+            av_transport: Some(crate::services::cast::describe::DlnaServiceEndpoint {
+                service_type: "urn:schemas-upnp-org:service:AVTransport:1".into(),
+                control_url: format!("http://{RECEIVER_IP}:9197/upnp/avt"),
+                scpd_url: None,
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+    .to_json();
+    let device_id = create(
+        &schema,
+        "CastDevice",
+        json!({
+            "name": "Synthetic DLNA TV", "address": RECEIVER_IP, "port": 9197,
+            "deviceType": "DLNA_RENDERER", "isFavorite": false, "isManual": false,
+            "enabled": true, "playbackSupported": true, "discoveryDetails": dlna_details
+        }),
+    )
+    .await;
+    let expires_at =
+        CastGrantClaims::expiry_for_duration(chrono::Utc::now().timestamp(), Some(600));
+    let session_id = create(
+        &schema,
+        "CastSession",
+        json!({
+            "userId": authority.user_id, "mediaFileId": file_id, "deviceId": device_id,
+            "streamUrl": format!("/api/media/{file_id}/dlna/stream"), "receiverAddress": RECEIVER_IP,
+            "grantExpiresAt": chrono::DateTime::from_timestamp(expires_at, 0).unwrap().to_rfc3339(),
+            "playbackDecision": "REMUX", "playerState": "STARTING", "currentPosition": 0.0,
+            "duration": 600.0, "volume": 0.5, "isMuted": false,
+            "startedAt": chrono::Utc::now().to_rfc3339()
+        }),
+    )
+    .await;
+    let claims = CastGrantClaims::new(
+        session_id,
+        file_id.clone(),
+        authority.user_id.clone(),
+        RECEIVER_IP.into(),
+        expires_at,
+        authority.session_id.to_string(),
+        authority.roles.clone(),
+        device_id,
+        9197,
+    );
+    let grant = services
+        .get_cast()
+        .await
+        .unwrap()
+        .mint_grant(&claims)
+        .unwrap();
+    let db = services.get_database().await.unwrap().pool().clone();
+    let app = build_app(
+        AppState {
+            db,
+            services: Arc::clone(&services),
+            config: Arc::new(test_config(temp.path())),
+        },
+        schema,
+    )
+    .await;
+    let send = |mut req: Request<Body>, ip: &str| {
+        let peer: SocketAddr = format!("{ip}:50000").parse().unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+        app.clone().oneshot(req)
+    };
+
+    let remux_url = format!(
+        "/api/media/{file_id}/dlna/stream?castGrant={}&castMode=remux",
+        urlencoding::encode(&grant)
+    );
+
+    // HEAD returns DLNA progressive headers without consuming a transcode slot.
+    let head_req = Request::builder()
+        .method(Method::HEAD)
+        .uri(&remux_url)
+        .header("getcontentFeatures.dlna.org", "1")
+        .body(Body::empty())
+        .unwrap();
+    let res = send(head_req, RECEIVER_IP).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers().get(header::CONTENT_TYPE).unwrap(),
+        "video/mp2t"
+    );
+    assert_eq!(res.headers().get(header::ACCEPT_RANGES).unwrap(), "none");
+    assert_eq!(
+        res.headers().get("timeseekrange.dlna.org").unwrap(),
+        "npt=0.000-600.000/600.000"
+    );
+    let cf = res
+        .headers()
+        .get("contentfeatures.dlna.org")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(cf.contains("DLNA.ORG_OP=10;DLNA.ORG_CI=1"), "{cf}");
+    assert_eq!(
+        services
+            .get_transcode()
+            .await
+            .unwrap()
+            .active_progressive_count(),
+        0
+    );
+
+    // Mismatched castMode (transcode when session is REMUX) is refused with 401.
+    let wrong_mode = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/api/media/{file_id}/dlna/stream?castGrant={}&castMode=transcode",
+            urlencoding::encode(&grant)
+        ))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        send(wrong_mode, RECEIVER_IP).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Out-of-range TimeSeekRange is refused with 416.
+    let past_end = Request::builder()
+        .method(Method::GET)
+        .uri(&remux_url)
+        .header("TimeSeekRange.dlna.org", "npt=650-")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        send(past_end, RECEIVER_IP).await.unwrap().status(),
+        StatusCode::RANGE_NOT_SATISFIABLE
+    );
+
+    // GET streams progressive output with TimeSeekRange.dlna.org -> `-ss 30.000`
+    let get_req = Request::builder()
+        .method(Method::GET)
+        .uri(&remux_url)
+        .header("TimeSeekRange.dlna.org", "npt=00:00:30-")
+        .body(Body::empty())
+        .unwrap();
+    let res = send(get_req, RECEIVER_IP).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers().get("timeseekrange.dlna.org").unwrap(),
+        "npt=30.000-600.000/600.000"
+    );
+    let body = to_bytes(res.into_body(), 16 * 1024).await.unwrap();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("-ss 30.000"), "{text}");
+    assert!(text.contains("-c copy -f mpegts pipe:1"), "{text}");
+
+    // Slot is released once the stream finishes.
+    assert_eq!(
+        services
+            .get_transcode()
+            .await
+            .unwrap()
+            .active_progressive_count(),
+        0
+    );
+
+    services.stop_all().await.unwrap();
 }

@@ -17,6 +17,7 @@ use super::connection::{
     CastConnectionPool, CastConnector, CastLink, CastLoadRequest, MediaCommand, PoolSettings,
     RustCastConnector,
 };
+use super::dlna::{self, DlnaClient, DlnaMediaItem};
 use super::error::{CastError, CastFailure};
 use super::media_origin::{
     self, MediaOrigin, MediaOriginConfig, MediaOriginError, select_media_origin,
@@ -68,6 +69,33 @@ pub struct DiscoveredCastDevice {
     /// What discovery learned, kept as `CastDevice.discoveryDetails` (JSON).
     #[serde(default)]
     pub details: Option<String>,
+}
+
+impl DiscoveredCastDevice {
+    /// Whether Librarian has verified playback capability for this discovered receiver.
+    pub fn supports_playback(&self) -> bool {
+        match self.device_type {
+            CastDeviceType::Chromecast | CastDeviceType::ChromecastAudio => true,
+            CastDeviceType::DlnaRenderer => self
+                .details
+                .as_deref()
+                .and_then(describe::DiscoveryDetails::from_json)
+                .and_then(|details| details.dlna)
+                .is_some_and(|dlna| dlna.supports_playback()),
+            CastDeviceType::Unknown => false,
+        }
+    }
+
+    /// Actionable discovery/probe problem recorded for this device, if any.
+    pub fn probe_error(&self) -> Option<String> {
+        let details = self
+            .details
+            .as_deref()
+            .and_then(describe::DiscoveryDetails::from_json)?;
+        details
+            .description_error
+            .or_else(|| details.dlna.and_then(|dlna| dlna.scope_error))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -190,6 +218,31 @@ impl Default for CastServiceConfig {
     }
 }
 
+/// Transport protocol backing a live managed session.
+#[derive(Clone, Debug)]
+pub(crate) enum CastSessionProtocol {
+    GoogleCast,
+    Dlna {
+        endpoints: describe::DlnaEndpoints,
+        /// Path portion of the delivered stream URL (for takeover detection).
+        stream_path: String,
+        /// Base stream URL without `startSeconds` (for progressive seek-by-reload).
+        base_stream_url: String,
+        /// DIDL-Lite template for progressive seek-by-reload.
+        media_item: DlnaMediaItem,
+        /// True when delivering progressive remux/transcode instead of direct file bytes.
+        is_progressive: bool,
+        /// Offset in seconds applied via `-ss` on progressive streams.
+        start_offset: f64,
+        /// Known duration fallback in seconds.
+        duration: Option<f64>,
+        /// Last known volume (0.0..=1.0).
+        last_volume: f64,
+        /// Last known mute state.
+        last_muted: bool,
+    },
+}
+
 /// Original server-issued authority and the receiver IDs returned by LOAD.
 /// This state is deliberately not reconstructed from a historical database row.
 #[derive(Clone)]
@@ -201,6 +254,7 @@ pub(crate) struct ManagedCastSession {
     /// Subtitle id to receiver track id, as offered in LOAD (#85).
     pub text_tracks: Vec<(String, u32)>,
     pub active_subtitle_id: Option<String>,
+    pub protocol: CastSessionProtocol,
 }
 
 /// Receiver-scoped admission retained through I/O and checkpoint commit.
@@ -236,6 +290,8 @@ pub struct CastService {
     /// One reusable connection per receiver (#84).
     pool: Arc<CastConnectionPool>,
     pool_sweeper: TokioMutex<Option<JoinHandle<()>>>,
+    /// Bounded SOAP client for UPnP/DLNA renderers (#86).
+    dlna: DlnaClient,
     #[cfg(test)]
     test_control_transport: RwLock<Option<Arc<TestControlTransport>>>,
     #[cfg(test)]
@@ -285,6 +341,7 @@ impl CastService {
                 PoolSettings::default(),
             )),
             pool_sweeper: TokioMutex::new(None),
+            dlna: DlnaClient::new().expect("DLNA outbound HTTP client should build"),
             #[cfg(test)]
             test_control_transport: RwLock::new(None),
             #[cfg(test)]
@@ -419,16 +476,28 @@ impl CastService {
                 }
             }
             for session in released {
-                match self
-                    .stop(
-                        &operation,
-                        &session.claims.receiver_address,
-                        session.claims.receiver_port,
-                        &session.transport_id,
-                        session.media_session_id,
-                    )
-                    .await
-                {
+                let outcome = match &session.protocol {
+                    CastSessionProtocol::GoogleCast => {
+                        self.stop(
+                            &operation,
+                            &session.claims.receiver_address,
+                            session.claims.receiver_port,
+                            &session.transport_id,
+                            session.media_session_id,
+                        )
+                        .await
+                    }
+                    CastSessionProtocol::Dlna { endpoints, .. } => {
+                        self.dlna_stop(
+                            &operation,
+                            &session.claims.receiver_address,
+                            session.claims.receiver_port,
+                            endpoints,
+                        )
+                        .await
+                    }
+                };
+                match outcome {
                     Ok(()) => stopped += 1,
                     Err(error) => {
                         first_error.get_or_insert(error);
@@ -458,8 +527,104 @@ impl CastService {
                 media_session_id,
                 text_tracks: Vec::new(),
                 active_subtitle_id: None,
+                protocol: CastSessionProtocol::GoogleCast,
             },
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn manage_dlna_session(
+        &self,
+        claims: CastGrantClaims,
+        transport_id: String,
+        receiver_session_id: String,
+        media_session_id: i32,
+        endpoints: describe::DlnaEndpoints,
+        stream_path: String,
+        base_stream_url: String,
+        media_item: DlnaMediaItem,
+        is_progressive: bool,
+        start_offset: f64,
+        duration: Option<f64>,
+        last_volume: f64,
+        last_muted: bool,
+    ) {
+        self.managed_sessions.write().insert(
+            claims.session_id.clone(),
+            ManagedCastSession {
+                claims,
+                transport_id,
+                receiver_session_id,
+                media_session_id,
+                text_tracks: Vec::new(),
+                active_subtitle_id: None,
+                protocol: CastSessionProtocol::Dlna {
+                    endpoints,
+                    stream_path,
+                    base_stream_url,
+                    media_item,
+                    is_progressive,
+                    start_offset,
+                    duration,
+                    last_volume,
+                    last_muted,
+                },
+            },
+        );
+    }
+
+    pub(crate) fn update_dlna_session_state(
+        &self,
+        session_id: &str,
+        start_offset: Option<f64>,
+        volume: Option<f64>,
+        muted: Option<bool>,
+    ) {
+        if let Some(session) = self.managed_sessions.write().get_mut(session_id)
+            && let CastSessionProtocol::Dlna {
+                start_offset: stored_offset,
+                last_volume,
+                last_muted,
+                ..
+            } = &mut session.protocol
+        {
+            if let Some(offset) = start_offset {
+                *stored_offset = offset;
+            }
+            if let Some(vol) = volume {
+                *last_volume = vol;
+            }
+            if let Some(is_muted) = muted {
+                *last_muted = is_muted;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dlna_client(&self) -> &DlnaClient {
+        &self.dlna
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn describe_dlna_for_test(
+        &self,
+        address: IpAddr,
+        port: u16,
+        location: &str,
+        server: Option<&str>,
+        usn: Option<&str>,
+    ) -> DiscoveredCastDevice {
+        describe_dlna_renderer(
+            SsdpAnswer {
+                address,
+                port,
+                location: Some(location.to_string()),
+                server: server.map(str::to_string),
+                usn: usn.map(str::to_string),
+            },
+            &self.dlna,
+        )
+        .await
     }
 
     /// Record the text tracks LOAD offered and the one switched on.
@@ -733,6 +898,183 @@ impl CastService {
         }
     }
 
+    /// Direct, progressive remux, progressive transcode, or unsupported for a
+    /// DLNA MediaRenderer using its verified UPnP services and `Sink` protocols (#87).
+    pub fn decide_dlna_playback(
+        endpoints: &describe::DlnaEndpoints,
+        model: Option<&str>,
+        path: &str,
+        stored_content_type: Option<&str>,
+        media: &CastMediaProfile<'_>,
+        transcode_incompatible: bool,
+        preferred_quality: Option<&str>,
+    ) -> CastPlaybackDecision {
+        if !endpoints.supports_playback() {
+            return CastPlaybackDecision::new(
+                CastPlaybackMode::Unsupported,
+                "DLNA renderer does not provide a verified AVTransport service",
+            );
+        }
+
+        let has_video = media.video_codec.is_some_and(|codec| {
+            !codec.trim().is_empty() && !crate::services::media_type::is_cover_art_codec(codec)
+        });
+        let has_audio = media
+            .audio_codec
+            .is_some_and(|codec| !codec.trim().is_empty());
+        let audio_only_media = !has_video && has_audio;
+
+        if dlna::sink_is_audio_only(&endpoints.sink_protocols) && has_video {
+            return CastPlaybackDecision::new(
+                CastPlaybackMode::Unsupported,
+                "audio-only DLNA renderer cannot play a video stream",
+            );
+        }
+
+        let target_progressive_mime = if audio_only_media {
+            "audio/mpeg"
+        } else {
+            "video/mp2t"
+        };
+        let may_have_video = !audio_only_media;
+        let limit = may_have_video
+            .then(|| Self::quality_limit(CastDeviceType::DlnaRenderer, model, preferred_quality))
+            .flatten();
+
+        let progressive_transcode = |reason: &'static str| {
+            if !dlna::sink_accepts_mime(&endpoints.sink_protocols, target_progressive_mime) {
+                CastPlaybackDecision::new(
+                    CastPlaybackMode::Unsupported,
+                    "DLNA renderer does not advertise a compatible stream format",
+                )
+            } else if transcode_incompatible {
+                CastPlaybackDecision {
+                    mode: CastPlaybackMode::Transcode,
+                    reason,
+                    limit,
+                }
+            } else {
+                CastPlaybackDecision::new(
+                    CastPlaybackMode::Unsupported,
+                    "DLNA compatibility requires transcoding, which is disabled",
+                )
+            }
+        };
+
+        if let Some(limit) = limit {
+            if media
+                .height
+                .is_some_and(|height| height > 0 && height.unsigned_abs() > limit.max_height)
+            {
+                return progressive_transcode(
+                    "source resolution exceeds the DLNA renderer or Cast quality limit",
+                );
+            }
+            if media.bitrate.is_some_and(|bitrate| {
+                bitrate > 0
+                    && u64::from(bitrate.unsigned_abs())
+                        > u64::from(limit.max_video_kbps).saturating_mul(1000)
+            }) {
+                return progressive_transcode(
+                    "source bitrate exceeds the DLNA renderer or Cast quality limit",
+                );
+            }
+        }
+
+        let direct_mime = Self::infer_content_type(
+            path,
+            stored_content_type,
+            media.container,
+            media.video_codec,
+            media.audio_codec,
+        );
+        let container = media.container.map(str::to_ascii_lowercase);
+        let video = media.video_codec.map(str::to_ascii_lowercase);
+        let audio = media.audio_codec.map(str::to_ascii_lowercase);
+        let analysis_known = container.is_some() && (has_video || has_audio);
+
+        let container_has = |expected: &str| {
+            container.as_deref().is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case(expected))
+            })
+        };
+
+        let video_dlna_direct = match video.as_deref() {
+            None => true,
+            Some(c) if crate::services::media_type::is_cover_art_codec(c) => true,
+            Some(c) if c.contains("h264") || c.contains("avc") || c.contains("mpeg2") => {
+                !media.is_hdr
+            }
+            Some(_) => false,
+        };
+        let audio_dlna_direct = match audio.as_deref() {
+            None => true,
+            Some(c) => {
+                if audio_only_media {
+                    ["mp3", "aac", "flac", "pcm", "wav", "alac"]
+                        .iter()
+                        .any(|codec| c.contains(codec))
+                } else {
+                    ["aac", "mp3", "ac3", "eac3"]
+                        .iter()
+                        .any(|codec| c.contains(codec))
+                }
+            }
+        };
+        let container_dlna_direct = if audio_only_media {
+            ["mp3", "flac", "wav", "mp4", "m4a", "mov", "aac"]
+                .iter()
+                .any(|c| container_has(c))
+        } else {
+            let standard_video = ["mp4", "mov", "m4a", "mpegts", "mpeg"]
+                .iter()
+                .any(|c| container_has(c));
+            let explicit_mkv = container_has("matroska")
+                && !endpoints.sink_protocols.is_empty()
+                && dlna::sink_accepts_mime(&endpoints.sink_protocols, "video/x-matroska");
+            standard_video || explicit_mkv
+        };
+        let sink_allows_direct = dlna::sink_accepts_mime(&endpoints.sink_protocols, &direct_mime);
+
+        if analysis_known
+            && container_dlna_direct
+            && video_dlna_direct
+            && audio_dlna_direct
+            && sink_allows_direct
+        {
+            return CastPlaybackDecision::new(
+                CastPlaybackMode::Direct,
+                "container and codecs match the DLNA renderer profile",
+            );
+        }
+
+        // Progressive remux: codecs already work in MPEG-TS (video) or MP3 (audio),
+        // only the container needs progressive repackaging.
+        let can_remux_video = !audio_only_media
+            && analysis_known
+            && video_dlna_direct
+            && audio_dlna_direct
+            && dlna::sink_accepts_mime(&endpoints.sink_protocols, "video/mp2t");
+        let can_remux_audio = audio_only_media
+            && analysis_known
+            && audio.as_deref().is_some_and(|c| c.contains("mp3"))
+            && dlna::sink_accepts_mime(&endpoints.sink_protocols, "audio/mpeg");
+        if can_remux_video || can_remux_audio {
+            return CastPlaybackDecision::new(
+                CastPlaybackMode::Remux,
+                "codecs are compatible; delivering progressive DLNA remux",
+            );
+        }
+
+        progressive_transcode(if analysis_known {
+            "source format requires progressive DLNA transcode"
+        } else {
+            "media analysis is incomplete; progressive DLNA transcode selected"
+        })
+    }
+
     pub async fn discover_now(&self) -> Result<Vec<DiscoveredCastDevice>> {
         let timeout_ms = self.runtime_settings.read().await.discovery_timeout_ms;
         let devices = match self.discover_once(timeout_ms).await {
@@ -838,6 +1180,7 @@ impl CastService {
         let mdns_daemon = Arc::clone(&self.mdns_daemon);
         let mdns_discovery_lock = Arc::clone(&self.mdns_discovery_lock);
         let discovery_status = Arc::clone(&self.discovery_status);
+        let dlna_client = self.dlna.clone();
         let manager = self.manager.clone();
         let discovery_retention_days = self.config.discovery_retention_days;
         *guard = Some(tokio::spawn(async move {
@@ -848,6 +1191,7 @@ impl CastService {
                 match CastService::discover_once_with(
                     Arc::clone(&mdns_daemon),
                     Arc::clone(&mdns_discovery_lock),
+                    dlna_client.clone(),
                     settings.discovery_timeout_ms.max(250),
                 )
                 .await
@@ -1222,6 +1566,376 @@ impl CastService {
         }
     }
 
+    /// Execute an async DLNA SOAP command under the same endpoint admission
+    /// guard, global command slot semaphore, per-device lock, and deadline.
+    async fn run_async_device_command<T, Fut, F>(
+        &self,
+        operation: &Arc<CastSessionOperation>,
+        address: &str,
+        port: u16,
+        command: F,
+    ) -> Result<T>
+    where
+        Fut: std::future::Future<Output = Result<T>> + Send,
+        F: FnOnce(IpAddr, u16) -> Fut,
+    {
+        let (address, port) = Self::validate_target(address, i32::from(port))?;
+        if operation.endpoint != SocketAddr::new(address, port) {
+            anyhow::bail!("Cast operation guard does not match the receiver endpoint");
+        }
+        let key = format!("{address}:{port}");
+        let device_lock = {
+            let locks = self.device_command_locks.read().await;
+            locks.get(&key).cloned()
+        };
+        let device_lock = match device_lock {
+            Some(lock) => lock,
+            None => {
+                let mut locks = self.device_command_locks.write().await;
+                Arc::clone(
+                    locks
+                        .entry(key)
+                        .or_insert_with(|| Arc::new(TokioMutex::new(()))),
+                )
+            }
+        };
+        let _permit = Arc::clone(&self.command_slots)
+            .acquire_owned()
+            .await
+            .context("Cast command executor is unavailable")?;
+        let _device_guard = device_lock.lock_owned().await;
+        match tokio::time::timeout(CAST_COMMAND_TIMEOUT, command(address, port)).await {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::Error::new(CastError::new(
+                CastFailure::Timeout,
+                format!(
+                    "DLNA command exceeded the {} second deadline",
+                    CAST_COMMAND_TIMEOUT.as_secs()
+                ),
+            ))),
+        }
+    }
+
+    /// Launch playback on a DLNA MediaRenderer: `SetAVTransportURI` -> `Play`,
+    /// followed by `Seek` when direct-playing from a non-zero start position.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dlna_launch(
+        &self,
+        operation: &Arc<CastSessionOperation>,
+        address: &str,
+        port: u16,
+        endpoints: &describe::DlnaEndpoints,
+        item: &DlnaMediaItem,
+        start_position: f64,
+        is_progressive: bool,
+    ) -> Result<CastLaunchResult> {
+        Self::validate_position(start_position)?;
+        let dlna = self.dlna.clone();
+        let endpoints = endpoints.clone();
+        let item = item.clone();
+        self.run_async_device_command(operation, address, port, move |ip, _| async move {
+            let scoped = dlna::validate_stored_endpoints(&endpoints, ip)
+                .map_err(anyhow::Error::new)?;
+            let av = scoped.av_transport.as_ref().ok_or_else(|| {
+                anyhow::Error::new(CastError::new(
+                    CastFailure::Rejected,
+                    "DLNA renderer does not advertise AVTransport",
+                ))
+            })?;
+            let didl = dlna::build_didl_lite(&item);
+            dlna.set_av_transport_uri(av, &item.stream_url, &didl)
+                .await
+                .map_err(anyhow::Error::new)?;
+            dlna.play_for_launch(av)
+                .await
+                .map_err(anyhow::Error::new)?;
+            // Direct streams seek via AVTransport::Seek; progressive streams already carry startSeconds.
+            if !is_progressive && start_position > 0.5 {
+                if let Err(error) = dlna.seek(av, start_position).await {
+                    warn!(
+                        failure = error.failure.code(),
+                        detail = error.detail(),
+                        "DLNA renderer did not accept initial Seek after Play; continuing from start"
+                    );
+                }
+            }
+            let duration = dlna
+                .get_position_info(av)
+                .await
+                .ok()
+                .and_then(|pos| pos.duration)
+                .or(item.duration_seconds);
+            Ok(CastLaunchResult {
+                duration,
+                receiver_transport_id: format!("dlna:{}", av.control_url),
+                receiver_session_id: format!("dlna-{}", uuid::Uuid::new_v4()),
+                media_session_id: 0,
+            })
+        })
+        .await
+    }
+
+    pub async fn dlna_play(
+        &self,
+        operation: &Arc<CastSessionOperation>,
+        address: &str,
+        port: u16,
+        endpoints: &describe::DlnaEndpoints,
+        expected_stream_path: &str,
+        start_offset: f64,
+        fallback_duration: Option<f64>,
+        fallback_volume: f64,
+        fallback_muted: bool,
+    ) -> Result<Option<CastRemoteStatus>> {
+        let dlna = self.dlna.clone();
+        let endpoints = endpoints.clone();
+        let expected_stream_path = expected_stream_path.to_string();
+        self.run_async_device_command(operation, address, port, move |ip, _| async move {
+            let scoped =
+                dlna::validate_stored_endpoints(&endpoints, ip).map_err(anyhow::Error::new)?;
+            let av = scoped.av_transport.as_ref().ok_or_else(|| {
+                anyhow::Error::new(CastError::new(
+                    CastFailure::Rejected,
+                    "DLNA renderer does not advertise AVTransport",
+                ))
+            })?;
+            dlna.play(av).await.map_err(anyhow::Error::new)?;
+            Ok(dlna
+                .status(
+                    &scoped,
+                    Some(&expected_stream_path),
+                    start_offset,
+                    fallback_duration,
+                    fallback_volume,
+                    fallback_muted,
+                )
+                .await
+                .ok())
+        })
+        .await
+    }
+
+    pub async fn dlna_pause(
+        &self,
+        operation: &Arc<CastSessionOperation>,
+        address: &str,
+        port: u16,
+        endpoints: &describe::DlnaEndpoints,
+        expected_stream_path: &str,
+        start_offset: f64,
+        fallback_duration: Option<f64>,
+        fallback_volume: f64,
+        fallback_muted: bool,
+    ) -> Result<Option<CastRemoteStatus>> {
+        let dlna = self.dlna.clone();
+        let endpoints = endpoints.clone();
+        let expected_stream_path = expected_stream_path.to_string();
+        self.run_async_device_command(operation, address, port, move |ip, _| async move {
+            let scoped =
+                dlna::validate_stored_endpoints(&endpoints, ip).map_err(anyhow::Error::new)?;
+            let av = scoped.av_transport.as_ref().ok_or_else(|| {
+                anyhow::Error::new(CastError::new(
+                    CastFailure::Rejected,
+                    "DLNA renderer does not advertise AVTransport",
+                ))
+            })?;
+            dlna.pause(av).await.map_err(anyhow::Error::new)?;
+            Ok(dlna
+                .status(
+                    &scoped,
+                    Some(&expected_stream_path),
+                    start_offset,
+                    fallback_duration,
+                    fallback_volume,
+                    fallback_muted,
+                )
+                .await
+                .ok())
+        })
+        .await
+    }
+
+    pub async fn dlna_stop(
+        &self,
+        operation: &Arc<CastSessionOperation>,
+        address: &str,
+        port: u16,
+        endpoints: &describe::DlnaEndpoints,
+    ) -> Result<()> {
+        let dlna = self.dlna.clone();
+        let endpoints = endpoints.clone();
+        self.run_async_device_command(operation, address, port, move |ip, _| async move {
+            let scoped =
+                dlna::validate_stored_endpoints(&endpoints, ip).map_err(anyhow::Error::new)?;
+            let av = scoped.av_transport.as_ref().ok_or_else(|| {
+                anyhow::Error::new(CastError::new(
+                    CastFailure::Rejected,
+                    "DLNA renderer does not advertise AVTransport",
+                ))
+            })?;
+            dlna.stop(av).await.map_err(anyhow::Error::new)
+        })
+        .await
+    }
+
+    /// Seek on a DLNA renderer. For progressive streams, if the renderer
+    /// refuses `AVTransport::Seek` (e.g., UPnP 710/701), fall back to reloading
+    /// the progressive stream at `startSeconds={position}` and return the new
+    /// start offset.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dlna_seek(
+        &self,
+        operation: &Arc<CastSessionOperation>,
+        address: &str,
+        port: u16,
+        endpoints: &describe::DlnaEndpoints,
+        expected_stream_path: &str,
+        base_stream_url: &str,
+        media_item: &DlnaMediaItem,
+        is_progressive: bool,
+        start_offset: f64,
+        fallback_duration: Option<f64>,
+        fallback_volume: f64,
+        fallback_muted: bool,
+        position: f64,
+    ) -> Result<(Option<CastRemoteStatus>, Option<f64>)> {
+        let position = Self::validate_position(position)?;
+        let dlna = self.dlna.clone();
+        let endpoints = endpoints.clone();
+        let expected_stream_path = expected_stream_path.to_string();
+        let base_stream_url = base_stream_url.to_string();
+        let mut media_item = media_item.clone();
+        self.run_async_device_command(operation, address, port, move |ip, _| async move {
+            let scoped =
+                dlna::validate_stored_endpoints(&endpoints, ip).map_err(anyhow::Error::new)?;
+            let av = scoped.av_transport.as_ref().ok_or_else(|| {
+                anyhow::Error::new(CastError::new(
+                    CastFailure::Rejected,
+                    "DLNA renderer does not advertise AVTransport",
+                ))
+            })?;
+            let mut new_offset = None;
+            let effective_offset = match dlna.seek(av, position).await {
+                Ok(()) => start_offset,
+                Err(error) if is_progressive && error.failure == CastFailure::Rejected => {
+                    let sep = if base_stream_url.contains('?') {
+                        '&'
+                    } else {
+                        '?'
+                    };
+                    let seek_secs = position.floor() as u64;
+                    let reloaded_url = format!("{base_stream_url}{sep}startSeconds={seek_secs}");
+                    media_item.stream_url = reloaded_url.clone();
+                    let didl = dlna::build_didl_lite(&media_item);
+                    dlna.set_av_transport_uri(av, &reloaded_url, &didl)
+                        .await
+                        .map_err(anyhow::Error::new)?;
+                    dlna.play(av).await.map_err(anyhow::Error::new)?;
+                    new_offset = Some(position);
+                    position
+                }
+                Err(error) => return Err(anyhow::Error::new(error)),
+            };
+            let status = dlna
+                .status(
+                    &scoped,
+                    Some(&expected_stream_path),
+                    effective_offset,
+                    fallback_duration,
+                    fallback_volume,
+                    fallback_muted,
+                )
+                .await
+                .ok();
+            Ok((status, new_offset))
+        })
+        .await
+    }
+
+    pub async fn dlna_set_volume(
+        &self,
+        operation: &Arc<CastSessionOperation>,
+        address: &str,
+        port: u16,
+        endpoints: &describe::DlnaEndpoints,
+        volume: f32,
+    ) -> Result<()> {
+        let volume = Self::validate_volume(f64::from(volume))?;
+        let dlna = self.dlna.clone();
+        let endpoints = endpoints.clone();
+        self.run_async_device_command(operation, address, port, move |ip, _| async move {
+            let scoped =
+                dlna::validate_stored_endpoints(&endpoints, ip).map_err(anyhow::Error::new)?;
+            let rc = scoped.rendering_control.as_ref().ok_or_else(|| {
+                anyhow::Error::new(CastError::new(
+                    CastFailure::Rejected,
+                    "DLNA renderer does not advertise RenderingControl for volume",
+                ))
+            })?;
+            dlna.set_volume(rc, volume)
+                .await
+                .map_err(anyhow::Error::new)
+        })
+        .await
+    }
+
+    pub async fn dlna_set_muted(
+        &self,
+        operation: &Arc<CastSessionOperation>,
+        address: &str,
+        port: u16,
+        endpoints: &describe::DlnaEndpoints,
+        muted: bool,
+    ) -> Result<()> {
+        let dlna = self.dlna.clone();
+        let endpoints = endpoints.clone();
+        self.run_async_device_command(operation, address, port, move |ip, _| async move {
+            let scoped =
+                dlna::validate_stored_endpoints(&endpoints, ip).map_err(anyhow::Error::new)?;
+            let rc = scoped.rendering_control.as_ref().ok_or_else(|| {
+                anyhow::Error::new(CastError::new(
+                    CastFailure::Rejected,
+                    "DLNA renderer does not advertise RenderingControl for mute",
+                ))
+            })?;
+            dlna.set_mute(rc, muted).await.map_err(anyhow::Error::new)
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dlna_status(
+        &self,
+        operation: &Arc<CastSessionOperation>,
+        address: &str,
+        port: u16,
+        endpoints: &describe::DlnaEndpoints,
+        expected_stream_path: &str,
+        start_offset: f64,
+        fallback_duration: Option<f64>,
+        fallback_volume: f64,
+        fallback_muted: bool,
+    ) -> Result<CastRemoteStatus> {
+        let dlna = self.dlna.clone();
+        let endpoints = endpoints.clone();
+        let expected_stream_path = expected_stream_path.to_string();
+        self.run_async_device_command(operation, address, port, move |ip, _| async move {
+            let scoped =
+                dlna::validate_stored_endpoints(&endpoints, ip).map_err(anyhow::Error::new)?;
+            dlna.status(
+                &scoped,
+                Some(&expected_stream_path),
+                start_offset,
+                fallback_duration,
+                fallback_volume,
+                fallback_muted,
+            )
+            .await
+            .map_err(anyhow::Error::new)
+        })
+        .await
+    }
+
     /// Ping idle receiver connections and close those unused for a while
     /// (#84). Runs on the blocking pool: a ping is socket I/O.
     async fn start_pool_sweeper(&self) {
@@ -1254,6 +1968,7 @@ impl CastService {
         Self::discover_once_with(
             Arc::clone(&self.mdns_daemon),
             Arc::clone(&self.mdns_discovery_lock),
+            self.dlna.clone(),
             timeout_ms,
         )
         .await
@@ -1262,13 +1977,14 @@ impl CastService {
     async fn discover_once_with(
         mdns_daemon: Arc<TokioRwLock<Option<ServiceDaemon>>>,
         mdns_discovery_lock: Arc<TokioMutex<()>>,
+        dlna_client: DlnaClient,
         timeout_ms: u64,
     ) -> Result<Vec<DiscoveredCastDevice>> {
         let mut out = Vec::new();
         let mdns =
             Self::discover_chromecast_mdns(mdns_daemon, mdns_discovery_lock, timeout_ms).await?;
         out.extend(mdns);
-        let dlna = Self::discover_dlna_ssdp(timeout_ms).await?;
+        let dlna = Self::discover_dlna_ssdp(dlna_client, timeout_ms).await?;
         out.extend(dlna);
         Ok(out)
     }
@@ -1362,7 +2078,7 @@ impl CastService {
                             v4.into_iter().take(1).collect()
                         };
                         let details = describe::DiscoveryDetails {
-                            protocol: describe::PROTOCOL_GOOGLE_CAST,
+                            protocol: describe::PROTOCOL_GOOGLE_CAST.to_string(),
                             reported_name,
                             service_name: Some(info.get_fullname().to_string()),
                             hostname: Some(info.get_hostname().to_string()),
@@ -1460,7 +2176,10 @@ impl CastService {
         }
     }
 
-    async fn discover_dlna_ssdp(timeout_ms: u64) -> Result<Vec<DiscoveredCastDevice>> {
+    async fn discover_dlna_ssdp(
+        dlna_client: DlnaClient,
+        timeout_ms: u64,
+    ) -> Result<Vec<DiscoveredCastDevice>> {
         let answers = tokio::task::spawn_blocking(move || -> Result<Vec<SsdpAnswer>> {
             let mut answers: Vec<SsdpAnswer> = Vec::new();
             let sockets = ssdp_sockets()?;
@@ -1541,7 +2260,7 @@ impl CastService {
 
         let mut devices = Vec::with_capacity(answers.len());
         for answer in answers {
-            devices.push(describe_dlna_renderer(answer).await);
+            devices.push(describe_dlna_renderer(answer, &dlna_client).await);
         }
         Ok(devices)
     }
@@ -1748,11 +2467,16 @@ const UPNP_DESCRIPTION_MAX_BYTES: usize = 256 * 1024;
 
 /// Reads the UPnP description an SSDP reply points to (on the replying device
 /// only, see `validated_ssdp_location_endpoint`) for the renderer's real name,
-/// maker and model. A renderer whose description cannot be read is still listed,
-/// named by its address, with the reason in its details.
-async fn describe_dlna_renderer(answer: SsdpAnswer) -> DiscoveredCastDevice {
+/// maker, model, and scoped UPnP service endpoints (`AVTransport`,
+/// `RenderingControl`, `ConnectionManager`). A renderer whose description
+/// cannot be read is still listed, named by its address, with the reason in
+/// its details.
+async fn describe_dlna_renderer(
+    answer: SsdpAnswer,
+    dlna_client: &DlnaClient,
+) -> DiscoveredCastDevice {
     let mut details = describe::DiscoveryDetails {
-        protocol: describe::PROTOCOL_DLNA,
+        protocol: describe::PROTOCOL_DLNA.to_string(),
         description_url: answer.location.clone(),
         server: answer.server.clone(),
         usn: answer.usn.clone(),
@@ -1760,8 +2484,27 @@ async fn describe_dlna_renderer(answer: SsdpAnswer) -> DiscoveredCastDevice {
         ..Default::default()
     };
     let description = match answer.location.as_deref() {
-        Some(location) => match fetch_upnp_description(location).await {
-            Ok(description) => Some(description),
+        Some(location) => match fetch_upnp_description(dlna_client, location).await {
+            Ok(description) => {
+                let mut endpoints =
+                    dlna::resolve_dlna_endpoints(answer.address, location, &description);
+                if endpoints.scope_error.is_none()
+                    && let Some(cm) = endpoints.connection_manager.as_ref()
+                {
+                    match dlna_client.get_protocol_info(cm).await {
+                        Ok(sinks) => endpoints.sink_protocols = sinks,
+                        Err(error) => {
+                            debug!(
+                                failure = error.failure.code(),
+                                detail = error.detail(),
+                                "Optional DLNA ConnectionManager::GetProtocolInfo probe did not succeed"
+                            );
+                        }
+                    }
+                }
+                details.dlna = Some(endpoints);
+                Some(description)
+            }
             Err(error) => {
                 debug!(location, error = %error, "Could not read a DLNA renderer's description");
                 details.description_error = Some(error.to_string());
@@ -1796,36 +2539,18 @@ async fn describe_dlna_renderer(answer: SsdpAnswer) -> DiscoveredCastDevice {
     }
 }
 
-async fn fetch_upnp_description(location: &str) -> Result<describe::UpnpDescription> {
-    // The policy factory's LAN profile (no redirects, short connect deadline),
-    // with the description's own tighter overall deadline on top.
-    let client = crate::services::http_client::outbound_client_builder(
-        crate::services::http_client::OutboundHttpProfile::LocalService,
-    )
-    .timeout(UPNP_DESCRIPTION_TIMEOUT)
-    .redirect(reqwest::redirect::Policy::none())
-    .build()
-    .context("Could not build the HTTP client")?;
-    let mut response = client
-        .get(location)
-        .send()
-        .await
-        .context("The description did not answer")?
-        .error_for_status()
-        .context("The description answered with an error")?;
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .context("The description stopped part way")?
-    {
-        body.extend_from_slice(&chunk);
-        if body.len() > UPNP_DESCRIPTION_MAX_BYTES {
-            anyhow::bail!("The description is larger than 256 KB");
-        }
-    }
-    describe::parse_upnp_description(&String::from_utf8_lossy(&body))
-        .context("The description is not valid XML")
+async fn fetch_upnp_description(
+    dlna_client: &DlnaClient,
+    location: &str,
+) -> Result<describe::UpnpDescription> {
+    let xml = dlna_client
+        .fetch_description_xml(
+            location,
+            UPNP_DESCRIPTION_TIMEOUT,
+            UPNP_DESCRIPTION_MAX_BYTES,
+        )
+        .await?;
+    describe::parse_upnp_description(&xml).context("The description is not valid XML")
 }
 
 fn extract_ssdp_header(response: &str, header: &str) -> Option<String> {
@@ -2364,6 +3089,115 @@ mod tests {
             Some("original"),
         );
         assert_eq!(decision.mode, CastPlaybackMode::Unsupported);
+    }
+
+    #[test]
+    fn dlna_playback_decision_covers_direct_progressive_remux_transcode_and_capabilities() {
+        let mut endpoints = describe::DlnaEndpoints {
+            av_transport: Some(describe::DlnaServiceEndpoint {
+                service_type: "urn:schemas-upnp-org:service:AVTransport:1".into(),
+                control_url: "http://192.168.1.50:9197/avt".into(),
+                scpd_url: None,
+            }),
+            sink_protocols: vec![
+                "http-get:*:video/mp4:*".into(),
+                "http-get:*:video/mp2t:*".into(),
+                "http-get:*:audio/mpeg:*".into(),
+            ],
+            ..Default::default()
+        };
+
+        // Direct play for H.264/AAC MP4.
+        let direct = CastService::decide_dlna_playback(
+            &endpoints,
+            Some("Samsung TV"),
+            "movie.mp4",
+            Some("video"),
+            &h264(1080, Some(8_000_000)),
+            true,
+            Some("original"),
+        );
+        assert_eq!(direct.mode, CastPlaybackMode::Direct);
+
+        // MKV with H.264/AAC falls back to progressive MPEG-TS remux when sink lacks Matroska.
+        let remux = CastService::decide_dlna_playback(
+            &endpoints,
+            Some("Samsung TV"),
+            "movie.mkv",
+            Some("video"),
+            &CastMediaProfile {
+                container: Some("matroska,webm"),
+                ..h264(1080, Some(8_000_000))
+            },
+            false,
+            Some("original"),
+        );
+        assert_eq!(remux.mode, CastPlaybackMode::Remux);
+
+        // HEVC requires progressive transcode (and obeys preferred quality limit).
+        let transcode = CastService::decide_dlna_playback(
+            &endpoints,
+            Some("Samsung TV"),
+            "movie.mkv",
+            Some("video"),
+            &uhd_hevc(2160, Some(25_000_000)),
+            true,
+            Some("720p"),
+        );
+        assert_eq!(transcode.mode, CastPlaybackMode::Transcode);
+        assert_eq!(
+            transcode.limit,
+            Some(OutputLimit {
+                max_height: 720,
+                max_video_kbps: 6_000,
+            })
+        );
+
+        // Disabled transcoding refuses incompatible codecs.
+        let refused = CastService::decide_dlna_playback(
+            &endpoints,
+            Some("Samsung TV"),
+            "movie.mkv",
+            Some("video"),
+            &uhd_hevc(1080, None),
+            false,
+            Some("original"),
+        );
+        assert_eq!(refused.mode, CastPlaybackMode::Unsupported);
+
+        // Audio-only DLNA renderer refuses video.
+        endpoints.sink_protocols = vec![
+            "http-get:*:audio/mpeg:*".into(),
+            "http-get:*:audio/flac:*".into(),
+        ];
+        let audio_only_video = CastService::decide_dlna_playback(
+            &endpoints,
+            Some("Sonos"),
+            "movie.mp4",
+            Some("video"),
+            &h264(1080, None),
+            true,
+            Some("original"),
+        );
+        assert_eq!(audio_only_video.mode, CastPlaybackMode::Unsupported);
+        assert!(audio_only_video.reason.contains("audio-only"));
+
+        // Missing AVTransport refuses playback.
+        endpoints.av_transport = None;
+        let no_avt = CastService::decide_dlna_playback(
+            &endpoints,
+            Some("Speaker"),
+            "track.mp3",
+            Some("audio"),
+            &CastMediaProfile {
+                container: Some("mp3"),
+                audio_codec: Some("mp3"),
+                ..CastMediaProfile::default()
+            },
+            true,
+            None,
+        );
+        assert_eq!(no_avt.mode, CastPlaybackMode::Unsupported);
     }
 
     #[test]

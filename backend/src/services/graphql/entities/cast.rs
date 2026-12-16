@@ -14,7 +14,12 @@ use crate::graphql::entities::{
     UpdateCastSessionInput, UpdatePlaybackProgressInput, User,
 };
 use crate::services::ServicesManager;
+use crate::services::cast::describe::{DiscoveryDetails, DlnaEndpoints};
+use crate::services::cast::dlna::{
+    self, DlnaMediaItem, dlna_protocol_info, validate_stored_endpoints,
+};
 use crate::services::cast::error::{CastFailure, cast_failure};
+use crate::services::cast::service::CastSessionProtocol;
 use crate::services::cast::{
     CastDeviceType, CastGrantClaims, CastLoadRequest, CastMediaProfile, CastPlaybackMode,
     CastTextTrack,
@@ -232,22 +237,84 @@ impl CastMutations {
             });
         }
         let device_type = parse_device_type(&device.device_type);
+        let is_dlna = device_type == CastDeviceType::DlnaRenderer;
         if !matches!(
             device_type,
-            CastDeviceType::Chromecast | CastDeviceType::ChromecastAudio
-        ) || device.playback_supported == Some(false)
+            CastDeviceType::Chromecast
+                | CastDeviceType::ChromecastAudio
+                | CastDeviceType::DlnaRenderer
+        ) || device.playback_supported != Some(true)
         {
             return Ok(CastSessionOperationResult {
                 success: false,
                 session: None,
-                error: Some(
-                    "Playback is not supported for this discovered receiver type".to_string(),
-                ),
+                error: Some(if is_dlna {
+                    "This DLNA renderer has not advertised a compatible AVTransport service. Run discovery again to inspect it."
+                        .to_string()
+                } else {
+                    "Playback is not supported for this discovered receiver type".to_string()
+                }),
             });
         }
         let (receiver_address, receiver_port) =
             crate::services::cast::CastService::validate_target(&device.address, device.port)
                 .map_err(|error| async_graphql::Error::new(error.to_string()))?;
+        let dlna_endpoints: Option<DlnaEndpoints> = if is_dlna {
+            let parsed = device
+                .discovery_details
+                .as_deref()
+                .and_then(DiscoveryDetails::from_json)
+                .and_then(|details| details.dlna);
+            let Some(raw_endpoints) = parsed else {
+                return Ok(CastSessionOperationResult {
+                    success: false,
+                    session: None,
+                    error: Some(
+                        "This DLNA renderer's UPnP service endpoints have not been resolved yet. Run discovery again."
+                            .to_string(),
+                    ),
+                });
+            };
+            match validate_stored_endpoints(&raw_endpoints, receiver_address) {
+                Ok(valid) if valid.supports_playback() => Some(valid),
+                Ok(_) => {
+                    return Ok(CastSessionOperationResult {
+                        success: false,
+                        session: None,
+                        error: Some(
+                            "This DLNA renderer does not advertise an AVTransport service."
+                                .to_string(),
+                        ),
+                    });
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        cast_device_id = %input.device_id,
+                        detail = error.detail(),
+                        "DLNA endpoints failed renderer scope validation"
+                    );
+                    return Ok(CastSessionOperationResult {
+                        success: false,
+                        session: None,
+                        error: Some(
+                            "This DLNA renderer's service endpoints are outside its own address and cannot be used."
+                                .to_string(),
+                        ),
+                    });
+                }
+            }
+        } else {
+            None
+        };
+        if is_dlna && input.subtitle_id.is_some() {
+            return Ok(CastSessionOperationResult {
+                success: false,
+                session: None,
+                error: Some(
+                    "Live subtitle track selection is not supported on DLNA renderers.".to_string(),
+                ),
+            });
+        }
         // The receiver fetches from the address that reaches it (Q157). An
         // address it cannot reach is explained now rather than after a LOAD
         // the receiver can only answer with a blank screen.
@@ -279,20 +346,33 @@ impl CastMutations {
         .map_err(|error| async_graphql::Error::new(error.to_string()))?;
 
         let settings = query_cast_playback_settings(manager, &auth_user).await?;
-        let decision = crate::services::cast::CastService::decide_playback(
-            device_type,
-            device.model.as_deref(),
-            &CastMediaProfile {
-                container: media_file.container.as_deref(),
-                video_codec: media_file.video_codec.as_deref(),
-                audio_codec: media_file.audio_codec.as_deref(),
-                height: media_file.height,
-                bitrate: media_file.bitrate,
-                is_hdr: media_file.is_hdr,
-            },
-            settings.transcode_incompatible,
-            settings.preferred_quality.as_deref(),
-        );
+        let media_profile = CastMediaProfile {
+            container: media_file.container.as_deref(),
+            video_codec: media_file.video_codec.as_deref(),
+            audio_codec: media_file.audio_codec.as_deref(),
+            height: media_file.height,
+            bitrate: media_file.bitrate,
+            is_hdr: media_file.is_hdr,
+        };
+        let decision = if let Some(endpoints) = dlna_endpoints.as_ref() {
+            crate::services::cast::CastService::decide_dlna_playback(
+                endpoints,
+                device.model.as_deref(),
+                &media_file.path,
+                media_file.content_type.as_deref(),
+                &media_profile,
+                settings.transcode_incompatible,
+                settings.preferred_quality.as_deref(),
+            )
+        } else {
+            crate::services::cast::CastService::decide_playback(
+                device_type,
+                device.model.as_deref(),
+                &media_profile,
+                settings.transcode_incompatible,
+                settings.preferred_quality.as_deref(),
+            )
+        };
         if decision.mode == CastPlaybackMode::Unsupported {
             return Ok(CastSessionOperationResult {
                 success: false,
@@ -300,8 +380,14 @@ impl CastMutations {
                 error: Some(decision.reason.to_string()),
             });
         }
-        let (stream_path, content_type) = match decision.mode {
-            CastPlaybackMode::Direct => (
+        let audio_only_media = !media_file.video_codec.as_deref().is_some_and(|codec| {
+            !codec.trim().is_empty() && !crate::services::media_type::is_cover_art_codec(codec)
+        }) && media_file
+            .audio_codec
+            .as_deref()
+            .is_some_and(|codec| !codec.trim().is_empty());
+        let (stream_path, content_type) = match (is_dlna, decision.mode) {
+            (_, CastPlaybackMode::Direct) => (
                 format!("/api/media/{}/stream", input.media_file_id),
                 crate::services::cast::CastService::infer_content_type(
                     &media_file.path,
@@ -311,11 +397,19 @@ impl CastMutations {
                     media_file.audio_codec.as_deref(),
                 ),
             ),
-            CastPlaybackMode::Remux | CastPlaybackMode::Transcode => (
+            (true, CastPlaybackMode::Remux | CastPlaybackMode::Transcode) => (
+                format!("/api/media/{}/dlna/stream", input.media_file_id),
+                if audio_only_media {
+                    "audio/mpeg".to_string()
+                } else {
+                    "video/mp2t".to_string()
+                },
+            ),
+            (false, CastPlaybackMode::Remux | CastPlaybackMode::Transcode) => (
                 format!("/api/media/{}/hls/playlist.m3u8", input.media_file_id),
                 "application/vnd.apple.mpegurl".to_string(),
             ),
-            CastPlaybackMode::Unsupported => {
+            (_, CastPlaybackMode::Unsupported) => {
                 return Err(async_graphql::Error::new(
                     "Unsupported Cast playback decision",
                 ));
@@ -342,14 +436,19 @@ impl CastMutations {
             })
             .ok()
             .flatten();
-        let subtitles = load::cast_subtitles(manager, &input.media_file_id)
-            .await
-            .inspect_err(|error| {
-                tracing::warn!(media_file_id = %input.media_file_id, error = %error,
-                    "Could not read the subtitles to offer the receiver");
-            })
-            .unwrap_or_default();
-        if let Some(subtitle_id) = input.subtitle_id.as_deref()
+        let subtitles = if is_dlna {
+            Vec::new()
+        } else {
+            load::cast_subtitles(manager, &input.media_file_id)
+                .await
+                .inspect_err(|error| {
+                    tracing::warn!(media_file_id = %input.media_file_id, error = %error,
+                        "Could not read the subtitles to offer the receiver");
+                })
+                .unwrap_or_default()
+        };
+        if !is_dlna
+            && let Some(subtitle_id) = input.subtitle_id.as_deref()
             && !subtitles
                 .iter()
                 .any(|subtitle| subtitle.subtitle_id == subtitle_id)
@@ -476,29 +575,85 @@ impl CastMutations {
             };
             load::with_images(title.metadata, images)
         });
-        let request = CastLoadRequest {
-            stream_url,
-            content_type,
-            start_position,
-            // Unknown or zero lengths are left to the receiver to discover.
-            duration: media_file
-                .duration
-                .filter(|duration| *duration > 0)
-                .map(f64::from),
-            metadata,
-            text_tracks,
-            active_text_track,
+        let known_duration = media_file
+            .duration
+            .filter(|duration| *duration > 0)
+            .map(f64::from);
+        let is_progressive_dlna = is_dlna
+            && matches!(
+                decision.mode,
+                CastPlaybackMode::Remux | CastPlaybackMode::Transcode
+            );
+        let base_stream_url = stream_url.clone();
+        if is_progressive_dlna && start_position > 0.5 {
+            stream_url.push_str(&format!("&startSeconds={}", start_position.floor() as u64));
+        }
+
+        let dlna_item = if is_dlna {
+            let protocol_info = dlna_protocol_info(
+                &content_type,
+                is_progressive_dlna,
+                !is_progressive_dlna,
+                is_progressive_dlna && known_duration.is_some(),
+            );
+            let fallback_title = media_file
+                .path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(&media_file.path)
+                .to_string();
+            Some(DlnaMediaItem {
+                item_id: input.media_file_id.clone(),
+                stream_url: stream_url.clone(),
+                content_type: content_type.clone(),
+                protocol_info,
+                duration_seconds: known_duration,
+                size_bytes: if is_progressive_dlna {
+                    None
+                } else {
+                    media_file.size.and_then(|size| u64::try_from(size).ok())
+                },
+                resolution: media_file.width.zip(media_file.height),
+                metadata: metadata.clone(),
+                fallback_title,
+            })
+        } else {
+            None
         };
 
-        let launch = match cast
-            .cast_media(
-                &operation,
-                &receiver_address.to_string(),
-                receiver_port,
-                request,
-            )
-            .await
-        {
+        let launch_result =
+            if let (Some(endpoints), Some(item)) = (dlna_endpoints.as_ref(), dlna_item.as_ref()) {
+                cast.dlna_launch(
+                    &operation,
+                    &receiver_address.to_string(),
+                    receiver_port,
+                    endpoints,
+                    item,
+                    start_position,
+                    is_progressive_dlna,
+                )
+                .await
+            } else {
+                let request = CastLoadRequest {
+                    stream_url,
+                    content_type,
+                    start_position,
+                    // Unknown or zero lengths are left to the receiver to discover.
+                    duration: known_duration,
+                    metadata,
+                    text_tracks,
+                    active_text_track,
+                };
+                cast.cast_media(
+                    &operation,
+                    &receiver_address.to_string(),
+                    receiver_port,
+                    request,
+                )
+                .await
+            };
+
+        let launch = match launch_result {
             Ok(launch) => launch,
             Err(error) => {
                 let correlation_id = uuid::Uuid::new_v4().to_string();
@@ -535,26 +690,56 @@ impl CastMutations {
             }
         };
 
-        let default_error = match cast
-            .set_volume(
-                &operation,
-                &receiver_address.to_string(),
-                receiver_port,
-                default_volume as f32,
-            )
-            .await
-        {
-            Ok(()) if default_muted => cast
-                .set_muted(
+        let default_error = if let Some(endpoints) = dlna_endpoints.as_ref() {
+            if endpoints.supports_volume() {
+                match cast
+                    .dlna_set_volume(
+                        &operation,
+                        &receiver_address.to_string(),
+                        receiver_port,
+                        endpoints,
+                        default_volume as f32,
+                    )
+                    .await
+                {
+                    Ok(()) if default_muted => cast
+                        .dlna_set_muted(
+                            &operation,
+                            &receiver_address.to_string(),
+                            receiver_port,
+                            endpoints,
+                            true,
+                        )
+                        .await
+                        .err(),
+                    Ok(()) => None,
+                    Err(error) => Some(error),
+                }
+            } else {
+                None
+            }
+        } else {
+            match cast
+                .set_volume(
                     &operation,
                     &receiver_address.to_string(),
                     receiver_port,
-                    true,
+                    default_volume as f32,
                 )
                 .await
-                .err(),
-            Ok(()) => None,
-            Err(error) => Some(error),
+            {
+                Ok(()) if default_muted => cast
+                    .set_muted(
+                        &operation,
+                        &receiver_address.to_string(),
+                        receiver_port,
+                        true,
+                    )
+                    .await
+                    .err(),
+                Ok(()) => None,
+                Err(error) => Some(error),
+            }
         };
         if default_error.is_some() {
             tracing::warn!(
@@ -565,6 +750,7 @@ impl CastMutations {
         let monitor_transport_id = launch.receiver_transport_id.clone();
         let monitor_receiver_session_id = launch.receiver_session_id.clone();
         let monitor_media_session_id = launch.media_session_id;
+        let resolved_duration = launch.duration.or(known_duration);
         let session = update_cast_session(
             manager,
             &session.id,
@@ -582,13 +768,35 @@ impl CastMutations {
             },
         )
         .await?;
-        cast.manage_session(
-            claims.clone(),
-            monitor_transport_id.clone(),
-            monitor_receiver_session_id,
-            monitor_media_session_id,
-        );
-        cast.set_session_text_tracks(&session.id, track_ids, input.subtitle_id.clone());
+        if let (Some(endpoints), Some(item)) = (dlna_endpoints, dlna_item) {
+            cast.manage_dlna_session(
+                claims.clone(),
+                monitor_transport_id.clone(),
+                monitor_receiver_session_id,
+                monitor_media_session_id,
+                endpoints,
+                session.stream_url.clone(),
+                base_stream_url,
+                item,
+                is_progressive_dlna,
+                if is_progressive_dlna && start_position > 0.5 {
+                    start_position
+                } else {
+                    0.0
+                },
+                resolved_duration,
+                default_volume,
+                default_muted,
+            );
+        } else {
+            cast.manage_session(
+                claims.clone(),
+                monitor_transport_id.clone(),
+                monitor_receiver_session_id,
+                monitor_media_session_id,
+            );
+            cast.set_session_text_tracks(&session.id, track_ids, input.subtitle_id.clone());
+        }
         let monitor_cast = Arc::clone(&cast);
         let monitor_manager = Arc::clone(manager);
         let monitor_session_id = session.id.clone();
@@ -718,6 +926,8 @@ struct DeviceNode {
     last_seen_at: Option<String>,
     #[serde(rename = "NameIsCustom", default)]
     name_is_custom: Option<bool>,
+    #[serde(rename = "DiscoveryDetails", default)]
+    discovery_details: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -766,6 +976,8 @@ struct SettingNode {
 struct MediaFileNode {
     #[serde(rename = "Path")]
     path: String,
+    #[serde(rename = "Size", default)]
+    size: Option<i64>,
     #[serde(rename = "Duration")]
     duration: Option<i32>,
     #[serde(rename = "ContentType")]
@@ -778,6 +990,8 @@ struct MediaFileNode {
     video_codec: Option<String>,
     #[serde(rename = "AudioCodec")]
     audio_codec: Option<String>,
+    #[serde(rename = "Width", default)]
+    width: Option<i32>,
     #[serde(rename = "Height")]
     height: Option<i32>,
     #[serde(rename = "Bitrate", default)]
@@ -940,105 +1154,219 @@ async fn control_cast_session(
         is_muted: session.is_muted,
     };
     let mut subtitle_change = None;
-    let result: anyhow::Result<Option<crate::services::cast::CastRemoteStatus>> = match command {
-        SessionCommand::Stop => {
-            status.player_state = "IDLE".into();
-            cast.stop(
-                &operation,
-                &claims.receiver_address,
-                claims.receiver_port,
-                &managed.transport_id,
-                managed.media_session_id,
-            )
-            .await
-            .map(|()| None)
-        }
-        SessionCommand::Play => {
-            status.player_state = "PLAYING".into();
-            cast.play(
-                &operation,
-                &claims.receiver_address,
-                claims.receiver_port,
-                &managed.transport_id,
-                managed.media_session_id,
-            )
-            .await
-        }
-        SessionCommand::Pause => {
-            status.player_state = "PAUSED".into();
-            cast.pause(
-                &operation,
-                &claims.receiver_address,
-                claims.receiver_port,
-                &managed.transport_id,
-                managed.media_session_id,
-            )
-            .await
-        }
-        SessionCommand::Seek(position) => {
-            status.current_position =
-                crate::services::cast::CastService::validate_position(position)?;
-            cast.seek(
-                &operation,
-                &claims.receiver_address,
-                claims.receiver_port,
-                &managed.transport_id,
-                managed.media_session_id,
-                position,
-            )
-            .await
-        }
-        SessionCommand::SetVolume(volume) => {
-            let volume = crate::services::cast::CastService::validate_volume(volume)?;
-            status.volume = f64::from(volume);
-            cast.set_volume(
-                &operation,
-                &claims.receiver_address,
-                claims.receiver_port,
-                volume,
-            )
-            .await
-            .map(|()| None)
-        }
-        SessionCommand::SetMuted(muted) => {
-            status.is_muted = muted;
-            cast.set_muted(
-                &operation,
-                &claims.receiver_address,
-                claims.receiver_port,
-                muted,
-            )
-            .await
-            .map(|()| None)
-        }
-        SessionCommand::SetSubtitle(subtitle_id) => {
-            let track_id = match subtitle_id.as_deref() {
-                None => None,
-                Some(wanted) => Some(
-                    managed
-                        .text_tracks
-                        .iter()
-                        .find(|(offered, _)| offered == wanted)
-                        .map(|(_, track_id)| *track_id)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "This subtitle was not offered to the receiver; cast the title again to include it"
-                            )
-                        })?,
-                ),
-            };
-            subtitle_change = Some(subtitle_id);
-            cast.set_text_track(
-                &operation,
-                &claims.receiver_address,
-                claims.receiver_port,
-                &managed.transport_id,
-                managed.media_session_id,
-                track_id,
-            )
-            .await
-            .map(|()| None)
-        }
+    let mut dlna_offset_change = None;
+    let mut dlna_volume_change = None;
+    let mut dlna_mute_change = None;
+    let result: anyhow::Result<Option<crate::services::cast::CastRemoteStatus>> = match &managed
+        .protocol
+    {
+        CastSessionProtocol::GoogleCast => match command {
+            SessionCommand::Stop => {
+                status.player_state = "IDLE".into();
+                cast.stop(
+                    &operation,
+                    &claims.receiver_address,
+                    claims.receiver_port,
+                    &managed.transport_id,
+                    managed.media_session_id,
+                )
+                .await
+                .map(|()| None)
+            }
+            SessionCommand::Play => {
+                status.player_state = "PLAYING".into();
+                cast.play(
+                    &operation,
+                    &claims.receiver_address,
+                    claims.receiver_port,
+                    &managed.transport_id,
+                    managed.media_session_id,
+                )
+                .await
+            }
+            SessionCommand::Pause => {
+                status.player_state = "PAUSED".into();
+                cast.pause(
+                    &operation,
+                    &claims.receiver_address,
+                    claims.receiver_port,
+                    &managed.transport_id,
+                    managed.media_session_id,
+                )
+                .await
+            }
+            SessionCommand::Seek(position) => {
+                status.current_position =
+                    crate::services::cast::CastService::validate_position(position)?;
+                cast.seek(
+                    &operation,
+                    &claims.receiver_address,
+                    claims.receiver_port,
+                    &managed.transport_id,
+                    managed.media_session_id,
+                    position,
+                )
+                .await
+            }
+            SessionCommand::SetVolume(volume) => {
+                let volume = crate::services::cast::CastService::validate_volume(volume)?;
+                status.volume = f64::from(volume);
+                cast.set_volume(
+                    &operation,
+                    &claims.receiver_address,
+                    claims.receiver_port,
+                    volume,
+                )
+                .await
+                .map(|()| None)
+            }
+            SessionCommand::SetMuted(muted) => {
+                status.is_muted = muted;
+                cast.set_muted(
+                    &operation,
+                    &claims.receiver_address,
+                    claims.receiver_port,
+                    muted,
+                )
+                .await
+                .map(|()| None)
+            }
+            SessionCommand::SetSubtitle(subtitle_id) => {
+                let track_id = match subtitle_id.as_deref() {
+                    None => None,
+                    Some(wanted) => Some(
+                        managed
+                            .text_tracks
+                            .iter()
+                            .find(|(offered, _)| offered == wanted)
+                            .map(|(_, track_id)| *track_id)
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "This subtitle was not offered to the receiver; cast the title again to include it"
+                                )
+                            })?,
+                    ),
+                };
+                subtitle_change = Some(subtitle_id);
+                cast.set_text_track(
+                    &operation,
+                    &claims.receiver_address,
+                    claims.receiver_port,
+                    &managed.transport_id,
+                    managed.media_session_id,
+                    track_id,
+                )
+                .await
+                .map(|()| None)
+            }
+        },
+        CastSessionProtocol::Dlna {
+            endpoints,
+            stream_path,
+            base_stream_url,
+            media_item,
+            is_progressive,
+            start_offset,
+            duration,
+            last_volume,
+            last_muted,
+        } => match command {
+            SessionCommand::Stop => {
+                status.player_state = "IDLE".into();
+                cast.dlna_stop(
+                    &operation,
+                    &claims.receiver_address,
+                    claims.receiver_port,
+                    endpoints,
+                )
+                .await
+                .map(|()| None)
+            }
+            SessionCommand::Play => {
+                status.player_state = "PLAYING".into();
+                cast.dlna_play(
+                    &operation,
+                    &claims.receiver_address,
+                    claims.receiver_port,
+                    endpoints,
+                    stream_path,
+                    *start_offset,
+                    *duration,
+                    *last_volume,
+                    *last_muted,
+                )
+                .await
+            }
+            SessionCommand::Pause => {
+                status.player_state = "PAUSED".into();
+                cast.dlna_pause(
+                    &operation,
+                    &claims.receiver_address,
+                    claims.receiver_port,
+                    endpoints,
+                    stream_path,
+                    *start_offset,
+                    *duration,
+                    *last_volume,
+                    *last_muted,
+                )
+                .await
+            }
+            SessionCommand::Seek(position) => {
+                status.current_position =
+                    crate::services::cast::CastService::validate_position(position)?;
+                cast.dlna_seek(
+                    &operation,
+                    &claims.receiver_address,
+                    claims.receiver_port,
+                    endpoints,
+                    stream_path,
+                    base_stream_url,
+                    media_item,
+                    *is_progressive,
+                    *start_offset,
+                    *duration,
+                    *last_volume,
+                    *last_muted,
+                    position,
+                )
+                .await
+                .map(|(remote, new_offset)| {
+                    dlna_offset_change = new_offset;
+                    remote
+                })
+            }
+            SessionCommand::SetVolume(volume) => {
+                let volume = crate::services::cast::CastService::validate_volume(volume)?;
+                status.volume = f64::from(volume);
+                dlna_volume_change = Some(f64::from(volume));
+                cast.dlna_set_volume(
+                    &operation,
+                    &claims.receiver_address,
+                    claims.receiver_port,
+                    endpoints,
+                    volume,
+                )
+                .await
+                .map(|()| None)
+            }
+            SessionCommand::SetMuted(muted) => {
+                status.is_muted = muted;
+                dlna_mute_change = Some(muted);
+                cast.dlna_set_muted(
+                    &operation,
+                    &claims.receiver_address,
+                    claims.receiver_port,
+                    endpoints,
+                    muted,
+                )
+                .await
+                .map(|()| None)
+            }
+            SessionCommand::SetSubtitle(_) => Err(anyhow::anyhow!(
+                "Live subtitle switching is not supported on DLNA renderers"
+            )),
+        },
     };
     match result {
         // The receiver's own report wins over the state the command implied.
@@ -1050,6 +1378,14 @@ async fn control_cast_session(
     }
     if let Some(subtitle_id) = subtitle_change {
         cast.set_active_subtitle(session_id, subtitle_id);
+    }
+    if dlna_offset_change.is_some() || dlna_volume_change.is_some() || dlna_mute_change.is_some() {
+        cast.update_dlna_session_state(
+            session_id,
+            dlna_offset_change,
+            dlna_volume_change,
+            dlna_mute_change,
+        );
     }
     validate_cast_caller(manager, actor, caller).await?;
     let ended = checkpoint_cast_status_for_caller(
@@ -1307,12 +1643,24 @@ async fn validate_cast_authority_in_transaction(
         .ok_or_else(|| anyhow::anyhow!("Cast receiver no longer exists"))?;
     let (address, port) =
         crate::services::cast::CastService::validate_target(&device.address, device.port)?;
+    let device_type = parse_device_type(&device.device_type);
+    let dlna_ok = device_type != CastDeviceType::DlnaRenderer
+        || device
+            .discovery_details
+            .as_deref()
+            .and_then(DiscoveryDetails::from_json)
+            .and_then(|details| details.dlna)
+            .and_then(|endpoints| validate_stored_endpoints(&endpoints, address).ok())
+            .is_some_and(|endpoints| endpoints.supports_playback());
     if device.enabled != Some(true)
         || device.playback_supported != Some(true)
         || !matches!(
-            parse_device_type(&device.device_type),
-            CastDeviceType::Chromecast | CastDeviceType::ChromecastAudio
+            device_type,
+            CastDeviceType::Chromecast
+                | CastDeviceType::ChromecastAudio
+                | CastDeviceType::DlnaRenderer
         )
+        || !dlna_ok
         || address.to_string() != claims.receiver_address
         || port != claims.receiver_port
     {
@@ -1672,16 +2020,41 @@ async fn monitor_cast_session(
         {
             break;
         }
-        match cast
-            .session_status(
-                &operation,
-                &receiver_address,
-                receiver_port,
-                &transport_id,
-                media_session_id,
-            )
-            .await
-        {
+        let status_result = match &managed.protocol {
+            CastSessionProtocol::GoogleCast => {
+                cast.session_status(
+                    &operation,
+                    &receiver_address,
+                    receiver_port,
+                    &transport_id,
+                    media_session_id,
+                )
+                .await
+            }
+            CastSessionProtocol::Dlna {
+                endpoints,
+                stream_path,
+                start_offset,
+                duration,
+                last_volume,
+                last_muted,
+                ..
+            } => {
+                cast.dlna_status(
+                    &operation,
+                    &receiver_address,
+                    receiver_port,
+                    endpoints,
+                    stream_path,
+                    *start_offset,
+                    *duration,
+                    *last_volume,
+                    *last_muted,
+                )
+                .await
+            }
+        };
+        match status_result {
             Ok(status) => {
                 failures = 0;
                 match checkpoint_cast_status_for_caller(
@@ -1741,23 +2114,29 @@ async fn monitor_cast_session(
     };
     // A disabled/ended/rebound/historical session has no remaining hardware
     // authority. In particular never send a late STOP to replacement playback.
-    if admit_managed_cast_session(&manager, &cast, &session_id)
-        .await
-        .is_ok_and(|(managed, _)| {
-            managed.claims == claims
-                && managed.transport_id == transport_id
-                && managed.media_session_id == media_session_id
-        })
+    if let Ok((managed, _)) = admit_managed_cast_session(&manager, &cast, &session_id).await
+        && managed.claims == claims
+        && managed.transport_id == transport_id
+        && managed.media_session_id == media_session_id
     {
-        let _ = cast
-            .stop(
-                &operation,
-                &receiver_address,
-                receiver_port,
-                &transport_id,
-                media_session_id,
-            )
-            .await;
+        match &managed.protocol {
+            CastSessionProtocol::GoogleCast => {
+                let _ = cast
+                    .stop(
+                        &operation,
+                        &receiver_address,
+                        receiver_port,
+                        &transport_id,
+                        media_session_id,
+                    )
+                    .await;
+            }
+            CastSessionProtocol::Dlna { endpoints, .. } => {
+                let _ = cast
+                    .dlna_stop(&operation, &receiver_address, receiver_port, endpoints)
+                    .await;
+            }
+        }
     }
     retire_cast_monitor_with_binding(&manager, &claims, Some((&transport_id, media_session_id)))
         .await;
@@ -1935,10 +2314,8 @@ async fn upsert_discovered_device(
         existing = query_device_by_receiver_id(manager, auth_user, receiver_id).await?;
     }
     let now = chrono::Utc::now().to_rfc3339();
-    let playback_supported = matches!(
-        device.device_type,
-        CastDeviceType::Chromecast | CastDeviceType::ChromecastAudio
-    );
+    let playback_supported = device.supports_playback();
+    let probe_error = device.probe_error();
     if let Some(existing) = existing {
         let mut input = serde_json::json!({
             "model": device.model,
@@ -1950,7 +2327,7 @@ async fn upsert_discovered_device(
             "playbackSupported": playback_supported,
             "lastSeenAt": now.clone(),
             "lastProbeAt": now,
-            "lastProbeError": null,
+            "lastProbeError": probe_error,
         });
         // Only what the receiver reported is refreshed: a name an administrator
         // chose stays, and a reply that says less does not erase what is known.
@@ -1986,7 +2363,7 @@ async fn upsert_discovered_device(
             "firstSeenAt": now.clone(),
             "lastSeenAt": now.clone(),
             "lastProbeAt": now,
-            "lastProbeError": null,
+            "lastProbeError": probe_error,
             "manufacturer": device.manufacturer,
             "receiverId": device.receiver_id,
             "nameIsCustom": false,
@@ -2074,12 +2451,14 @@ async fn query_media_file(
         query MediaFileById($id: String!) {
             MediaFile: mediaFile(id: $id) {
                 Path: path
+                Size: size
                 Duration: duration
                 ContentType: contentType
                 LibraryId: libraryId
                 Container: container
                 VideoCodec: videoCodec
                 AudioCodec: audioCodec
+                Width: width
                 Height: height
                 Bitrate: bitrate
                 IsHdr: isHdr
@@ -2118,6 +2497,7 @@ async fn query_device_by_id(
                 PlaybackSupported: playbackSupported
                 DiscoveryOrigin: discoveryOrigin
                 LastSeenAt: lastSeenAt
+                DiscoveryDetails: discoveryDetails
             }
         }
         "#,

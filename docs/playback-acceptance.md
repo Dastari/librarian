@@ -208,8 +208,9 @@ Chromium layout emulation and decoded frames do not qualify iPhone/iPad Safari,
 native HLS, native AirPlay, Android TV hardware, Google Cast receiver playback,
 remote controls, audible language selection or actual device fullscreen behavior.
 Record device model, OS/browser version, media path, observed decode/audio,
-controls, resume and failures separately. DLNA discovery is informational only;
-Librarian has no qualified DLNA playback adapter or first-party AirPlay controller.
+controls, resume and failures separately. Simulated DLNA playback is verified in-process,
+while physical DLNA TV/speaker hardware validation remains an explicit LAN gate below;
+Librarian has no first-party AirPlay controller.
 
 The user has confirmed a TV with built-in Google Cast on `10.0.1.0/24`; the VM's
 observed address is `10.0.1.203`. The suggested TV address is `10.0.1.223`, which
@@ -304,6 +305,40 @@ synthetic receiver and wire fixtures (`services/cast/connection.rs`,
 6. **Quality.** With Cast quality 720p and transcoding on, cast a 1080p or 4K
    title: the receiver gets a 720p transcode (check the segment's resolution);
    a 1080p receiver never receives a 4K direct stream.
+
+### Physical DLNA renderer checks (design.md Q161)
+
+Discovery description parsing, `URLBase`/relative endpoint scoping, SOAP
+namespace/fault handling, DIDL-Lite generation, grant-scoped `HEAD`/range/DLNA
+headers, progressive remux/transcode fallback, and capability UI are verified
+in-process using synthetic media and mock HTTP renderers (`services/cast/dlna.rs`,
+`services/cast/service.rs`, `api/media_cast_tests.rs`,
+`graphql/entities/cast_tests.rs`, `web/src/features/casting/__tests__/castDevice.test.tsx`,
+`web/src/features/player/__tests__/CastButton.test.tsx`).
+
+**Hardware limitations (not verified in VM/CI):** no physical DLNA TV, AVR, or
+speaker (e.g. Samsung Tizen/AllShare, LG webOS, Sony Bravia, Sonos, Kodi) and no
+physical LAN SSDP multicast were used. Before marking a specific hardware model
+qualified during a `--serve --lan-ip` run, record per model and firmware:
+
+1. **SSDP and service resolution.** Trigger Settings → Casting → Look now on the
+   LAN and open *How it was found*: confirm `URLBase`, `AVTransport`, optional
+   `RenderingControl`, `ConnectionManager` endpoints and `Sink` count appear and
+   remain scoped to the device's IP.
+2. **Direct play and byte-range seek.** Cast an H.264/AAC MP4 and an MP3/FLAC
+   track: verify the renderer accepts `SetAVTransportURI` + DIDL-Lite, issues
+   `HEAD` + `Range` with `getcontentFeatures.dlna.org: 1`, plays audio/video
+   cleanly, and responds to Pause, Play, Seek, Volume, Mute and Stop.
+3. **Progressive fallback and seek.** Cast an MKV (progressive MPEG-TS remux)
+   and an HEVC/DTS title with transcoding enabled (progressive transcode):
+   verify playback starts without HLS, respects the configured quality limit,
+   handles Seek (either native `TimeSeekRange.dlna.org` or `startSeconds`
+   reload), and releases the `ffmpeg` slot immediately on Stop or TV power-off.
+4. **Missing optional services and takeover.** On a renderer without
+   `RenderingControl`, verify Play/Pause/Seek/Stop remain usable while Volume
+   and Mute show disabled reasons. Switch inputs or start another app on the TV
+   during playback and confirm the session retires as `DISCONNECTED` and the
+   revoked grant fails subsequent media fetches with `401`.
 
 ## Recorded VM qualification — 2026-10-27
 

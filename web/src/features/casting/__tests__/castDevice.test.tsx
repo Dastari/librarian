@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import type { CastDeviceFieldsFragment } from "@/graphql/generated/graphql";
 
-import { castDeviceForm, castDeviceState, makeAndModel, playbackBlocker, protocolLabel, reportedDisplayName } from "../castDevice";
+import { castDeviceCapabilities, castDeviceForm, castDeviceState, makeAndModel, playbackBlocker, protocolLabel, reportedDisplayName } from "../castDevice";
 import { CastDeviceDiscovery } from "../CastDeviceSettingsDialog";
 
 const STAMP = "2026-11-12T03:00:00Z";
@@ -11,26 +11,89 @@ const STAMP = "2026-11-12T03:00:00Z";
 function device(overrides: Partial<CastDeviceFieldsFragment> = {}): CastDeviceFieldsFragment {
   return {
     id: "d1", name: "Samsung 8 Series (55)", address: "10.0.1.223", port: 9197, model: "UA55KS8000", deviceType: "DLNA_RENDERER",
-    enabled: true, playbackSupported: false, isFavorite: false, isManual: false, discoveryOrigin: "NETWORK",
+    enabled: true, playbackSupported: true, isFavorite: false, isManual: false, discoveryOrigin: "NETWORK",
     firstSeenAt: STAMP, lastSeenAt: STAMP, lastProbeAt: STAMP, lastProbeError: null, createdAt: STAMP, updatedAt: STAMP,
     manufacturer: "Samsung Electronics", receiverId: "uuid:a32ea4b3", nameIsCustom: false,
     discoveryDetails: JSON.stringify({
       protocol: "dlna", reportedName: "[TV] Samsung 8 Series (55)", modelDescription: "Samsung TV DMR",
       descriptionUrl: "http://10.0.1.223:9197/dmr", server: "SHP, UPnP/1.0, Samsung UPnP SDK/1.0",
       usn: "uuid:a32ea4b3::urn:schemas-upnp-org:device:MediaRenderer:1", services: ["RenderingControl:1", "AVTransport:1"],
+      dlna: {
+        urlBase: "http://10.0.1.223:9197/",
+        avTransport: { serviceType: "urn:schemas-upnp-org:service:AVTransport:1", controlUrl: "http://10.0.1.223:9197/upnp/control/AVTransport1" },
+        renderingControl: { serviceType: "urn:schemas-upnp-org:service:RenderingControl:1", controlUrl: "http://10.0.1.223:9197/upnp/control/RenderingControl1" },
+        connectionManager: { serviceType: "urn:schemas-upnp-org:service:ConnectionManager:1", controlUrl: "http://10.0.1.223:9197/upnp/control/ConnectionManager1" },
+        sinkProtocols: ["http-get:*:video/mp4:*", "http-get:*:video/mp2t:*"],
+      },
     }),
     ...overrides,
   };
 }
 
 describe("cast device helpers", () => {
-  it("names, classifies and explains a Samsung DLNA renderer", () => {
+  it("names, classifies and enables a capable Samsung DLNA renderer", () => {
     const samsung = device();
     expect(reportedDisplayName(samsung)).toBe("Samsung 8 Series (55)");
     expect(makeAndModel(samsung)).toBe("Samsung Electronics UA55KS8000");
     expect(protocolLabel(samsung)).toBe("DLNA");
     expect(castDeviceForm(samsung)).toBe("tv");
-    expect(playbackBlocker(samsung)).toMatch(/DLNA/);
+    expect(playbackBlocker(samsung)).toBeUndefined();
+    expect(castDeviceCapabilities(samsung)).toEqual({
+      canPlay: true,
+      canVolume: true,
+      canMute: true,
+      audioOnly: false,
+      volumeBlocker: undefined,
+    });
+  });
+
+  it("checks DLNA service capabilities, missing RenderingControl, scope errors and audio-only sinks", () => {
+    const noRc = device({
+      discoveryDetails: JSON.stringify({
+        protocol: "dlna",
+        services: ["AVTransport:1"],
+        dlna: {
+          avTransport: { serviceType: "urn:schemas-upnp-org:service:AVTransport:1", controlUrl: "http://10.0.1.223:9197/avt" },
+        },
+      }),
+    });
+    expect(playbackBlocker(noRc)).toBeUndefined();
+    expect(castDeviceCapabilities(noRc).canVolume).toBe(false);
+    expect(castDeviceCapabilities(noRc).volumeBlocker).toMatch(/RenderingControl/);
+
+    const missingAvt = device({
+      playbackSupported: false,
+      discoveryDetails: JSON.stringify({
+        protocol: "dlna",
+        services: ["RenderingControl:1"],
+        dlna: {
+          renderingControl: { serviceType: "urn:schemas-upnp-org:service:RenderingControl:1", controlUrl: "http://10.0.1.223:9197/rc" },
+        },
+      }),
+    });
+    expect(playbackBlocker(missingAvt)).toMatch(/AVTransport/);
+
+    const scopedOut = device({
+      playbackSupported: false,
+      discoveryDetails: JSON.stringify({
+        protocol: "dlna",
+        dlna: { scopeError: "URLBase rejected: URL points to a different host" },
+      }),
+    });
+    expect(playbackBlocker(scopedOut)).toMatch(/outside its own address/);
+
+    const audioSpeaker = device({
+      model: "Network Player",
+      discoveryDetails: JSON.stringify({
+        protocol: "dlna",
+        dlna: {
+          avTransport: { serviceType: "urn:schemas-upnp-org:service:AVTransport:1", controlUrl: "http://10.0.1.223:9197/avt" },
+          sinkProtocols: ["http-get:*:audio/mpeg:*", "http-get:*:audio/flac:*"],
+        },
+      }),
+    });
+    expect(protocolLabel(audioSpeaker)).toBe("DLNA · audio only");
+    expect(castDeviceForm(audioSpeaker)).toBe("speaker");
   });
 
   it("treats Google Cast receivers as playable and audio-only ones as speakers", () => {
@@ -60,11 +123,14 @@ describe("cast device helpers", () => {
 });
 
 describe("CastDeviceDiscovery", () => {
-  it("shows how a DLNA renderer was found", () => {
+  it("shows how a DLNA renderer was found including resolved service endpoints", () => {
     render(<CastDeviceDiscovery device={device()} />);
     expect(screen.getByText("Found on the network (SSDP)")).toBeInTheDocument();
     expect(screen.getByText("[TV] Samsung 8 Series (55)")).toBeInTheDocument();
     expect(screen.getByText("http://10.0.1.223:9197/dmr")).toBeInTheDocument();
+    expect(screen.getByText("http://10.0.1.223:9197/upnp/control/AVTransport1")).toBeInTheDocument();
+    expect(screen.getByText("http://10.0.1.223:9197/upnp/control/RenderingControl1")).toBeInTheDocument();
+    expect(screen.getByText("2 HTTP sink formats")).toBeInTheDocument();
     expect(screen.getByText("RenderingControl:1, AVTransport:1")).toBeInTheDocument();
     expect(screen.getByText("10.0.1.223:9197")).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "DLNA (SSDP and UPnP)" })).toBeInTheDocument();

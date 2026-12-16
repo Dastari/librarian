@@ -15,8 +15,9 @@ use axum::http::header::{
     ACCEPT_RANGES, ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS,
     ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS,
     ACCESS_CONTROL_MAX_AGE, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
+    RETRY_AFTER,
 };
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -32,12 +33,14 @@ use crate::graphql::AuthUser;
 use crate::graphql::entities::{
     AudioStream, AudioStreamWhereInput, CastSession, Library, MediaFile, Subtitle,
 };
+use crate::services::cast::dlna::dlna_content_features;
 use crate::services::library_storage::{
     OpenedRead, StorageErrorKind, is_smb_uri, library_storage, tool_input_path,
 };
 use crate::services::transcode::ffmpeg::{
     self, MAX_SUBTITLE_BYTES, PLAYLIST_FILENAME, SubtitleError,
 };
+use crate::services::transcode::service::ProgressiveStreamError;
 use crate::services::transcode::session::{self, sanitize_segment_name};
 use crate::services::transcode::{TranscodeKind, TranscodeService};
 
@@ -45,6 +48,7 @@ use crate::services::transcode::{TranscodeKind, TranscodeService};
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/media/{file_id}/stream", get(stream_media))
+        .route("/media/{file_id}/dlna/stream", get(dlna_progressive_stream))
         .route("/media/{file_id}/info", get(media_info))
         .route("/media/{file_id}/subtitles/{subtitle}", get(subtitle_vtt))
         .route("/media/{file_id}/cast/artwork", get(cast_artwork))
@@ -63,9 +67,12 @@ pub struct StreamParams {
     /// devices. This is not a user access token and is never persisted.
     #[serde(rename = "castGrant")]
     pub cast_grant: Option<String>,
-    /// Cast-owned HLS mode selected by the capability decision.
+    /// Cast-owned HLS or progressive DLNA mode selected by the capability decision.
     #[serde(rename = "castMode")]
     pub cast_mode: Option<String>,
+    /// Optional start offset in seconds for progressive DLNA streams.
+    #[serde(rename = "startSeconds")]
+    pub start_seconds: Option<f64>,
     /// Absolute ffprobe stream index, not an ordinal in the audio list.
     #[serde(rename = "audioStream")]
     pub audio_stream: Option<i32>,
@@ -92,10 +99,11 @@ struct MediaFileRecord {
     storyboard: Option<crate::graphql::entities::VideoStoryboard>,
 }
 
-/// Stream a media file with Range header support
+/// Stream a media file with Range, HEAD, and DLNA header support
 async fn stream_media(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    method: Method,
     AxumPath(file_id): AxumPath<String>,
     headers: HeaderMap,
     Query(params): Query<StreamParams>,
@@ -109,7 +117,10 @@ async fn stream_media(
         false
     };
     let result: Result<Response, StatusCode> = async {
-        queue_previews_for_playback(&file_id).await;
+        let dlna_headers = parse_dlna_request_headers(&headers)?;
+        if method != Method::HEAD {
+            queue_previews_for_playback(&file_id).await;
+        }
         let storage = library_storage();
 
         match storage.exists(&media_file.path).await {
@@ -139,6 +150,65 @@ async fn stream_media(
             }
         }
 
+        let content_type = served_content_type(&media_file);
+        let emit_dlna = cast || dlna_headers.requested_features || dlna_headers.transfer_mode.is_some();
+        let transfer_mode = dlna_headers.transfer_mode.unwrap_or("Streaming");
+        let content_features = dlna_content_features(&content_type, false, true, false);
+
+        if method == Method::HEAD {
+            let meta = storage.stat(&media_file.path).await.map_err(|e| {
+                error!(
+                    media_file_id = %file_id,
+                    media_file_path = %media_file.path,
+                    error = %e,
+                    "Failed stating media file for HEAD stream: media_file_id={}, path={}, error={}",
+                    file_id,
+                    media_file.path,
+                    e
+                );
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+            let file_size = meta.size;
+            let range = if let Some(value) = headers.get(RANGE) {
+                let parsed = value
+                    .to_str()
+                    .ok()
+                    .and_then(|value| parse_range_header(value, file_size));
+                if headers.get_all(RANGE).iter().count() != 1 || parsed.is_none() {
+                    return Ok(Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .header(CONTENT_RANGE, format!("bytes */{file_size}"))
+                        .header(ACCEPT_RANGES, "bytes")
+                        .header(CONTENT_LENGTH, "0")
+                        .body(Body::empty())
+                        .expect("valid range rejection"));
+                }
+                parsed
+            } else {
+                None
+            };
+            let mut builder = match range {
+                Some((start, end)) => {
+                    let length = end - start + 1;
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(CONTENT_TYPE, &content_type)
+                        .header(CONTENT_LENGTH, length.to_string())
+                        .header(CONTENT_RANGE, format!("bytes {start}-{end}/{file_size}"))
+                }
+                None => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_TYPE, &content_type)
+                    .header(CONTENT_LENGTH, file_size.to_string()),
+            }
+            .header(ACCEPT_RANGES, "bytes")
+            .header(CACHE_CONTROL, "private, max-age=3600");
+            if emit_dlna {
+                builder = apply_dlna_response_headers(builder, transfer_mode, &content_features, None);
+            }
+            return Ok(builder.body(Body::empty()).expect("valid HEAD response"));
+        }
+
         let OpenedRead {
             reader: mut file,
             meta: metadata,
@@ -155,7 +225,6 @@ async fn stream_media(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
         let file_size = metadata.size;
-        let content_type = served_content_type(&media_file);
 
         let range = if let Some(value) = headers.get(RANGE) {
             let parsed = value
@@ -208,15 +277,17 @@ async fn stream_media(
                 let body = Body::from_stream(stream);
                 let content_range = format!("bytes {}-{}/{}", start, end, file_size);
 
-                Ok(Response::builder()
+                let mut builder = Response::builder()
                     .status(StatusCode::PARTIAL_CONTENT)
-                    .header(CONTENT_TYPE, content_type)
+                    .header(CONTENT_TYPE, &content_type)
                     .header(CONTENT_LENGTH, length.to_string())
                     .header(CONTENT_RANGE, content_range)
                     .header(ACCEPT_RANGES, "bytes")
-                    .header(CACHE_CONTROL, "private, max-age=3600")
-                    .body(body)
-                    .expect("valid partial content response"))
+                    .header(CACHE_CONTROL, "private, max-age=3600");
+                if emit_dlna {
+                    builder = apply_dlna_response_headers(builder, transfer_mode, &content_features, None);
+                }
+                Ok(builder.body(body).expect("valid partial content response"))
             }
             None => {
                 debug!(
@@ -230,19 +301,267 @@ async fn stream_media(
                 let stream = ReaderStream::new(file);
                 let body = Body::from_stream(stream);
 
-                Ok(Response::builder()
+                let mut builder = Response::builder()
                     .status(StatusCode::OK)
-                    .header(CONTENT_TYPE, content_type)
+                    .header(CONTENT_TYPE, &content_type)
                     .header(CONTENT_LENGTH, file_size.to_string())
                     .header(ACCEPT_RANGES, "bytes")
-                    .header(CACHE_CONTROL, "private, max-age=3600")
-                    .body(body)
-                    .expect("valid full content response"))
+                    .header(CACHE_CONTROL, "private, max-age=3600");
+                if emit_dlna {
+                    builder = apply_dlna_response_headers(builder, transfer_mode, &content_features, None);
+                }
+                Ok(builder.body(body).expect("valid full content response"))
             }
         }
     }
     .await;
     if cast { cast_scoped(result) } else { result }
+}
+
+/// Progressive DLNA remux/transcode fallback (`/api/media/{id}/dlna/stream`).
+/// Strictly requires a valid Cast/DLNA grant whose persisted decision matches
+/// `castMode` (`remux` or `transcode`). `HEAD` verifies the grant and returns
+/// DLNA headers without consuming a transcode slot.
+async fn dlna_progressive_stream(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    method: Method,
+    AxumPath(file_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(params): Query<StreamParams>,
+) -> Result<Response, StatusCode> {
+    let media_file = fetch_media_file(&state, &file_id).await?;
+    let grant = params
+        .cast_grant
+        .as_deref()
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let (session, claims) = authorize_cast_claims(&state, grant, &file_id, peer).await?;
+    let requested_mode = params
+        .cast_mode
+        .as_deref()
+        .map(str::to_ascii_uppercase)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    if !matches!(requested_mode.as_str(), "REMUX" | "TRANSCODE") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if session.playback_decision.as_deref() != Some(requested_mode.as_str()) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let dlna_headers = parse_dlna_request_headers(&headers)?;
+    let transfer_mode = dlna_headers.transfer_mode.unwrap_or("Streaming");
+    let kind = if requested_mode == "REMUX" {
+        TranscodeKind::Remux
+    } else {
+        TranscodeKind::Transcode
+    };
+
+    let start_seconds = match (dlna_headers.time_seek_start, params.start_seconds) {
+        (Some(header_start), _) => Some(header_start),
+        (None, Some(query_start)) => {
+            if !query_start.is_finite() || query_start < 0.0 {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            Some(query_start)
+        }
+        (None, None) => None,
+    };
+    let known_duration = media_file
+        .duration
+        .filter(|duration| *duration > 0)
+        .map(f64::from);
+    if let (Some(start), Some(dur)) = (start_seconds, known_duration)
+        && start >= dur
+    {
+        return Err(StatusCode::RANGE_NOT_SATISFIABLE);
+    }
+
+    let storage = library_storage();
+    match storage.exists(&media_file.path).await {
+        Ok(true) => {}
+        Err(e) if e.kind() == StorageErrorKind::Unavailable => {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Ok(false) | Err(_) => return Err(StatusCode::NOT_FOUND),
+    }
+
+    let transcode = state
+        .services
+        .get_transcode()
+        .await
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+
+    let audio_only = is_audio_only(&media_file);
+    let content_type = if audio_only {
+        "audio/mpeg"
+    } else {
+        "video/mp2t"
+    };
+    let time_seek = known_duration.is_some();
+    let content_features = dlna_content_features(content_type, true, false, time_seek);
+    let time_seek_header = known_duration.map(|dur| {
+        let start = start_seconds.unwrap_or(0.0);
+        format!("npt={start:.3}-{dur:.3}/{dur:.3}")
+    });
+
+    if method == Method::HEAD {
+        if !transcode.is_ffmpeg_available().await {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let builder = apply_dlna_response_headers(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, content_type)
+                .header(ACCEPT_RANGES, "none")
+                .header(CACHE_CONTROL, "private, no-store"),
+            transfer_mode,
+            &content_features,
+            time_seek_header.as_deref(),
+        );
+        return Ok(builder
+            .body(Body::empty())
+            .expect("valid DLNA HEAD response"));
+    }
+
+    let input = tool_input_path(&media_file.path).await.map_err(|e| {
+        error!(
+            media_file_id = %file_id,
+            error = %e,
+            "Cannot give ffmpeg access to source file for progressive DLNA stream"
+        );
+        StatusCode::SERVICE_UNAVAILABLE
+    })?;
+
+    let stream = match transcode
+        .start_progressive_stream(
+            &file_id,
+            &input,
+            kind,
+            audio_only,
+            start_seconds,
+            claims.output_limit.as_ref(),
+        )
+        .await
+    {
+        Ok(stream) => stream,
+        Err(ProgressiveStreamError::Busy { retry_after_secs }) => {
+            return Ok(Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(RETRY_AFTER, retry_after_secs.to_string())
+                .body(Body::empty())
+                .expect("valid 503 Retry-After response"));
+        }
+        Err(ProgressiveStreamError::Unavailable) => {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Err(ProgressiveStreamError::SpawnFailed(error)) => {
+            error!(
+                media_file_id = %file_id,
+                error = %error,
+                "Failed to spawn progressive DLNA stream"
+            );
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+
+    let builder = apply_dlna_response_headers(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, content_type)
+            .header(ACCEPT_RANGES, "none")
+            .header(CACHE_CONTROL, "private, no-store"),
+        transfer_mode,
+        &content_features,
+        time_seek_header.as_deref(),
+    );
+    Ok(builder
+        .body(Body::from_stream(stream))
+        .expect("valid progressive DLNA stream response"))
+}
+
+struct DlnaRequestHeaders {
+    requested_features: bool,
+    transfer_mode: Option<&'static str>,
+    time_seek_start: Option<f64>,
+}
+
+fn parse_dlna_request_headers(headers: &HeaderMap) -> Result<DlnaRequestHeaders, StatusCode> {
+    let requested_features = match headers.get("getcontentfeatures.dlna.org") {
+        None => false,
+        Some(value) => match value.to_str().map(str::trim) {
+            Ok("1") => true,
+            _ => return Err(StatusCode::BAD_REQUEST),
+        },
+    };
+    let transfer_mode = match headers.get("transfermode.dlna.org") {
+        None => None,
+        Some(value) => {
+            let text = value.to_str().map_err(|_| StatusCode::BAD_REQUEST)?.trim();
+            if text.eq_ignore_ascii_case("Streaming") {
+                Some("Streaming")
+            } else if text.eq_ignore_ascii_case("Background") {
+                Some("Background")
+            } else {
+                return Err(StatusCode::NOT_ACCEPTABLE);
+            }
+        }
+    };
+    let time_seek_start = match headers.get("timeseekrange.dlna.org") {
+        None => None,
+        Some(value) => {
+            let text = value.to_str().map_err(|_| StatusCode::BAD_REQUEST)?.trim();
+            let parsed = parse_time_seek_range_header(text).ok_or(StatusCode::BAD_REQUEST)?;
+            Some(parsed)
+        }
+    };
+    Ok(DlnaRequestHeaders {
+        requested_features,
+        transfer_mode,
+        time_seek_start,
+    })
+}
+
+/// Parse `TimeSeekRange.dlna.org: npt=<start>-<end?>` into start seconds.
+pub(crate) fn parse_time_seek_range_header(raw: &str) -> Option<f64> {
+    let npt = raw
+        .trim()
+        .strip_prefix("npt=")
+        .or_else(|| raw.trim().strip_prefix("NPT="))?;
+    let npt = npt.split_whitespace().next()?;
+    let (start_str, _end_str) = npt.split_once('-')?;
+    let start_str = start_str.trim();
+    if start_str.is_empty() {
+        return None;
+    }
+    let seconds = if start_str.contains(':') {
+        crate::services::cast::dlna::parse_upnp_time(start_str)?
+    } else {
+        start_str.parse::<f64>().ok()?
+    };
+    (seconds.is_finite() && seconds >= 0.0).then_some(seconds)
+}
+
+fn apply_dlna_response_headers(
+    mut builder: axum::http::response::Builder,
+    transfer_mode: &str,
+    content_features: &str,
+    time_seek_range: Option<&str>,
+) -> axum::http::response::Builder {
+    builder = builder
+        .header(
+            HeaderName::from_static("transfermode.dlna.org"),
+            HeaderValue::from_str(transfer_mode)
+                .unwrap_or_else(|_| HeaderValue::from_static("Streaming")),
+        )
+        .header(
+            HeaderName::from_static("contentfeatures.dlna.org"),
+            HeaderValue::from_str(content_features).expect("valid DLNA content features"),
+        );
+    if let Some(time_seek) = time_seek_range
+        && let Ok(val) = HeaderValue::from_str(time_seek)
+    {
+        builder = builder.header(HeaderName::from_static("timeseekrange.dlna.org"), val);
+    }
+    builder
 }
 
 /// Get media file information
@@ -1783,6 +2102,7 @@ mod tests {
             audio_stream: None,
             cast_grant: None,
             cast_mode: None,
+            start_seconds: None,
             burn_subtitle: Some("sub-1".to_owned()),
         };
         let rewritten = rewrite_playlist(b"#EXTM3U\nseg_000.ts\n", &params).unwrap();
@@ -1798,6 +2118,7 @@ mod tests {
             audio_stream: Some(3),
             cast_grant: Some("a+b&c".to_owned()),
             cast_mode: Some("remux".to_owned()),
+            start_seconds: None,
             burn_subtitle: None,
         };
         let rewritten = rewrite_playlist(b"#EXTM3U\n#EXTINF:6,\nseg_000.ts\n", &params).unwrap();

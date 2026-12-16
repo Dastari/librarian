@@ -512,6 +512,130 @@ pub fn spawn_hls_with_audio(
     spawn_ffmpeg(ffmpeg_path, &args, session_id)
 }
 
+/// Build arguments for a progressive DLNA remux piped to stdout (MPEG-TS for
+/// video, MP3 for audio-only). Avoids unbounded HLS cache writes for DLNA.
+pub fn build_dlna_progressive_remux_args(
+    input: &Path,
+    audio_only: bool,
+    start_seconds: Option<f64>,
+) -> Vec<String> {
+    let mut args = vec!["-nostdin".to_owned(), "-v".to_owned(), "error".to_owned()];
+    if let Some(start) = start_seconds.filter(|s| s.is_finite() && *s > 0.0) {
+        args.extend(["-ss".to_owned(), format!("{start:.3}")]);
+    }
+    args.extend(["-i".to_owned(), input.to_string_lossy().into_owned()]);
+    if audio_only {
+        args.extend(
+            ["-vn", "-sn", "-dn", "-c:a", "copy", "-f", "mp3", "pipe:1"].map(str::to_owned),
+        );
+    } else {
+        args.extend(["-sn", "-dn", "-c", "copy", "-f", "mpegts", "pipe:1"].map(str::to_owned));
+    }
+    args
+}
+
+/// Build arguments for a progressive DLNA transcode piped to stdout (H.264/AAC
+/// MPEG-TS for video respecting `limit`, or stereo MP3 for audio-only).
+pub fn build_dlna_progressive_transcode_args(
+    input: &Path,
+    audio_only: bool,
+    start_seconds: Option<f64>,
+    limit: Option<&OutputLimit>,
+) -> Vec<String> {
+    let mut args = vec!["-nostdin".to_owned(), "-v".to_owned(), "error".to_owned()];
+    if let Some(start) = start_seconds.filter(|s| s.is_finite() && *s > 0.0) {
+        args.extend(["-ss".to_owned(), format!("{start:.3}")]);
+    }
+    args.extend(["-i".to_owned(), input.to_string_lossy().into_owned()]);
+    if audio_only {
+        args.extend(
+            [
+                "-vn",
+                "-sn",
+                "-dn",
+                "-ac",
+                "2",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "192k",
+                "-f",
+                "mp3",
+                "pipe:1",
+            ]
+            .map(str::to_owned),
+        );
+    } else {
+        args.extend(
+            [
+                "-threads", "2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
+                "-sn", "-dn",
+            ]
+            .map(str::to_owned),
+        );
+        if let Some(limit) = limit {
+            args.extend(["-vf".to_owned(), limit.scale_filter()]);
+            args.extend(limit.rate_args());
+        }
+        args.extend(
+            [
+                "-af",
+                AAC_CHANNEL_LAYOUTS,
+                "-c:a",
+                "aac",
+                "-f",
+                "mpegts",
+                "pipe:1",
+            ]
+            .map(str::to_owned),
+        );
+    }
+    args
+}
+
+/// Spawn a progressive DLNA remux/transcode child whose output streams on stdout.
+/// Caller must retain the returned `Child` until streaming finishes so
+/// `kill_on_drop(true)` reaps `ffmpeg` on client disconnect.
+pub fn spawn_dlna_progressive(
+    ffmpeg_path: &str,
+    input: &Path,
+    kind: TranscodeKind,
+    audio_only: bool,
+    start_seconds: Option<f64>,
+    limit: Option<&OutputLimit>,
+) -> Result<(Child, tokio::process::ChildStdout)> {
+    let args = match kind {
+        TranscodeKind::Remux => build_dlna_progressive_remux_args(input, audio_only, start_seconds),
+        TranscodeKind::Transcode => {
+            build_dlna_progressive_transcode_args(input, audio_only, start_seconds, limit)
+        }
+    };
+    let whitelist: &[&str] = if args.iter().any(|arg| is_tool_url(arg)) {
+        &["-protocol_whitelist", TOOL_PROTOCOL_WHITELIST]
+    } else {
+        &[]
+    };
+    let mut child = Command::new(ffmpeg_path)
+        .args(whitelist)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| {
+            format!(
+                "failed to spawn progressive DLNA ffmpeg for {}",
+                input.display()
+            )
+        })?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("progressive DLNA ffmpeg stdout pipe missing")?;
+    Ok((child, stdout))
+}
+
 /// Hard allocation/output cap, including for embedded subtitles in large files.
 pub const MAX_SUBTITLE_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -662,6 +786,53 @@ mod tests {
             full.contains("-vf scale=-2:'min(ih,720)' -maxrate 4000k -bufsize 8000k -c:a aac"),
             "{full}"
         );
+    }
+
+    #[test]
+    fn dlna_progressive_remux_and_transcode_args_cover_video_audio_seek_and_limits() {
+        let remux = build_dlna_progressive_remux_args(Path::new("/in.mkv"), false, Some(45.5));
+        let remux_joined = remux.join(" ");
+        assert!(
+            remux_joined.contains("-ss 45.500 -i /in.mkv"),
+            "{remux_joined}"
+        );
+        assert!(
+            remux_joined.contains("-c copy -f mpegts pipe:1"),
+            "{remux_joined}"
+        );
+
+        let limit = OutputLimit {
+            max_height: 720,
+            max_video_kbps: 6000,
+        };
+        let video_tx = build_dlna_progressive_transcode_args(
+            Path::new("/in.mkv"),
+            false,
+            Some(12.0),
+            Some(&limit),
+        )
+        .join(" ");
+        assert!(video_tx.contains("-ss 12.000 -i /in.mkv"), "{video_tx}");
+        assert!(video_tx.contains("-c:v libx264"), "{video_tx}");
+        assert!(
+            video_tx.contains("-vf scale=-2:'min(ih,720)'"),
+            "{video_tx}"
+        );
+        assert!(
+            video_tx.contains("-maxrate 6000k -bufsize 12000k"),
+            "{video_tx}"
+        );
+        assert!(video_tx.contains("-f mpegts pipe:1"), "{video_tx}");
+
+        let audio_tx =
+            build_dlna_progressive_transcode_args(Path::new("/in.flac"), true, None, Some(&limit))
+                .join(" ");
+        assert!(
+            audio_tx.contains("-vn -sn -dn -ac 2 -c:a libmp3lame"),
+            "{audio_tx}"
+        );
+        assert!(audio_tx.contains("-f mp3 pipe:1"), "{audio_tx}");
+        assert!(!audio_tx.contains("scale="), "{audio_tx}");
     }
 
     #[test]

@@ -248,16 +248,81 @@ describe("CastButton generated casting workflows", () => {
     expect(h.mutations()).toEqual([]);
   });
 
-  it("keeps disabled and DLNA discovery rows visible and refuses their activation", async () => {
-    const h = await open({ item: ITEM }, castHarness({ devices: [receiver(), receiver({ id: "dlna", name: "DLNA screen", deviceType: "DLNA_RENDERER", playbackSupported: true }), receiver({ id: "disabled", name: "Disabled screen", enabled: false })] }));
-    expect(screen.getByText("DLNA receivers are listed but can't play from Librarian yet.")).toBeInTheDocument();
+  it("enables capable DLNA renderers while blocking disabled or unverified DLNA rows", async () => {
+    const capableDlna = receiver({
+      id: "dlna-ready",
+      name: "Living room DLNA TV",
+      deviceType: "DLNA_RENDERER",
+      port: 9197,
+      playbackSupported: true,
+      discoveryDetails: JSON.stringify({
+        protocol: "dlna",
+        services: ["AVTransport:1", "RenderingControl:1"],
+        dlna: {
+          avTransport: { serviceType: "urn:schemas-upnp-org:service:AVTransport:1", controlUrl: "http://192.168.1.20:9197/avt" },
+          renderingControl: { serviceType: "urn:schemas-upnp-org:service:RenderingControl:1", controlUrl: "http://192.168.1.20:9197/rc" },
+        },
+      }),
+    });
+    const missingAvtDlna = receiver({
+      id: "dlna-incomplete",
+      name: "DLNA display only",
+      deviceType: "DLNA_RENDERER",
+      port: 9198,
+      playbackSupported: false,
+      discoveryDetails: JSON.stringify({
+        protocol: "dlna",
+        services: ["RenderingControl:1"],
+        dlna: {
+          renderingControl: { serviceType: "urn:schemas-upnp-org:service:RenderingControl:1", controlUrl: "http://192.168.1.20:9198/rc" },
+        },
+      }),
+    });
+    const h = await open(
+      { item: ITEM },
+      castHarness({ devices: [receiver(), capableDlna, missingAvtDlna, receiver({ id: "disabled", name: "Disabled screen", enabled: false })] }),
+    );
+    expect(screen.getByText("This DLNA device does not advertise an AVTransport playback service.")).toBeInTheDocument();
     expect(screen.getByText("Turned off in Settings › Casting.")).toBeInTheDocument();
     expect(screen.getByText("Can't play from Librarian (2)")).toBeInTheDocument();
-    const dlna = screen.getByRole("button", { name: "DLNA screen" });
-    expect(dlna).toHaveAttribute("aria-disabled", "true");
-    dlna.focus();
+
+    const blocked = screen.getByRole("button", { name: "DLNA display only" });
+    expect(blocked).toHaveAttribute("aria-disabled", "true");
+    blocked.focus();
     await userEvent.keyboard("{Enter}");
     await userEvent.click(screen.getByRole("button", { name: "Start casting" }));
+    expect(h.mutations()).toEqual([]);
+
+    // Capable DLNA renderer can be chosen and starts casting.
+    const ready = screen.getByRole("button", { name: "Living room DLNA TV" });
+    expect(ready).not.toHaveAttribute("aria-disabled", "true");
+    await userEvent.click(ready);
+    await userEvent.click(screen.getByRole("button", { name: "Start casting" }));
+    expect((await h.next(CastMediaDocument)).operation.variables.input.deviceId).toBe("dlna-ready");
+  });
+
+  it("disables volume and mute with a reason when a DLNA renderer lacks RenderingControl", async () => {
+    const avOnlyDlna = receiver({
+      id: "dlna-av-only",
+      name: "AV-only DLNA",
+      deviceType: "DLNA_RENDERER",
+      port: 9197,
+      playbackSupported: true,
+      discoveryDetails: JSON.stringify({
+        protocol: "dlna",
+        services: ["AVTransport:1"],
+        dlna: {
+          avTransport: { serviceType: "urn:schemas-upnp-org:service:AVTransport:1", controlUrl: "http://192.168.1.20:9197/avt" },
+        },
+      }),
+    });
+    const h = await open({}, castHarness({
+      devices: [receiver(), avOnlyDlna],
+      sessions: [persisted({ deviceId: "dlna-av-only" })],
+    }));
+    expect(await screen.findByRole("button", { name: "Pause" })).not.toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("button", { name: "Mute" })).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByText("This DLNA renderer does not advertise RenderingControl for volume and mute.")).toBeInTheDocument();
     expect(h.mutations()).toEqual([]);
   });
 

@@ -21,14 +21,86 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use bytes::Bytes;
+use futures::Stream;
+use tokio::process::{Child, ChildStdout};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use uuid::Uuid;
+
+/// Default concurrent transcode slots, matching #97 (`TRANSCODE_MAX_CONCURRENT`).
+const DEFAULT_MAX_CONCURRENT_TRANSCODES: usize = 3;
+/// Default queue depth waiting for a transcode slot, matching #97 (`TRANSCODE_MAX_QUEUE`).
+const DEFAULT_MAX_QUEUED_TRANSCODES: usize = 8;
+/// Bounded wait for a progressive transcode slot before returning 503.
+const PROGRESSIVE_SLOT_WAIT: Duration = Duration::from_secs(15);
+/// Standard `Retry-After` seconds when slots are busy (matching #97).
+pub const PROGRESSIVE_RETRY_AFTER_SECS: u64 = 5;
+
+/// Why a progressive DLNA stream could not start.
+#[derive(Debug, thiserror::Error)]
+pub enum ProgressiveStreamError {
+    #[error("transcode slots are busy; retry after {retry_after_secs}s")]
+    Busy { retry_after_secs: u64 },
+    #[error("transcode service or ffmpeg is unavailable")]
+    Unavailable,
+    #[error("failed to start progressive stream: {0}")]
+    SpawnFailed(#[from] anyhow::Error),
+}
+
+/// Live progressive `ffmpeg` stream that owns its transcode slot permit and
+/// kills/reaps its child process as soon as the HTTP response finishes, the
+/// client disconnects, or `TranscodeService::stop()` cancels it.
+pub struct ProgressiveStream {
+    reader: ReaderStream<ChildStdout>,
+    child: Child,
+    shutdown: CancellationToken,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Stream for ProgressiveStream {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        if self.shutdown.is_cancelled() {
+            let _ = self.child.start_kill();
+            return Poll::Ready(None);
+        }
+        Pin::new(&mut self.reader).poll_next(cx)
+    }
+}
+
+impl Drop for ProgressiveStream {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+struct QueueGuard(Arc<AtomicUsize>);
+
+impl Drop for QueueGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn read_bounded_env(name: &str, default: usize, min: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value >= min)
+        .unwrap_or(default)
+}
 
 use crate::services::manager::{Service, ServiceHealth, ServicesManager};
 use crate::services::transcode::ffmpeg;
@@ -73,17 +145,33 @@ pub struct TranscodeService {
     sessions: Arc<SessionRegistry>,
     starts: tokio::sync::Mutex<HashMap<SessionKey, Weak<tokio::sync::Mutex<()>>>>,
     subtitle_slots: tokio::sync::Semaphore,
+    progressive_slots: Arc<Semaphore>,
+    progressive_max_concurrent: usize,
+    progressive_max_queue: usize,
+    progressive_queued: Arc<AtomicUsize>,
+    progressive_shutdown: tokio::sync::RwLock<CancellationToken>,
     ffmpeg_available: tokio::sync::RwLock<bool>,
     inner: tokio::sync::RwLock<Option<TranscodeRuntime>>,
 }
 
 impl TranscodeService {
     pub fn new(_manager: Arc<ServicesManager>, config: TranscodeServiceConfig) -> Self {
+        let max_concurrent = read_bounded_env(
+            "TRANSCODE_MAX_CONCURRENT",
+            DEFAULT_MAX_CONCURRENT_TRANSCODES,
+            1,
+        );
+        let max_queue = read_bounded_env("TRANSCODE_MAX_QUEUE", DEFAULT_MAX_QUEUED_TRANSCODES, 0);
         Self {
             config,
             sessions: Arc::new(SessionRegistry::new()),
             starts: tokio::sync::Mutex::new(HashMap::new()),
             subtitle_slots: tokio::sync::Semaphore::new(2),
+            progressive_slots: Arc::new(Semaphore::new(max_concurrent)),
+            progressive_max_concurrent: max_concurrent,
+            progressive_max_queue: max_queue,
+            progressive_queued: Arc::new(AtomicUsize::new(0)),
+            progressive_shutdown: tokio::sync::RwLock::new(CancellationToken::new()),
             ffmpeg_available: tokio::sync::RwLock::new(true),
             inner: tokio::sync::RwLock::new(None),
         }
@@ -338,6 +426,106 @@ impl TranscodeService {
     pub async fn active_session_count(&self) -> usize {
         self.sessions.len().await
     }
+
+    /// Whether the configured `ffmpeg` binary passed the startup check.
+    pub async fn is_ffmpeg_available(&self) -> bool {
+        *self.ffmpeg_available.read().await
+    }
+
+    /// Number of active progressive DLNA streams holding transcode slots.
+    pub fn active_progressive_count(&self) -> usize {
+        self.progressive_max_concurrent
+            .saturating_sub(self.progressive_slots.available_permits())
+    }
+
+    /// Start a bounded progressive DLNA remux/transcode stream coordinated
+    /// with transcode concurrency limits (`TRANSCODE_MAX_CONCURRENT`,
+    /// `TRANSCODE_MAX_QUEUE`). Dropping the stream immediately kills `ffmpeg`
+    /// and releases its slot.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_progressive_stream(
+        &self,
+        media_file_id: &str,
+        input_path: &Path,
+        kind: TranscodeKind,
+        audio_only: bool,
+        start_seconds: Option<f64>,
+        limit: Option<&ffmpeg::OutputLimit>,
+    ) -> std::result::Result<ProgressiveStream, ProgressiveStreamError> {
+        if !*self.ffmpeg_available.read().await {
+            return Err(ProgressiveStreamError::Unavailable);
+        }
+        let permit = match Arc::clone(&self.progressive_slots).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                if self.progressive_max_queue == 0 {
+                    return Err(ProgressiveStreamError::Busy {
+                        retry_after_secs: PROGRESSIVE_RETRY_AFTER_SECS,
+                    });
+                }
+                let prior = self.progressive_queued.fetch_add(1, Ordering::AcqRel);
+                let _queue_guard = QueueGuard(Arc::clone(&self.progressive_queued));
+                if prior >= self.progressive_max_queue {
+                    return Err(ProgressiveStreamError::Busy {
+                        retry_after_secs: PROGRESSIVE_RETRY_AFTER_SECS,
+                    });
+                }
+                match tokio::time::timeout(
+                    PROGRESSIVE_SLOT_WAIT,
+                    Arc::clone(&self.progressive_slots).acquire_owned(),
+                )
+                .await
+                {
+                    Ok(Ok(permit)) => permit,
+                    Ok(Err(_)) => return Err(ProgressiveStreamError::Unavailable),
+                    Err(_) => {
+                        return Err(ProgressiveStreamError::Busy {
+                            retry_after_secs: PROGRESSIVE_RETRY_AFTER_SECS,
+                        });
+                    }
+                }
+            }
+        };
+
+        let shutdown = self.progressive_shutdown.read().await.clone();
+        if shutdown.is_cancelled() {
+            return Err(ProgressiveStreamError::Unavailable);
+        }
+        let limit = limit.filter(|_| kind == TranscodeKind::Transcode);
+        let (child, stdout) = ffmpeg::spawn_dlna_progressive(
+            &self.config.ffmpeg_path,
+            input_path,
+            kind,
+            audio_only,
+            start_seconds,
+            limit,
+        )?;
+        info!(
+            media_file_id = %media_file_id,
+            kind = ?kind,
+            audio_only,
+            start_seconds = ?start_seconds,
+            active_progressive = self.active_progressive_count(),
+            "Transcode: started progressive DLNA stream"
+        );
+        Ok(ProgressiveStream {
+            reader: ReaderStream::with_capacity(stdout, 64 * 1024),
+            child,
+            shutdown,
+            _permit: permit,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_progressive_limits_for_test(
+        &mut self,
+        max_concurrent: usize,
+        max_queue: usize,
+    ) {
+        self.progressive_max_concurrent = max_concurrent.max(1);
+        self.progressive_max_queue = max_queue;
+        self.progressive_slots = Arc::new(Semaphore::new(self.progressive_max_concurrent));
+    }
 }
 
 #[async_trait]
@@ -358,6 +546,7 @@ impl Service for TranscodeService {
             anyhow::bail!("Transcode reaper interval must be greater than zero");
         }
         let previous = self.inner.write().await.take();
+        self.progressive_shutdown.read().await.cancel();
         if let Some(runtime) = previous {
             runtime.cancel_token.cancel();
             let _ = runtime.reaper_handle.await;
@@ -379,6 +568,7 @@ impl Service for TranscodeService {
         }
 
         let cancel_token = CancellationToken::new();
+        *self.progressive_shutdown.write().await = cancel_token.clone();
         let token = cancel_token.clone();
         let sessions = self.sessions.clone();
         let idle_timeout_minutes = self.config.idle_timeout_minutes;
@@ -408,6 +598,7 @@ impl Service for TranscodeService {
 
     async fn stop(&self) -> Result<()> {
         let previous = self.inner.write().await.take();
+        self.progressive_shutdown.read().await.cancel();
         if let Some(runtime) = previous {
             runtime.cancel_token.cancel();
             let _ = runtime.reaper_handle.await;

@@ -2364,9 +2364,7 @@ async fn cast_media_sends_movie_episode_track_and_audiobook_metadata_with_scoped
             assert_eq!(title, "Synthetic Novel");
             assert_eq!(subtitle.as_deref(), Some("Chapter One"));
             assert_eq!(images.len(), 1);
-            assert!(
-                images[0].contains(&format!("/api/media/{book_file}/cast/artwork?castGrant="))
-            );
+            assert!(images[0].contains(&format!("/api/media/{book_file}/cast/artwork?castGrant=")));
         }
         other => panic!("expected Generic audiobook metadata, got {other:?}"),
     }
@@ -2394,7 +2392,10 @@ async fn receiver_duration_fallback_populates_session_when_source_duration_is_un
     assert_eq!(result["success"], true, "{result}");
     assert_eq!(result["session"]["duration"], 3600.0);
     let load = receiver.loads.lock()[0].clone();
-    assert_eq!(load.duration, None, "LOAD does not invent an unknown length");
+    assert_eq!(
+        load.duration, None,
+        "LOAD does not invent an unknown length"
+    );
     let session_id = result["session"]["id"].as_str().unwrap();
     assert_eq!(f.session_row(session_id).await.duration, Some(3600.0));
     f.services.stop_all().await.unwrap();
@@ -2431,7 +2432,10 @@ async fn monitor_retires_session_immediately_when_receiver_reports_session_ended
     );
     assert!(cast.managed_session(&f.claims.session_id).is_none());
     assert!(
-        receiver.calls().iter().all(|call| !call.starts_with("stop@")),
+        receiver
+            .calls()
+            .iter()
+            .all(|call| !call.starts_with("stop@")),
         "must not send STOP after receiver already dropped the session: {:?}",
         receiver.calls()
     );
@@ -2452,9 +2456,8 @@ async fn full_synthetic_cast_session_reuses_one_connection_and_recovers_after_lo
     let run_cmd = |field: &str, args: &str| {
         let session_id = session_id.clone();
         let f = &f;
-        let query = format!(
-            "mutation {{ {field}(sessionId:\"{session_id}\"{args}) {{ success error }} }}"
-        );
+        let query =
+            format!("mutation {{ {field}(sessionId:\"{session_id}\"{args}) {{ success error }} }}");
         async move { f.execute(query).await }
     };
     *receiver.status.lock() = receiver_status("PLAYING", 10.0);
@@ -2463,7 +2466,12 @@ async fn full_synthetic_cast_session_reuses_one_connection_and_recovers_after_lo
     assert!(run_cmd("castPause", "").await.errors.is_empty());
     *receiver.status.lock() = receiver_status("PLAYING", 250.0);
     assert!(run_cmd("castSeek", ",position:250").await.errors.is_empty());
-    assert!(run_cmd("castSetSubtitle", ",subtitleId:null").await.errors.is_empty());
+    assert!(
+        run_cmd("castSetSubtitle", ",subtitleId:null")
+            .await
+            .errors
+            .is_empty()
+    );
     assert!(run_cmd("castStop", "").await.errors.is_empty());
 
     assert_eq!(cast.connection_pool().connections_opened(), 1);
@@ -2474,5 +2482,435 @@ async fn full_synthetic_cast_session_reuses_one_connection_and_recovers_after_lo
     let relaunched = f.cast(&file_id, "").await;
     assert_eq!(relaunched["success"], true, "{relaunched}");
     assert_eq!(cast.connection_pool().connections_opened(), 2);
+    f.services.stop_all().await.unwrap();
+}
+
+#[derive(Default)]
+struct MockDlnaState {
+    transport_state: String,
+    position_seconds: f64,
+    duration_seconds: f64,
+    volume: u32,
+    muted: bool,
+    current_uri: Option<String>,
+    current_metadata: Option<String>,
+    reject_seek_with_710: bool,
+    actions: Vec<String>,
+}
+
+async fn start_mock_dlna_renderer(
+    logical_ip: &str,
+    logical_port: u16,
+    with_rendering_control: bool,
+    sink_protocols: &str,
+    reject_seek_with_710: bool,
+) -> (
+    std::net::SocketAddr,
+    Arc<parking_lot::Mutex<MockDlnaState>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use axum::routing::{get, post};
+    use tokio::net::TcpListener;
+
+    let state = Arc::new(parking_lot::Mutex::new(MockDlnaState {
+        transport_state: "STOPPED".into(),
+        position_seconds: 0.0,
+        duration_seconds: 600.0,
+        volume: 50,
+        muted: false,
+        current_uri: None,
+        current_metadata: None,
+        reject_seek_with_710,
+        actions: Vec::new(),
+    }));
+
+    let rc_xml = if with_rendering_control {
+        r#"<service>
+            <serviceType>urn:schemas-upnp-org:service:RenderingControl:1</serviceType>
+            <controlURL>control/RenderingControl</controlURL>
+        </service>"#
+    } else {
+        ""
+    };
+    let description_xml = format!(
+        r#"<?xml version="1.0"?>
+<root xmlns="urn:schemas-upnp-org:device-1-0">
+  <URLBase>http://{logical_ip}:{logical_port}/upnp/</URLBase>
+  <device>
+    <deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>
+    <friendlyName>[TV] Mock DLNA Living Room</friendlyName>
+    <manufacturer>MockCorp</manufacturer>
+    <modelName>MockTV-4K</modelName>
+    <UDN>uuid:mock-dlna-{logical_port}</UDN>
+    <serviceList>
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType>
+        <controlURL>control/AVTransport</controlURL>
+      </service>
+      {rc_xml}
+      <service>
+        <serviceType>urn:schemas-upnp-org:service:ConnectionManager:1</serviceType>
+        <controlURL>control/ConnectionManager</controlURL>
+      </service>
+    </serviceList>
+  </device>
+</root>"#
+    );
+    let sink = sink_protocols.to_string();
+    let avt_state = Arc::clone(&state);
+    let rc_state = Arc::clone(&state);
+    let cm_state = Arc::clone(&state);
+
+    let extract_tag = |xml: &str, tag: &str| -> Option<String> {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let start = xml.find(&open)? + open.len();
+        let end = xml[start..].find(&close)? + start;
+        Some(xml[start..end].to_string())
+    };
+
+    let app = Router::new()
+        .route(
+            "/dmr/device.xml",
+            get(move || {
+                let xml = description_xml.clone();
+                async move { (StatusCode::OK, xml) }
+            }),
+        )
+        .route(
+            "/upnp/control/ConnectionManager",
+            post(move |headers: HeaderMap| {
+                let state = Arc::clone(&cm_state);
+                let sink = sink.clone();
+                async move {
+                    let action = headers
+                        .get("soapaction")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    state.lock().actions.push(action);
+                    (
+                        StatusCode::OK,
+                        format!(
+                            r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetProtocolInfoResponse xmlns:u="urn:schemas-upnp-org:service:ConnectionManager:1"><Source></Source><Sink>{sink}</Sink></u:GetProtocolInfoResponse></s:Body></s:Envelope>"#
+                        ),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/upnp/control/AVTransport",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let state = Arc::clone(&avt_state);
+                async move {
+                    let action = headers
+                        .get("soapaction")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let body_text = String::from_utf8_lossy(&body).to_string();
+                    let mut guard = state.lock();
+                    guard.actions.push(action.clone());
+                    if action.contains("#SetAVTransportURI") {
+                        guard.current_uri = extract_tag(&body_text, "CurrentURI")
+                            .map(|v| v.replace("&amp;", "&"));
+                        guard.current_metadata = extract_tag(&body_text, "CurrentURIMetaData");
+                        guard.position_seconds = 0.0;
+                        (StatusCode::OK, r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:SetAVTransportURIResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"/></s:Body></s:Envelope>"#.to_string()).into_response()
+                    } else if action.contains("#Play") {
+                        guard.transport_state = "PLAYING".into();
+                        (StatusCode::OK, r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:PlayResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"/></s:Body></s:Envelope>"#.to_string()).into_response()
+                    } else if action.contains("#Pause") {
+                        guard.transport_state = "PAUSED_PLAYBACK".into();
+                        (StatusCode::OK, r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:PauseResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"/></s:Body></s:Envelope>"#.to_string()).into_response()
+                    } else if action.contains("#Stop") {
+                        guard.transport_state = "STOPPED".into();
+                        (StatusCode::OK, r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:StopResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"/></s:Body></s:Envelope>"#.to_string()).into_response()
+                    } else if action.contains("#Seek") {
+                        if guard.reject_seek_with_710 {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns="urn:schemas-upnp-org:control-1-0"><errorCode>710</errorCode><errorDescription>Seek mode not supported</errorDescription></UPnPError></detail></s:Fault></s:Body></s:Envelope>"#.to_string()).into_response();
+                        }
+                        if let Some(target) = extract_tag(&body_text, "Target")
+                            && let Some(secs) = crate::services::cast::dlna::parse_upnp_time(&target)
+                        {
+                            guard.position_seconds = secs;
+                        }
+                        (StatusCode::OK, r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:SeekResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"/></s:Body></s:Envelope>"#.to_string()).into_response()
+                    } else if action.contains("#GetTransportInfo") {
+                        let st = guard.transport_state.clone();
+                        (StatusCode::OK, format!(r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetTransportInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><CurrentTransportState>{st}</CurrentTransportState><CurrentTransportStatus>OK</CurrentTransportStatus></u:GetTransportInfoResponse></s:Body></s:Envelope>"#)).into_response()
+                    } else if action.contains("#GetPositionInfo") {
+                        let rel = crate::services::cast::dlna::format_seek_target(guard.position_seconds).unwrap();
+                        let dur = crate::services::cast::dlna::format_seek_target(guard.duration_seconds).unwrap();
+                        let uri = crate::services::cast::dlna::xml_escape(guard.current_uri.as_deref().unwrap_or(""));
+                        (StatusCode::OK, format!(r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetPositionInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><TrackDuration>{dur}</TrackDuration><RelTime>{rel}</RelTime><TrackURI>{uri}</TrackURI></u:GetPositionInfoResponse></s:Body></s:Envelope>"#)).into_response()
+                    } else {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "unknown").into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/upnp/control/RenderingControl",
+            post(move |headers: HeaderMap, body: Bytes| {
+                let state = Arc::clone(&rc_state);
+                async move {
+                    let action = headers
+                        .get("soapaction")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let body_text = String::from_utf8_lossy(&body).to_string();
+                    let mut guard = state.lock();
+                    guard.actions.push(action.clone());
+                    if action.contains("#SetVolume") {
+                        if let Some(v) = extract_tag(&body_text, "DesiredVolume").and_then(|s| s.parse::<u32>().ok()) {
+                            guard.volume = v;
+                        }
+                        (StatusCode::OK, r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:SetVolumeResponse xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1"/></s:Body></s:Envelope>"#.to_string()).into_response()
+                    } else if action.contains("#GetVolume") {
+                        let v = guard.volume;
+                        (StatusCode::OK, format!(r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetVolumeResponse xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1"><CurrentVolume>{v}</CurrentVolume></u:GetVolumeResponse></s:Body></s:Envelope>"#)).into_response()
+                    } else if action.contains("#SetMute") {
+                        if let Some(m) = extract_tag(&body_text, "DesiredMute") {
+                            guard.muted = m == "1" || m.eq_ignore_ascii_case("true");
+                        }
+                        (StatusCode::OK, r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:SetMuteResponse xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1"/></s:Body></s:Envelope>"#.to_string()).into_response()
+                    } else if action.contains("#GetMute") {
+                        let m = if guard.muted { "1" } else { "0" };
+                        (StatusCode::OK, format!(r#"<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetMuteResponse xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1"><CurrentMute>{m}</CurrentMute></u:GetMuteResponse></s:Body></s:Envelope>"#)).into_response()
+                    } else {
+                        (StatusCode::INTERNAL_SERVER_ERROR, "unknown").into_response()
+                    }
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let actual = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (actual, state, handle)
+}
+
+#[tokio::test]
+async fn simulated_dlna_lifecycle_discovery_playback_seek_controls_and_teardown() {
+    let f = Fixture::new().await;
+    let cast = f.services.get_cast().await.unwrap();
+    cast.set_test_route(Arc::new(|_| Ok("192.168.1.2".parse().unwrap())));
+
+    let (mock_addr, mock_state, server) = start_mock_dlna_renderer(
+        "192.168.1.60",
+        9197,
+        true,
+        "http-get:*:video/mp4:*,http-get:*:video/mp2t:*,http-get:*:audio/mpeg:*",
+        false,
+    )
+    .await;
+    cast.dlna_client()
+        .remap_test_endpoint("192.168.1.60:9197".parse().unwrap(), mock_addr);
+
+    // 1. Discovery -> description fetch -> endpoint resolution -> GetProtocolInfo -> persist
+    let discovered = cast
+        .describe_dlna_for_test(
+            "192.168.1.60".parse().unwrap(),
+            9197,
+            "http://192.168.1.60:9197/dmr/device.xml",
+            Some("MockOS/1.0 UPnP/1.0"),
+            Some("uuid:mock-dlna-9197::urn:schemas-upnp-org:device:MediaRenderer:1"),
+        )
+        .await;
+    assert_eq!(discovered.name, "Mock DLNA Living Room");
+    assert!(discovered.supports_playback());
+    assert!(discovered.probe_error().is_none());
+
+    persist_discovered_device(&f.services, &AuthUser::system_admin(), &discovered)
+        .await
+        .unwrap();
+    let persisted =
+        query_device_by_address_port(&f.services, &AuthUser::system_admin(), "192.168.1.60", 9197)
+            .await
+            .unwrap()
+            .expect("DLNA device should persist");
+    assert_eq!(persisted.playback_supported, Some(true));
+
+    // 2. Launch playback via castMedia
+    let file_id = f.claims.media_file_id.clone();
+    let launched = f
+        .execute(format!(
+            "mutation {{ castMedia(input:{{ deviceId:\"{}\", mediaFileId:\"{file_id}\", startPosition:15 }}) {{ success error session {{ id playerState playbackDecision }} }} }}",
+            persisted.id
+        ))
+        .await;
+    assert!(launched.errors.is_empty(), "{launched:?}");
+    let launched_json = launched.data.into_json().unwrap()["castMedia"].clone();
+    assert_eq!(launched_json["success"], true, "{launched_json}");
+    assert_eq!(launched_json["session"]["playbackDecision"], "DIRECT");
+    let session_id = launched_json["session"]["id"].as_str().unwrap().to_string();
+
+    {
+        let st = mock_state.lock();
+        let uri = st.current_uri.as_deref().unwrap();
+        assert!(
+            uri.contains(&format!("/api/media/{file_id}/stream?castGrant=")),
+            "{uri}"
+        );
+        let meta = st.current_metadata.as_deref().unwrap();
+        assert!(meta.contains("DIDL-Lite"), "{meta}");
+        assert_eq!(st.transport_state, "PLAYING");
+        assert_eq!(st.position_seconds, 15.0);
+    }
+
+    // 3. Pause, Play, Seek, SetVolume, SetMuted, Stop
+    let run_cmd = |field: &str, args: &str| {
+        let session_id = session_id.clone();
+        let f = &f;
+        let query =
+            format!("mutation {{ {field}(sessionId:\"{session_id}\"{args}) {{ success error }} }}");
+        async move { f.execute(query).await }
+    };
+    assert!(run_cmd("castPause", "").await.errors.is_empty());
+    assert_eq!(mock_state.lock().transport_state, "PAUSED_PLAYBACK");
+    assert!(run_cmd("castPlay", "").await.errors.is_empty());
+    assert_eq!(mock_state.lock().transport_state, "PLAYING");
+    assert!(run_cmd("castSeek", ",position:125").await.errors.is_empty());
+    assert_eq!(mock_state.lock().position_seconds, 125.0);
+    assert!(
+        run_cmd("castSetVolume", ",volume:0.65")
+            .await
+            .errors
+            .is_empty()
+    );
+    assert_eq!(mock_state.lock().volume, 65);
+    assert!(
+        run_cmd("castSetMuted", ",muted:true")
+            .await
+            .errors
+            .is_empty()
+    );
+    assert!(mock_state.lock().muted);
+
+    let stopped = run_cmd("castStop", "").await;
+    assert!(stopped.errors.is_empty(), "{stopped:?}");
+    assert_eq!(mock_state.lock().transport_state, "STOPPED");
+
+    // 4. Verify teardown ended the session and revoked managed state
+    let row = f.session_row(&session_id).await;
+    assert_eq!(row.player_state, "ENDED");
+    assert!(row.ended_at.is_some());
+    assert!(cast.managed_session(&session_id).is_none());
+
+    server.abort();
+    f.services.stop_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn dlna_progressive_remux_and_seek_fallback_when_renderer_rejects_seek_and_lacks_rendering_control()
+ {
+    let f = Fixture::new().await;
+    let cast = f.services.get_cast().await.unwrap();
+    cast.set_test_route(Arc::new(|_| Ok("192.168.1.2".parse().unwrap())));
+
+    let (mock_addr, mock_state, server) = start_mock_dlna_renderer(
+        "192.168.1.61",
+        9198,
+        false,                                            // missing RenderingControl
+        "http-get:*:video/mp4:*,http-get:*:video/mp2t:*", // no Matroska -> triggers progressive REMUX
+        true, // rejects AVTransport::Seek with UPnP 710 -> triggers startSeconds reload
+    )
+    .await;
+    cast.dlna_client()
+        .remap_test_endpoint("192.168.1.61:9198".parse().unwrap(), mock_addr);
+
+    let discovered = cast
+        .describe_dlna_for_test(
+            "192.168.1.61".parse().unwrap(),
+            9198,
+            "http://192.168.1.61:9198/dmr/device.xml",
+            None,
+            None,
+        )
+        .await;
+    assert!(discovered.supports_playback());
+    persist_discovered_device(&f.services, &AuthUser::system_admin(), &discovered)
+        .await
+        .unwrap();
+    let persisted =
+        query_device_by_address_port(&f.services, &AuthUser::system_admin(), "192.168.1.61", 9198)
+            .await
+            .unwrap()
+            .unwrap();
+
+    // MKV file with H.264/AAC -> progressive DLNA REMUX
+    let mkv_id = create(
+        &f.schema,
+        "MediaFile",
+        json!({
+            "libraryId": f.library_id, "path": "/cast-fixture/show.mkv", "size": 2000,
+            "duration": 600, "container": "matroska,webm", "videoCodec": "h264", "audioCodec": "aac",
+            "isHdr": false, "addedAt": chrono::Utc::now().to_rfc3339()
+        }),
+    )
+    .await;
+
+    let launched = f
+        .execute(format!(
+            "mutation {{ castMedia(input:{{ deviceId:\"{}\", mediaFileId:\"{mkv_id}\" }}) {{ success error session {{ id playbackDecision }} }} }}",
+            persisted.id
+        ))
+        .await;
+    let launched_json = launched.data.into_json().unwrap()["castMedia"].clone();
+    assert_eq!(launched_json["success"], true, "{launched_json}");
+    assert_eq!(launched_json["session"]["playbackDecision"], "REMUX");
+    let session_id = launched_json["session"]["id"].as_str().unwrap().to_string();
+    assert!(
+        mock_state
+            .lock()
+            .current_uri
+            .as_deref()
+            .unwrap()
+            .contains(&format!("/api/media/{mkv_id}/dlna/stream?castGrant="))
+    );
+
+    // Seeking on progressive stream falls back to reloading with startSeconds=90 when renderer returns 710.
+    let sought = f
+        .execute(format!(
+            "mutation {{ castSeek(sessionId:\"{session_id}\", position:90) {{ success error session {{ currentTime }} }} }}"
+        ))
+        .await;
+    assert!(sought.errors.is_empty(), "{sought:?}");
+    let uri_after_seek = mock_state.lock().current_uri.clone().unwrap();
+    assert!(
+        uri_after_seek.contains("startSeconds=90"),
+        "{uri_after_seek}"
+    );
+    assert_eq!(f.session_row(&session_id).await.current_position, 90.0);
+
+    // Volume fails cleanly because RenderingControl is missing, without dropping playback.
+    let vol_err = f
+        .execute(format!(
+            "mutation {{ castSetVolume(sessionId:\"{session_id}\", volume:0.5) {{ success error }} }}"
+        ))
+        .await;
+    assert!(
+        !vol_err.errors.is_empty(),
+        "missing RenderingControl must return actionable error"
+    );
+    assert!(cast.managed_session(&session_id).is_some());
+
+    // Stop succeeds cleanly.
+    let stopped = f
+        .execute(format!(
+            "mutation {{ castStop(sessionId:\"{session_id}\") {{ success error }} }}"
+        ))
+        .await;
+    assert!(stopped.errors.is_empty(), "{stopped:?}");
+
+    server.abort();
     f.services.stop_all().await.unwrap();
 }
