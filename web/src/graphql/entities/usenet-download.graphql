@@ -22,6 +22,12 @@ fragment UsenetDownloadFields on UsenetDownload {
   albumId
   audiobookId
   indexerId
+  showId
+  season
+  trackId
+  chapterId
+  sourceUrl
+  sourceGuid
   postProcessStatus
   createdAt
   updatedAt

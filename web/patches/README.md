@@ -1,13 +1,13 @@
 # Glass UX patch
 
-`glass-ux@0.19.5.patch` is registered in `pnpm-workspace.yaml` and the lockfile.
+`glass-ux@0.20.1.patch` is registered in `pnpm-workspace.yaml` and the lockfile.
 It contains three bounded DataTable additions, one media player addition, one EntityIdentity
 correction, one EntitySettingsDialog addition and the TV remote's table context.
 
-Checked against 0.19.2–0.19.5 on 2026-11-10: none of these was adopted upstream, and none of the
-files the patch touches changed between 0.19.1 and 0.19.5, so the regenerated patch is byte-for-byte
-the 0.19.1 one (same `patch_hash`). 0.19.1 had already adopted the settings dialog's `identity`
-header, which was dropped then. Still patched:
+Checked against 0.19.6–0.20.1 on 2026-12-17: none of these was adopted upstream; the patch was
+rebased onto 0.20.1's updated DataTable (rotated headers/column groups/summary rows),
+EntityIdentity (avatar/tags header), and EntitySettingsDialog (tab layouts). 0.19.1 had already
+adopted the settings dialog's `identity` header, which was dropped then. Still patched:
 
 - Native focus inside a grid synchronizes its active row, so virtualization retains
   the focused alphabet-jump target or row control. Portaled controls are excluded by

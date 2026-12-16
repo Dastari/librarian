@@ -11,6 +11,18 @@
 
 ## Active exceptions
 
+### RUSTSEC-2026-0543 — chrono 0.4.46 maintenance status
+
+The backend/security maintainers own this exception through 2027-01-31. The advisory
+covers every published version. Librarian uses chrono for GraphQL dates, SQLite values
+and scheduling. The dependency also comes through async-graphql, sqlx and librqbit-dht.
+Changing those types requires a coordinated migration with tests for existing stored
+timestamps, API serialization and schedule boundaries.
+
+Only cargo-deny's maintenance notice for this ID is excepted. Keep cargo audit reporting
+the notice and retain all vulnerability checks. Reassess at the next ORM or async-graphql
+upgrade or when a maintained compatible replacement becomes available, whichever comes first.
+
 ### RUSTSEC-2023-0071 — `rsa` 0.9.10 (lockfile-only)
 
 - **Owner:** Librarian backend/security maintainers.

@@ -105,10 +105,10 @@ async fn set_state(db: &Database, torrent: &Torrent, state: &str) {
     .unwrap();
 }
 
-/// A torrent change reaches each linked parent exactly once, and the 10-second runtime sync
+/// A torrent change reaches each linked parent once per authorization path, and the 10-second runtime sync
 /// that produces those changes writes no parent row.
 #[tokio::test]
-async fn torrent_sync_writes_no_parent_rows_and_each_parent_hears_once() {
+async fn torrent_sync_writes_no_parent_rows_and_each_path_hears_once() {
     let db = database(true).await;
     let (owner, lib, performer, record) = music_fixture(&db).await;
     let song = track(&db, &record, None).await;
@@ -158,17 +158,30 @@ async fn torrent_sync_writes_no_parent_rows_and_each_parent_hears_once() {
         set_state(&db, &row, state).await;
     }
 
-    let thrice = |id: &str| vec![event(id, Some("Torrent")); 3];
-    assert_eq!(drain!(movies), thrice(&film.id));
-    assert_eq!(drain!(shows), thrice(&series.id));
-    assert_eq!(drain!(episodes), thrice(&ep.id));
-    assert_eq!(drain!(tracks), thrice(&song.id));
-    assert_eq!(drain!(chapters), thrice(&part.id));
-    assert_eq!(drain!(albums), thrice(&record.id));
-    assert_eq!(drain!(audiobooks), thrice(&book.id));
-    assert_eq!(drain!(artists), thrice(&performer.id));
-    // The library is reachable by a dozen routes and still hears each change once.
-    assert_eq!(drain!(libraries), thrice(&lib.id));
+    // The ORM retains distinct authorization paths. For example a caller may
+    // see the direct show link but lack access to an intermediate episode.
+    macro_rules! check_paths {
+        ($rx:expr, $parent:expr, $expected:expr) => {{
+            let mut paths = std::collections::HashMap::new();
+            while let Ok(change) = $rx.try_recv() {
+                assert_eq!(change.event.id, $parent.id);
+                assert_eq!(change.event.source_entity.as_deref(), Some("Torrent"));
+                assert_eq!(change.event.source_id.as_deref(), Some(row.id.as_str()));
+                *paths.entry(change.event.path.clone()).or_insert(0) += 1;
+            }
+            assert_eq!(paths.len(), $expected, "{paths:?}");
+            assert!(paths.values().all(|&n| n == 3), "{paths:?}");
+        }};
+    }
+    check_paths!(movies, film, 1);
+    check_paths!(shows, series, 2);
+    check_paths!(episodes, ep, 1);
+    check_paths!(tracks, song, 1);
+    check_paths!(chapters, part, 1);
+    check_paths!(albums, record, 2);
+    check_paths!(audiobooks, book, 2);
+    check_paths!(artists, performer, 3);
+    check_paths!(libraries, lib, 11);
     let movie_after = Movie::get(db.pool(), &film.id).await.unwrap().unwrap();
     assert_eq!(movie_before.updated_at, movie_after.updated_at);
 }
@@ -205,12 +218,24 @@ async fn movie_stream_hears_file_torrent_cast_changes_once_and_deletes_directly(
     .await;
     let schema =
         async_graphql::Schema::build(Query, async_graphql::EmptyMutation, MovieSubscriptions)
+            .extension(graphql_orm::graphql::input_validation::GeneratedInputValidation)
+            .extension(
+                graphql_orm::graphql::subscriptions::GeneratedSubscriptionAdmission(vec![
+                    "movieChanged",
+                ]),
+            )
             .data(db.clone())
             .finish();
     let request = |user: &User| {
         async_graphql::Request::new(
             "subscription { movieChanged { id action changeKind sourceEntity sourceId } }",
         )
+        .data(graphql_orm::graphql::auth::AuthSubject::from_parts(
+            user.id.clone(),
+            vec!["member".into()],
+            vec![],
+            None,
+        ))
         .data(user.id.clone())
         .data(AuthUser {
             user_id: user.id.clone(),
@@ -547,6 +572,12 @@ async fn deleting_a_target_clears_the_ids_that_pointed_at_it() {
             album_id: Some(record.id.clone()),
             audiobook_id: Some(book.id.clone()),
             indexer_id: None,
+            show_id: None,
+            season: None,
+            track_id: None,
+            chapter_id: None,
+            source_url: None,
+            source_guid: None,
             post_process_status: None,
             completed_at: None,
         },

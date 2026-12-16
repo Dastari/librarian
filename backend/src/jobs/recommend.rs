@@ -148,6 +148,7 @@ fn budget_spend(requests: u32) {
 /// Spend `requests` from the hourly search budget if they fit, for searches made outside a lookup:
 /// the air-time pass (Q113). One budget covers recommendations and air-time searches, so neither
 /// can burst past `auto_download.hourly_search_budget`.
+#[allow(dead_code)]
 pub(crate) fn take_search_budget(requests: u32, per_hour: u32) -> bool {
     let Ok(mut budget) = BUDGET.lock() else {
         return false;
@@ -396,6 +397,7 @@ async fn catalogue_releases(
     }
     let items = match RssFeedItem::query(db.pool())
         .filter(filter)
+        .with_max_limit(400)
         .limit(400)
         .fetch_all()
         .await

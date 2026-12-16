@@ -6,7 +6,13 @@ import { resolvePlaybackSource, type PlaybackSource } from "@/lib/api/urls";
 import { useMediaSource } from "../useMediaSource";
 
 const hls = vi.hoisted(() => ({ instances: [] as Array<{
-  emit: (event: string, data?: { fatal: boolean; type: string; details?: string }) => void;
+  emit: (event: string, data?: {
+    fatal?: boolean;
+    type?: string;
+    details?: string;
+    response?: { code?: number };
+    networkDetails?: { getResponseHeader?: (name: string) => string | null; headers?: { get?: (name: string) => string | null } };
+  }) => void;
   startLoad: ReturnType<typeof vi.fn>;
   recoverMediaError: ReturnType<typeof vi.fn>;
   destroy: ReturnType<typeof vi.fn>;
@@ -16,18 +22,18 @@ vi.mock("@/lib/api/urls", () => ({ resolvePlaybackSource: vi.fn() }));
 vi.mock("hls.js", () => ({
   default: class {
     static isSupported = () => true;
-    static Events = { ERROR: "error", MEDIA_ATTACHED: "attached" };
+    static Events = { ERROR: "error", MEDIA_ATTACHED: "attached", FRAG_LOADED: "fragLoaded" };
     static ErrorTypes = { NETWORK_ERROR: "network", MEDIA_ERROR: "media" };
-    static ErrorDetails = { MANIFEST_LOAD_ERROR: "manifestLoadError", MANIFEST_LOAD_TIMEOUT: "manifestLoadTimeOut" };
-    handlers = new Map<string, (event: string, data?: { fatal: boolean; type: string; details?: string }) => void>();
+    static ErrorDetails = { MANIFEST_LOAD_ERROR: "manifestLoadError", MANIFEST_LOAD_TIMEOUT: "manifestLoadTimeOut", FRAG_LOAD_ERROR: "fragLoadError" };
+    handlers = new Map<string, (event: string, data?: unknown) => void>();
     startLoad = vi.fn();
     recoverMediaError = vi.fn();
     destroy = vi.fn();
     loadSource = vi.fn();
     constructor() { hls.instances.push(this); }
-    on(event: string, handler: (event: string, data?: { fatal: boolean; type: string; details?: string }) => void) { this.handlers.set(event, handler); }
+    on(event: string, handler: (event: string, data?: unknown) => void) { this.handlers.set(event, handler); }
     attachMedia() { this.emit("attached"); }
-    emit(event: string, data?: { fatal: boolean; type: string; details?: string }) { this.handlers.get(event)?.(event, data); }
+    emit(event: string, data?: unknown) { this.handlers.get(event)?.(event, data); }
   },
 }));
 
@@ -78,6 +84,47 @@ describe("choosing how to play a stream", () => {
     act(() => hls.instances[0]!.emit("error", { fatal: true, type: "network", details: "manifestLoadError" }));
     expect(hls.instances[0]!.loadSource).toHaveBeenCalledTimes(2);
     expect(result.current.error).toBeNull();
+  });
+});
+
+describe("resuming beyond what a growing playlist lists", () => {
+  it("waits for the playlist to reach the position before attaching, and reports progress", async () => {
+    const lists = [1, 3, 7];
+    const fetch = vi.fn(async () => {
+      const segments = lists.shift() ?? 7;
+      return new Response(`#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n${"#EXTINF:6.0,\nseg.ts\n".repeat(segments)}`, { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetch);
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.mocked(resolvePlaybackSource).mockResolvedValue(source("/playlist.m3u8", true));
+    const { result } = renderHook(() => useMediaSource("file", element, 36));
+    await waitFor(() => expect(result.current.preparing).toBe(6));
+    expect(hls.instances).toHaveLength(0);
+    expect(result.current.source).toBeNull();
+    // Pausing and progress are held off while it waits.
+    expect(result.current.isTransitioning()).toBe(true);
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    await waitFor(() => expect(result.current.preparing).toBe(18));
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    await waitFor(() => expect(result.current.source?.url).toBe("/playlist.m3u8"));
+    expect(result.current.preparing).toBeUndefined();
+    expect(hls.instances).toHaveLength(1);
+    act(() => audio.dispatchEvent(new Event("loadedmetadata")));
+    expect(audio.currentTime).toBe(36);
+    vi.useRealTimers();
+  });
+
+  it("stops waiting when the source changes, without attaching the old one", async () => {
+    const fetch = vi.fn(async () => new Response("#EXTM3U\n#EXTINF:6.0,\nseg.ts\n", { status: 200 }));
+    vi.stubGlobal("fetch", fetch);
+    vi.mocked(resolvePlaybackSource).mockResolvedValueOnce(source("/slow.m3u8", true)).mockResolvedValueOnce(source("/direct"));
+    const { result, rerender } = renderHook(({ id }) => useMediaSource(id, element, 36), { initialProps: { id: "slow" } });
+    await waitFor(() => expect(result.current.preparing).toBe(6));
+    const signal = (fetch.mock.calls[0] as unknown as [string, RequestInit])[1].signal!;
+    rerender({ id: "other" });
+    expect(signal.aborted).toBe(true);
+    await waitFor(() => expect(result.current.source?.url).toBe("/direct"));
+    expect(hls.instances).toHaveLength(0);
   });
 });
 
@@ -230,5 +277,68 @@ describe("useMediaSource generations", () => {
     await waitFor(() => expect(resolvePlaybackSource).toHaveBeenCalledTimes(3));
     act(() => audio.dispatchEvent(new Event("loadedmetadata")));
     expect(audio.currentTime).toBe(25);
+  });
+
+  it("honours Retry-After on fatal 503 segment responses and resets the budget once a fragment loads", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      vi.mocked(resolvePlaybackSource).mockResolvedValue(source("/hls", true));
+      const { result } = renderHook(() => useMediaSource("file", element));
+      await waitFor(() => expect(hls.instances).toHaveLength(1));
+      const instance = hls.instances[0]!;
+      const busy = (retryAfter: string) => ({
+        fatal: true,
+        type: "network",
+        details: "fragLoadError",
+        response: { code: 503 },
+        networkDetails: { getResponseHeader: (name: string) => (name === "Retry-After" ? retryAfter : null) },
+      });
+
+      act(() => instance.emit("error", busy("3")));
+      expect(instance.startLoad).not.toHaveBeenCalled();
+      expect(result.current.error).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(2900); });
+      expect(instance.startLoad).not.toHaveBeenCalled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(instance.startLoad).toHaveBeenCalledTimes(1);
+
+      // A successful fragment resets the busy retry budget for later seeks.
+      act(() => instance.emit("fragLoaded"));
+      for (let i = 0; i < 5; i += 1) {
+        act(() => instance.emit("error", busy("1")));
+        await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+      }
+      expect(instance.startLoad).toHaveBeenCalledTimes(6);
+      expect(result.current.error).toBeNull();
+
+      // Persistent 503s still terminate cleanly so Retry is offered.
+      act(() => instance.emit("error", busy("1")));
+      expect(result.current.error).toMatch(/still preparing/i);
+      expect(instance.destroy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels a pending 503 retry timer when the source changes or unmounts", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      vi.mocked(resolvePlaybackSource).mockResolvedValue(source("/hls", true));
+      const { unmount } = renderHook(() => useMediaSource("file", element));
+      await waitFor(() => expect(hls.instances).toHaveLength(1));
+      const instance = hls.instances[0]!;
+      act(() => instance.emit("error", {
+        fatal: true,
+        type: "network",
+        details: "fragLoadError",
+        response: { code: 503 },
+        networkDetails: { headers: { get: (name: string) => (name === "Retry-After" ? "2" : null) } },
+      }));
+      unmount();
+      await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+      expect(instance.startLoad).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

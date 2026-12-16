@@ -139,6 +139,13 @@ describe("download details dialog", () => {
     expect(await screen.findByText(/a\.mkv, b\.mkv/)).toBeInTheDocument();
   });
 
+  it("shows persisted needs_review ambiguity reasons as a visible notice", async () => {
+    const row = download();
+    row.record = { ...row.record, postProcessStatus: "needs_review", postProcessError: "Multiple competing video files matched S01E04; manual review required" };
+    mount(row);
+    expect(await screen.findByText("Multiple competing video files matched S01E04; manual review required")).toBeInTheDocument();
+  });
+
   it("updates live values in place and closes through its own control", async () => {
     const row = download(); const onClose = vi.fn();
     const view = mount(row, onClose);

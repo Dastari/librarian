@@ -79,7 +79,48 @@ async fn serve_artwork(
                 .into_response();
         }
     }
-    let db_artwork_type = normalize_artwork_type(&artwork_type);
+    artwork_body(
+        &state,
+        &headers,
+        &entity_type,
+        &entity_id,
+        &artwork_type,
+        &query,
+    )
+    .await
+}
+
+/// The cached picture for an entity a caller is already allowed to see, at an
+/// optional width. Used for Cast receivers, whose grant authorizes the file
+/// (`api::media::cast_artwork`).
+pub(crate) async fn artwork_response(
+    state: &AppState,
+    entity_type: &str,
+    entity_id: &str,
+    artwork_type: &str,
+    width: Option<u32>,
+) -> axum::response::Response {
+    let query = ArtworkQuery { w: width, v: None };
+    artwork_body(
+        state,
+        &HeaderMap::new(),
+        entity_type,
+        entity_id,
+        artwork_type,
+        &query,
+    )
+    .await
+}
+
+async fn artwork_body(
+    state: &AppState,
+    headers: &HeaderMap,
+    entity_type: &str,
+    entity_id: &str,
+    artwork_type: &str,
+    query: &ArtworkQuery,
+) -> axum::response::Response {
+    let db_artwork_type = normalize_artwork_type(artwork_type);
     let entity_kind = entity_type.to_ascii_lowercase();
 
     let Some(storage) = state.services.get_storage().await else {
@@ -93,7 +134,7 @@ async fn serve_artwork(
     let artwork = ArtworkService::new(state.db.clone(), storage.clone());
 
     let entry = match artwork
-        .ensure_cached(&entity_kind, &entity_id, db_artwork_type)
+        .ensure_cached(&entity_kind, entity_id, db_artwork_type)
         .await
     {
         Ok(Some(entry)) => entry,
@@ -161,7 +202,7 @@ async fn serve_artwork(
             StatusCode::NOT_MODIFIED,
             [
                 (header::ETAG, etag),
-                (header::CACHE_CONTROL, cache_control(&query)),
+                (header::CACHE_CONTROL, cache_control(query)),
             ],
         )
             .into_response();
@@ -197,7 +238,7 @@ async fn serve_artwork(
                         .clone()
                         .unwrap_or_else(|| "application/octet-stream".to_string()),
                 ),
-                (header::CACHE_CONTROL, cache_control(&query)),
+                (header::CACHE_CONTROL, cache_control(query)),
                 (header::ETAG, etag),
                 (header::VARY, "Cookie, Authorization".to_string()),
                 (

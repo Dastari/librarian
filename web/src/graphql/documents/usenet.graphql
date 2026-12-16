@@ -1,0 +1,60 @@
+# Usenet (NZB) downloads: server-filtered, server-sorted list with linked targets,
+# counts for presets, and explicit cancellation (design.md Q172, Q173).
+query UsenetDownloadsTable($where: UsenetDownloadWhereInput, $orderBy: [UsenetDownloadOrderByInput!], $page: PageInput) {
+  usenetDownloads(where: $where, orderBy: $orderBy, page: $page) {
+    edges {
+      node {
+        ...UsenetDownloadFields
+        library {
+          id
+          name
+          libraryType
+        }
+        movie {
+          id
+          title
+          year
+        }
+        episode {
+          id
+          showId
+          season
+          episode
+          title
+          show {
+            id
+            name
+          }
+        }
+        album {
+          id
+          name
+        }
+        audiobook {
+          id
+          title
+        }
+      }
+    }
+    pageInfo {
+      hasNextPage
+      totalCount
+    }
+  }
+}
+
+query UsenetDownloadCounts {
+  all: usenetDownloads(page: { limit: 1, offset: 0 }) { pageInfo { totalCount } }
+  active: usenetDownloads(where: { state: { inList: ["queued", "downloading", "verifying", "repairing", "importing"] } }, page: { limit: 1, offset: 0 }) { pageInfo { totalCount } }
+  completed: usenetDownloads(where: { state: { eq: "completed" } }, page: { limit: 1, offset: 0 }) { pageInfo { totalCount } }
+  failed: usenetDownloads(where: { or: [{ state: { eq: "failed" } }, { postProcessStatus: { inList: ["failed", "needs_review"] } }] }, page: { limit: 1, offset: 0 }) { pageInfo { totalCount } }
+  cancelled: usenetDownloads(where: { state: { eq: "cancelled" } }, page: { limit: 1, offset: 0 }) { pageInfo { totalCount } }
+}
+
+mutation CancelUsenetDownload($id: String!, $blocklist: Boolean) {
+  cancelUsenetDownload(id: $id, blocklist: $blocklist) {
+    success
+    error
+    blocklisted
+  }
+}

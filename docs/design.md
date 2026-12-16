@@ -18,7 +18,7 @@ Librarian is a locally hostable media library management system with a built-in 
 - Auto-download for missing items (episodes/chapters/tracks/movies)
 - Automatic organization into a configurable naming structure
 - Persistent video player (YouTube-like) and music player (Spotify-like)
-- Casting support: **Chromecast/Google Cast**; DLNA discovery is informational only
+- Casting support: **Chromecast/Google Cast** and **DLNA** renderers with verified `AVTransport` (Q161)
 - Local-first storage and offline usage
 
 ### Movie Collections Behavior
@@ -191,8 +191,9 @@ Librarian's currently supported acquisition paths converge into the same pipelin
 - **RSS feeds** (`RssFeed`, admin-managed in Settings › Sources beside the indexers) are polled by the
   auto-download worker, kept as a catalogue of what is available (Q90–Q92) and matched exactly against wanted shows
   and movies (Q82); source definitions remain separate
-- **Usenet/IRC:** not currently supported acquisition paths; settings or entities must not be presented
-  as a working downloader
+- **Usenet** (built-in NNTP downloader, Q158): Newznab indexers (NZBGeek-compatible) plus admin-managed news
+  servers; NZBs are fetched, verified and repaired with PAR2, unpacked and imported like torrents
+- **IRC:** not a supported acquisition path; settings or entities must not be presented as a working downloader
 - **Manual Download** and direct add
 - **Library Scanning** (existing files on disk)
 
@@ -208,7 +209,7 @@ The `schedule_sync` service refreshes seven days of TVmaze country broadcast/loc
 
 `jobs::auto_download` is the single search-and-grab path (scheduled loop, `triggerAutoDownload`, and `searchMissing` all run it):
 
-- **What is hunted** is decided by `autoDownloadMode` on the parent Show/Album/Audiobook; movies keep `monitored` + `wanted`. `NONE` never hunts, `WANTED` hunts only children flagged `wanted`, and `ALL` treats every missing, non-ignored, already-aired/released child as wanted — flipping `wanted = true` on those rows so status reflects reality (a future episode becomes wanted on its own once its air date passes). `autoDownload` stays the master switch and is normalised against the mode on read: mode `NONE` implies `autoDownload = false`, any other mode implies `true`.
+- **What is hunted** is decided by `autoDownloadMode` on the parent Show/Album/Audiobook; movies keep `monitored` + `wanted`. `NONE` never hunts, `WANTED` hunts only children flagged `wanted`, `FUTURE` (shows) hunts episodes airing on or after the show's `monitorFrom` plus any flagged `wanted`, and `ALL` treats every missing, non-ignored, already-aired/released child as wanted — `ALL` and `FUTURE` flip `wanted = true` on the rows they select so status reflects reality (a future episode becomes wanted on its own once its air date passes). `autoDownload` stays the master switch and is normalised against the mode on read: mode `NONE` implies `autoDownload = false`, any other mode implies `true`. Nothing is enrolled by importing or scanning (Q157); the choice and the scope preview are in Q158 and Q159.
 - **Season packs** are hunted first when a season has at least 3 missing episodes or at least half its aired episodes missing *and* the profile allows packs. Both "Show S02" and "Show Season 2" are queried; a grabbed pack sets `season` and `showId` on the `Torrent` row and suppresses per-episode grabs for that season until it resolves. Only if no pack is grabbed does the job fall back to per-episode searches.
 - **Search backoff**: a target is not re-searched more often than every 6 hours. The per-target timestamps live in the `auto_download.search_state` app setting so a restart does not reset them. `searchMissing` ignores the backoff.
 - **Seeding obligations**: a grab records the source's `minimumRatio` and `minimumSeedTime` (seconds, stored as `Torrent.minimumSeedTimeMinutes`) so the seeding-policy loop can honour a private tracker's floor. Share ratio is computed from `Torrent.uploadedBytesTotal`, a cumulative counter the db-sync loop keeps monotonic across restarts (librqbit's `uploadedBytes` is per-session and resets), never from the session counter alone.
@@ -221,7 +222,7 @@ types reserved for future protocols are schema vocabulary, not a claim that thos
 
 #### Source Types
 - **Torrent Indexer** — Private/public torrent trackers (e.g., IPTorrents)
-- **Usenet Indexer** — reserved schema value; unavailable without an NNTP/NZB acquisition client
+- **Usenet Indexer** — a Newznab API (definition `newznab`, e.g. NZBGeek); downloads need an enabled news server (Q158)
 - **RSS Feed** — an `RssFeed` row polled on its own interval (Q82); only admins may create or edit one, because
   the server fetches its address. Shown and added in Settings › Sources as a kind of source, but stored as its own
   entity (Q90). Separate from the `RssFeed` source-type vocabulary
@@ -308,12 +309,18 @@ The system must optimize for these real user expectations:
   language prepares an independent HLS variant and preserves the current position and pause state.
   Embedded, sidecar and downloaded text subtitles are delivered as authorized WebVTT with an
   optional timing offset; picture subtitles (PGS, VobSub) are burned into an on-demand transcode
-  (Q118–Q120). Lyrics: Q121.
+  (Q118–Q120, Q161). Lyrics: Q121.
 - **Resume**: checkpoints are personal and tied to the media file. Playback sessions retain the
   actual episode or audiobook parent identity; switching sources must not copy another file's position.
 - **Receiver access**: Cast grants bind the issuing login session, media owner and receiver
   address/device/port. Every receiver fetch and checkpoint rechecks current authority. Grants last
   the known duration plus two hours, bounded to 4–24 hours; longer use requires recasting.
+- **Receiver delivery**: each receiver is sent the server address that reaches it, receiver CORS
+  is granted only to requests carrying a valid grant, and files are cast as the type analysis
+  measured (Q157).
+- **Receiver sessions**: one pooled connection per receiver with reconnect and backoff, failures
+  shown as what to do next, and a LOAD with title, artwork, length, text subtitles and a signed
+  quality ceiling (Q158).
 
 ---
 
@@ -792,6 +799,8 @@ The system does NOT automatically trigger an upgrade download.
 6. The source file is hardlinked into the library path, or copied if hardlink fails; the torrent source file is never moved/deleted
 7. Only after hardlink/copy succeeds, `MediaFile` is updated with `LibraryId`, target id, `Path`, and `RelativePath`, analysis is queued, and `PendingFileMatch.copied_at` is set
 8. `Torrent.post_process_status` is updated from actual processed/failed counts
+9. A different file already at the target is never replaced: the file is skipped with a "Torrent import conflict skipped" notification and counts as failed (so a pack with other imports ends `partial`). The library's record for the file that is there is left alone, and the download keeps its own unassigned record; only a target that is this download's file (a re-import of a hard link) takes over the library's record
+10. With `auto_organize=false` the import still places the file at the naming pattern's path (that is where an import lands); what is off is moving files a scan finds, so a rescan after the import moves nothing. `tests/torrent_acquisition.rs` follows search and feed grabs through to analysed, subtitled, playable episodes on a local library and a simulated share
 
 ### Q33: What happens if torrent completion processing fails?
 **Answer:** Pipeline-level failures set `Torrent.post_process_status = failed` and keep error details. Per-file failures leave or update `PendingFileMatch` with the copy/match error and produce `partial` or `unmatched` status rather than throwing away successful imports.
@@ -1060,7 +1069,7 @@ remain ordinary generated notification mutations.
 ### Q56: How does the generic Torznab/Newznab client source (`sources/definitions/torznab.rs`) resolve categories and capabilities before it has ever queried the indexer?
 **Answer:** `TorznabSource` is constructed with a conservative, generic `SourceCapabilities` (search + TV/movie/music/book search with common ID params; categories = the six round-thousands Torznab buckets, or the configured `DefaultCategories` setting if present) computed synchronously at construction time, since the `Source::capabilities()` trait method is synchronous (`&self -> &SourceCapabilities`) and can't await a network call. `test_connection()` calls `t=caps`, parses `<categories>`/`<searching>` into a real `SourceCapabilities` (an *identity* `CategoryMapping` table: `tracker_id == torznab_cat` as strings, since a genuine Torznab endpoint already speaks the standard numbering), and caches it once via `OnceLock` — it is never re-fetched for the lifetime of that source instance (a fresh instance is created on every `SourcesService` reload, so this isn't a "permanently stale" problem). If `t=caps` errors, returns a Newznab `<error>` other than an auth failure (code 100/101), or fails to parse, the source fails **soft**: it keeps the constructor-time fallback capabilities and `test_connection()` still returns `Ok(true)` (only an actual HTTP failure or an auth-error code returns `Ok(false)`). One practical consequence: category requests made *before* a successful `t=caps` call get mapped to their parent round-thousands bucket (e.g. requesting Torznab cat `5030` maps to `"5000"` in the outbound `cat=` param) rather than the indexer's real subcat id, via the existing `SourceCapabilities::map_torznab_to_tracker` parent-bucket fallback (reused, not reimplemented) — this is intentional and covered by `torznab::tests::build_query_params_includes_core_fields`.
 
-`TorznabSource::tracker_type()` always returns `TrackerType::Private` (there's no protocol-level signal to distinguish public/private Torznab-proxied indexers, and requiring an `ApiKey` credential is the closer semantic fit of the three variants). Scope is intentionally `SourceType::TorrentIndexer` only — real Newznab/usenet (NZB download + NNTP posting) is an explicit Tier-2 follow-on per `docs/tier1-features-plan.md` §3, since no NNTP client exists anywhere in this codebase.
+`TorznabSource::tracker_type()` always returns `TrackerType::Private` (there's no protocol-level signal to distinguish public/private Torznab-proxied indexers, and requiring an `ApiKey` credential is the closer semantic fit of the three variants). Scope is intentionally `SourceType::TorrentIndexer` only — real Newznab/usenet (NZB download + NNTP posting) is an explicit Tier-2 follow-on per `docs/tier1-features-plan.md` §3, since no NNTP client existed then. Usenet indexers now use the same parser through the `newznab` definition (`TorznabSource::into_usenet`, Q158).
 
 ### Q57: How does the backend decide whether a media file needs HLS remuxing or transcoding for browser playback?
 **Answer:** `api/media.rs`'s `needs_transcode(container, video_codec, audio_codec) -> TranscodeDecision` (`None`/`Remux`/`Transcode`), computed from three independent predicates:
@@ -1070,11 +1079,12 @@ remain ordinary generated notification mutations.
 | yes | yes | yes | `None` — direct play via `/stream` |
 | no | yes | yes | `Remux` — stream-copy repackage into HLS (`-c copy`), no re-encode |
 | — | no | — | `Transcode` — full re-encode (`-c:v libx264 -c:a aac`) |
-| — | — | no | `Transcode` |
+| — | H.264 | no | `AudioTranscode` — video copied, audio converted to AAC (Q157) |
+| — | other | no | `Transcode` |
 
 "Container OK" means ffprobe's `format_name` contains `mp4`/`webm`/`mp3` **and does not contain `matroska`** — ffprobe reports the same `format_name` (`"matroska,webm"`) for both genuine WebM and Matroska/MKV files (WebM is a constrained Matroska profile using the same demuxer), so a real MKV file cannot be distinguished from a real WebM file by container name alone; treating any `matroska`-containing name as incompatible correctly catches the common MKV-rip case at the cost of conservatively remuxing rare standalone `.webm` files too (still fully correct, just not the fastest path). Unknown video/audio codec (`None`, e.g. an audio-only or video-only stream) defaults to "assume compatible"; unknown container defaults to "assume incompatible" — so a file with no probed data at all resolves to `Remux`, not `Transcode`.
 
-`GET /api/media/{id}/info` exposes this as `needs_hls: bool`, `transcode_decision: "none"|"remux"|"transcode"`, and `playback_url` (either `/stream` or `/hls/playlist.m3u8`), so the frontend never re-implements the codec logic.
+`GET /api/media/{id}/info` exposes this as `needs_hls: bool`, `transcode_decision: "none"|"remux"|"audio_transcode"|"transcode"`, and `playback_url` (either `/stream` or `/hls/playlist.m3u8`), so the frontend never re-implements the codec logic.
 
 ### Q58: Does casting use the same transcode decision as browser playback?
 **Answer:** No — deliberately separate. `CastService::decide_playback` produces `DIRECT`, `REMUX`,
@@ -1120,8 +1130,8 @@ analysis-issue facts and the frontend consumes the generated `ContentStatus` con
 reimplementing the reducer.
 
 ### Q65: Which unfinished platform/source capabilities may the product advertise?
-**Answer:** Only qualified capabilities. Usenet/NNTP acquisition, automated archive extraction,
-first-party AirPlay control, DLNA AVTransport playback, and Windows service/tray lifecycle are not
+**Answer:** Only qualified capabilities. Automated archive extraction (outside the torrent and
+Usenet imports), first-party AirPlay control, DLNA AVTransport playback, and Windows service/tray lifecycle are not
 currently supported and must be labelled unavailable or omitted from product promises. DLNA devices may
 remain visible as `discoveryOnly`; Safari may expose its own media-element AirPlay control, but this is
 not a Librarian protocol adapter. These capabilities become supported only after their automated
@@ -1147,7 +1157,7 @@ when the filesystem can provide one. If a filesystem cannot provide modification
 fallback signal.
 
 ### Q68: What does `autoDownloadMode` mean for a Show/Album/Audiobook, and how does it relate to `autoDownload`?
-**Answer:** `autoDownloadMode` is authoritative and `autoDownload` is the normalised master switch. `NONE` = never hunt (implies `autoDownload = false`); `WANTED` = hunt only children already flagged `wanted`; `ALL` = every child that is missing (no `mediaFileId`), not `ignored`, and already aired/released is automatically treated as wanted — `jobs::auto_download` writes `wanted = true` on those rows through the entity layer so the stored status matches what the hunt is doing, which also means a future episode becomes wanted by itself once it has aired and its grace period (Q81) has passed. Items with no air/release date at all are treated as released (back-catalogue entries frequently have none). Movies are unchanged: `monitored` + `wanted`. The job normalises the pair on read (`normalize_auto_download`); the frontend sets both fields together.
+**Answer:** `autoDownloadMode` is authoritative and `autoDownload` is the normalised master switch. `NONE` = never hunt (implies `autoDownload = false`); `WANTED` = hunt only children already flagged `wanted`; `FUTURE` (shows only; albums and audiobooks treat it as `WANTED`) = episodes airing on or after `Show.monitorFrom`, plus any flagged `wanted` (Q158); `ALL` = every child that is missing (no `mediaFileId`), not `ignored`, and already aired/released is automatically treated as wanted — `jobs::auto_download` writes `wanted = true` on those rows through the entity layer so the stored status matches what the hunt is doing, which also means a future episode becomes wanted by itself once it has aired and its grace period (Q81) has passed. Items with no air/release date at all are treated as released (back-catalogue entries frequently have none). Movies are unchanged: `monitored` + `wanted`. The job normalises the pair on read (`normalize_auto_download`); the frontend sets both fields together.
 
 ### Q69: How often may the same wanted item be searched for?
 **Answer:** At most once every `auto_download.search_backoff_minutes` (default 360, i.e. 6 hours) per target, or every `auto_download.air_retry_minutes` (default 60) while an episode is inside its post-air window (Q81). `jobs::auto_download` keeps a `target key -> last searched at` map in the `auto_download.search_state` app setting (written through the `AppSetting` entity, so it survives restarts and is visible/clearable in settings). Keys are `episode:<id>`, `movie:<id>`, `track:<id>`, `audiobook:<id>` and `show:<id>:s<season>` for season packs; entries older than 30 days are pruned on write. The `searchMissing` mutation and the retry sweep's re-hunt ignore the backoff, so a user pressing "search" always gets a real search.
@@ -2276,8 +2286,8 @@ language, its flags and where it came from ("English · SDH · Downloaded"). SDH
   frame with libx264, so an overlay adds little cost: `burnSubtitle=<subtitle id>` on `/info`, the playlist and the
   segments makes the variant an on-demand transcode, with `-filter_complex [0:v:0][0:<index>]overlay=eof_action=pass`. A
   local VobSub sidecar is added as a second, equally seeked input (`[1:s:0]`). The burn-in is part of the session key, so
-  it is its own variant, and seeking and resuming work as with any other transcode. Limits: only for files with a known
-  length (others answer 422). Not for casting (a receiver plays what its session chose). Not for a VobSub sidecar on a
+  it is its own variant, and seeking and resuming work as with any other transcode. A file with no known length is
+  encoded start to finish with the subtitle instead (Q161). Not for casting (a receiver plays what its session chose). Not for a VobSub sidecar on a
   share, because ffmpeg opens its `.sub` by name next to the `.idx`, which a loopback URL cannot provide. Embedded picture
   streams on a share do work. The player lists picture subtitles under "Burned into the picture", and choosing one
   restarts the stream from the same position.
@@ -2322,9 +2332,9 @@ generated mutations. It is deleted with its file (`cleanup_media_file_dependents
 taken every 10 seconds, or less often for a long file so no file needs more than 360 (a two-hour film gets one every 20 s);
 tiles are 240 px wide (at most 180 px tall), shaped like the picture inside any black bars (Q123), which are cropped away
 first, and use the stream's display aspect ratio, so anamorphic files are not squashed. Ten by ten tiles make a sheet, so a
-film has a few sheets and the last may have fewer rows. Each frame is one ffmpeg run with a fast seek (`-ss` before `-i`,
-`-noaccurate_seek`) that decodes one keyframe (`-skip_frame nokey`) near the middle of its tile's stretch, single-threaded at
-the lowest CPU priority, so a film on a share is never read end to end; HDR frames are tone-mapped when ffmpeg has `zscale`.
+film has a few sheets and the last may have fewer rows. Each frame is a fast seek (`-ss` before `-i`, `-noaccurate_seek`)
+that decodes one keyframe (`-skip_frame nokey`) near the middle of its tile's stretch, single-threaded at the lowest CPU
+priority, so a film on a share is never read end to end; several seek points share one ffmpeg run (Q159); HDR frames are tone-mapped when ffmpeg has `zscale`.
 The raw frames are drawn into sheets in the backend (`image`); a missing frame repeats the one before, and more than a quarter
 missing gives no storyboard. Sheets are cached at `<CACHE_PATH>/storyboards/<file>/<key>/<n>.jpg`, where the key hashes the
 file's id, size, modification time, layout and crop, and older sets for the file are removed. `MediaFile.storyboard`
@@ -2332,7 +2342,7 @@ file's id, size, modification time, layout and crop, and older sets for the file
 `GET /api/media/{file}/storyboard/{key}/{n}.jpg` serves them to the file's owner or an admin, like the other media routes,
 with `Cache-Control: private, max-age=31536000, immutable` because a key never names other pictures. The player gives Glass's
 `storyboard` for one sheet and its `thumbnail` callback, which also picks the sheet, for several. If the cache is cleared,
-the sheets 404 until the file changes or its `previewsCheckedAt` is cleared.
+the sheets 404 until the file is next played, which queues it again (Q159).
 
 ### Q123: How are black bars baked into a video found and used?
 **Answer:** With ffmpeg `cropdetect` in the preview job (Q124), at ten points from 10% to 90% of the file (intros, logos and
@@ -2363,6 +2373,7 @@ analysed but never done, with a 20-second pause after each. Backfill is controll
 either way. A failed job (a share offline, ffmpeg missing) is not tried again for six hours. When a scan sees a file change,
 its `pictureCrop`, `storyboard` and `previewsCheckedAt` are cleared with its analysis, so it is done again. Schema: the three
 `media_files` columns are additive (`picture_crop` and `storyboard` JSON text, `previews_checked_at`).
+How the runs are batched, paced around playback and resumed is Q159.
 
 ### Q125: Why not generate previews in one ffmpeg pass, or re-encode for fill?
 **Answer:** A single pass (`fps=1/10,tile=10x10` or a `select` on keyframes) reads the whole file, which over a share is the
@@ -3301,7 +3312,287 @@ browser) holds a live connection to the server, so a phone anywhere can tell it 
 Connect do; (3) a small helper on the home network that relays discovery and control for DLNA, which browsers
 cannot speak.
 
-### Q157: How does first setup stay one-time, and how are accounts recovered and looked up at scale?
+### Q157: How does a Chromecast reach and play what Librarian sends it?
+**Answer:** Three rules, all on the receiver's side of the LOAD (`services/cast/media_origin.rs`,
+`services/media_type.rs`, `api/media.rs::cast_receiver_cors`).
+- **Address.** There is no single "server IP" on a NAS with a LAN, a VLAN and Docker bridges, so the media
+  origin is chosen per receiver at cast time: `LIBRARIAN_ADVERTISED_MEDIA_URL` when set (a proxy or a DNS
+  name is the operator's call); else the one address the server listens on when `HOST` names one; else the
+  local address of the operating system's route to the receiver (a connected UDP socket, nothing sent).
+  Addresses that cannot work are refused before any session or grant exists, with a message that names the
+  setting to change: a loopback or link-local override, a loopback listener, an IPv6 receiver behind the
+  IPv4-only default listener (`HOST=::` serves both), no route, or a route only through an IPv6 link-local
+  address (a zone cannot travel in a receiver URL). Logs record how the address was chosen and its family,
+  never the address. A dual-stack listener's `::ffff:a.b.c.d` peers match their IPv4 grants.
+- **CORS.** The Default Media Receiver is a page on Google's origin that fetches manifests, segments and
+  ranged files with XHR, so it needs CORS; the app-wide policy (an allowlist with credentials) must not
+  widen for it. A middleware outside that layer handles only `/api/media/{id}/stream` and
+  `/api/media/{id}/hls/...` requests whose query carries `castGrant`. A preflight is answered there after the
+  same grant check a fetch gets (signature, expiry, file, peer address, live session and ownership):
+  `GET, HEAD, OPTIONS`, `Range` among the allowed headers. Other methods get `Access-Control-Allow-Origin: *`
+  and exposed `Content-Length`, `Content-Range`, `Accept-Ranges` and `Content-Type` only when the handler
+  authorized the grant (failures it then produced included, so a receiver can read its 416). No credentials
+  are ever allowed: the URL's grant is the whole authority and works only from the receiver's address. Any
+  other path, a grant-less media request, or a grant that fails gets no receiver CORS.
+- **Ranges and lengths.** `/stream` answers `HEAD`, single ranges, open and suffix ranges, and refuses past-end
+  or multipart ranges with 416 and `bytes */size`. HLS playlists carry `Content-Length`; segments carry it and
+  answer single ranges too. Seeking in HLS is a segment fetch; on-demand transcodes list the whole title.
+- **Types.** One function decides the type for `/stream` and for LOAD. The analysed container and streams win
+  over the name and the stored kind (scans store the bare `video`/`audio`): an MP4 family file with no
+  picture (cover art does not count) is `audio/mp4`, so M4B audiobooks and audio-only MP4 are never sent as
+  video; Ogg (Vorbis or Opus) is `audio/ogg` (`audio/opus` names the RTP payload), WAV `audio/wav`, FLAC
+  `audio/flac`, MP3 `audio/mpeg`, WebM/Matroska audio `audio/webm`/`audio/x-matroska`. Unanalysed files fall
+  back to the extension, then to the stored kind. Video keeps `video/mp4`, `video/webm` and
+  `video/x-matroska`.
+- **Not here:** session controls are Q158. Physical receiver checks are listed in
+  `docs/playback-acceptance.md`.
+
+### Q158: How does Librarian hold a Cast session, and what does LOAD tell the receiver?
+**Answer:** One connection per receiver, failures named for what to do next, and a LOAD that carries the
+title, its length, its subtitles and a quality ceiling (`services/cast/connection.rs`,
+`services/cast/error.rs`, `graphql/entities/cast_load.rs`).
+- **Connections.** A pool keeps one TLS connection per receiver endpoint for LOAD, controls and the 5-second
+  status poll, at most 8 receivers (the longest-idle unused one is evicted). A reused connection that turns
+  out broken is replaced once and the request repeated (every receiver request is safe to repeat); a fresh
+  one that fails, or a timeout, is not. Failed connects back off (0.5 s doubling to 15 s) and requests in the
+  wait fail at once with "retrying". Idle connections are pinged every 5 seconds and closed after 30 seconds
+  unused; stopping the service closes them all. Commands still run through the bounded executor (global
+  slots, per-receiver lock, 15-second deadline).
+- **Failures.** Every receiver failure is one of a few kinds (unreachable, retrying, connection lost, timeout,
+  player would not open, media would not load, refused, session ended, busy, bad reply). People see only the
+  kind's message plus a log reference; the log gets the kind and a redacted detail (no addresses, URLs or
+  grants). A control or poll that finds the receiver no longer has the media session ends the session at once
+  as DISCONNECTED with that reason; connection trouble leaves the monitor's three-strike rule in charge.
+- **Status.** Play, pause and seek read the receiver's status back on the same connection and checkpoint
+  that, so a receiver that is still buffering, or already idle, is shown as it is.
+- **LOAD.** The title, kind and artwork come from the file's movie, episode (with its show), track (with its
+  album) or audiobook, else the file name. Cached artwork is served to the receiver by
+  `/api/media/{id}/cast/artwork?castGrant=`, which shares the receiver CORS of Q157 and picks the picture
+  from the granted file's own title, so a grant reaches no other artwork; a public HTTPS poster is passed as
+  is. The known length is sent; an unknown
+  or zero length is left to the receiver. Every text subtitle (embedded text or a sidecar; never PGS or VobSub)
+  is offered as a WebVTT track through `/api/media/{id}/subtitles/{sid}.vtt?castGrant=`, which shares the
+  receiver CORS of Q157; `castMedia(subtitleId)` picks one at launch and `castSetSubtitle` switches or clears
+  it with `EDIT_TRACKS_INFO`.
+- **Quality.** The receiver's ceiling (2160p/40 Mb/s for Ultra and 4K Google TV, else 1080p/20 Mb/s) is
+  lowered by the chosen Cast quality (2160p 40, 1080p 12, 720p 6, 480p 3 Mb/s). A source over it in height or
+  overall bitrate is transcoded within it (never remuxed, which copies the video), or refused when Cast
+  transcoding is off. Every Cast transcode keeps to the ceiling (`scale` down only, `-maxrate`/`-bufsize`),
+  and the ceiling travels signed in the grant, so a receiver cannot lift it by editing its URL; limited
+  variants are separate transcode sessions.
+
+### Q159: How many transcodes may run at once, and how big may the HLS cache grow?
+**Answer:** Both are bounded and shared across every HLS session and progressive DLNA stream (`services/transcode/limits.rs`, `cache.rs`, `service.rs`).
+- **Slots:** every `ffmpeg` run (HLS on-demand encode, HLS remux, audio-only conversion, packaged fallback, and
+  progressive DLNA remux/transcode) holds one of the single shared `SlotPool`'s `TRANSCODE_MAX_CONCURRENT`
+  slots (default 3). An HLS session owns at most one: a seek, a hardware run's software retry and a packaged
+  run's fallback take over the slot of the run they replace, so none of them queues behind itself. A slot is
+  freed as soon as its run is seen to have ended, is stopped, a progressive DLNA client disconnects or reaches
+  EOF, or its session goes.
+- **Queue:** with every slot taken, up to `TRANSCODE_MAX_QUEUE` combined HLS and progressive DLNA requests
+  (default 8) wait first come, first served for up to 15 s; more are refused at once. A request whose client
+  goes away or whose service stops leaves the queue immediately. While a request (HLS or progressive DLNA)
+  waits, ended HLS runs free their slots immediately and the encoder of an on-demand HLS session nobody has
+  asked anything of for 20 s (a paused player) is stopped to make room; it restarts where it is next asked for.
+  Packaged HLS runs and active progressive DLNA streams are never preempted: they cannot resume mid-file.
+- **Idle encoders:** an on-demand encoder with no request for 90 s is stopped; its segments stay.
+- **Cache:** `{CACHE_PATH}/hls` may hold `TRANSCODE_CACHE_MAX_GB` (default 20 GiB) and its volume must keep
+  `TRANSCODE_CACHE_MIN_FREE_GB` (default 2 GiB) free. Every 10 s, and before an HLS run starts when space is
+  short, the cache is measured with no lock held. Progressive DLNA pipes directly to HTTP without writing to
+  the HLS cache, so it shares the slot/queue budget without being blocked by HLS cache fullness. Over either
+  bound the cache reclaims, in order: directories no session owns (a minute old); whole sessions not asked for
+  within 2 minutes, least recently used first; then segments of on-demand sessions more than 5 behind the one
+  last asked for (re-encoded if someone seeks back). Packaged sessions are never pruned (their playlist lists
+  every segment), and nothing being watched is evicted. If it still cannot get inside its bounds the cache is
+  "full": new HLS runs are refused until a later pass finds room, while segments already on disk keep being
+  served. Restart still wipes the whole `hls/` tree (sessions are in memory only).
+- **Refusals and shutdown:** a run refused for a slot or for space is `503` with `Retry-After` (5 s, or 15 s
+  for a full cache) and `Cache-Control: no-store`, so players back off and retry instead of failing the stream.
+  On `TranscodeService::stop()`, the shared shutdown token wakes and terminates queued waiters and active
+  progressive streams, and both active progressive DLNA and HLS `ffmpeg` children are killed and reaped before
+  stop returns.
+- **Status:** `/healthz` gives signed-in callers `transcodeResources` (aggregate slots in use, queued, HLS
+  sessions, active progressive DLNA streams, cache size and free space against the bounds, and counts of
+  refusals, preemptions, idle stops, evictions and pruned segments). The service health message adds a summary;
+  a full cache reports the service as degraded.
+- **Verification:** `tests/transcode_resources.rs` and `tests/mixed_streaming_budget.rs` (synthetic media;
+  simultaneous HLS + progressive DLNA traffic, aggregate limits, cancellation/disconnect, shutdown and recovery).
+
+### Q160: How do segment requests avoid stalling each other on the session registry?
+**Answer:** The registry's lock guards only in-memory state. `SessionRegistry::plan_segment` snapshots the session
+under a brief lock, checks whether the segment is on disk and how far the encoder has got on the blocking pool with
+no lock held, then re-takes the lock to decide. A generation number, bumped whenever the run changes (restart, idle
+stop, preemption, pruning), discards a decision made from a stale snapshot. Each session remembers how far its run
+is known to have got, so a scan reads only segments written since the last request rather than every segment from
+where the run started. A missing segment the run has already passed (pruned, or deleted) restarts the encoder there
+instead of waiting for a segment that will never be written again. Stopping processes and deleting directories
+(replace, evict, reap) also happen after the lock is released. Verified by
+`tests/transcode_resources.rs::segment_scans_do_not_stall_other_sessions` (40 000 segments, other sessions' request
+latency measured during the scans).
+
+### Q161: How does Librarian resolve DLNA renderers, control playback, and deliver compatible streams?
+**Answer:** Scoped UPnP endpoint resolution, bounded SOAP controls, grant-checked DLNA headers with progressive fallback, and capability-based UI (`services/cast/dlna.rs`, `services/cast/describe.rs`, `api/media.rs`, `services/transcode/`, `web/src/features/casting/castDevice.ts`).
+- **Scoped endpoints (#86).** During SSDP discovery, the UPnP device description (already pinned to the replying LAN IP, fetched via the `LocalService` outbound HTTP policy with no redirects, 3 s timeout and 256 KB cap) is parsed for `<URLBase>` and the root device's `<serviceList>` (falling back to an embedded `MediaRenderer` device only when the root has no `AVTransport`). Relative and absolute `<controlURL>` / `<SCPDURL>` values for `AVTransport`, `RenderingControl` and `ConnectionManager` are resolved against `<URLBase>` (or `LOCATION`) and validated to remain `http://` with no credentials on the discovered renderer's exact literal LAN IP. Any cross-host, loopback, hostname or non-HTTP URL is rejected and recorded as `scopeError`, leaving `playbackSupported = false`. Stored endpoints are re-validated against the device's IP before every SOAP call.
+- **SOAP controls and DIDL-Lite (#86).** `DlnaClient` builds its HTTP clients from `outbound_client_builder(OutboundHttpProfile::LocalService)` with bounded deadlines (6 s control, 2 s `GetProtocolInfo` probe) and a 128 KB SOAP body cap. Launch sends `SetAVTransportURI` with XML-escaped DIDL-Lite metadata (title, class, artwork, duration, direct byte size, `protocolInfo`) followed by `Play` (and initial `Seek` for direct starts). Live controls and the 5-second monitor dispatch `Play`, `Pause`, `Stop`, `Seek` (`REL_TIME`), `GetTransportInfo`, `GetPositionInfo`, and—only when `RenderingControl` is present—`GetVolume`, `SetVolume`, `GetMute` and `SetMute`. Namespace prefixes are matched by local element name; UPnP SOAP faults map to redacted `CastFailure` kinds; a changed `TrackURI` retires the session as `SessionEnded`.
+- **Media delivery and progressive fallback (#87).** `/api/media/{id}/stream` handles `HEAD` via metadata stat without opening the file, serves single byte ranges, and emits `transferMode.dlna.org` and `contentFeatures.dlna.org` (`DLNA.ORG_OP=01;DLNA.ORG_CI=0`) under the same peer-IP-bound `v2` Cast grant. Incompatible containers/codecs (or sources exceeding the receiver/quality ceiling) fall back to `/api/media/{id}/dlna/stream?castGrant=...&castMode=remux|transcode`, delivering progressive MPEG-TS (`video/mp2t`) or stereo MP3 (`audio/mpeg`) with `Accept-Ranges: none`, `DLNA.ORG_OP=10;DLNA.ORG_CI=1`, and `TimeSeekRange.dlna.org`. Progressive `ffmpeg` runs share `TranscodeService`'s single `SlotPool` concurrency and queue budget (`TRANSCODE_MAX_CONCURRENT` / `TRANSCODE_MAX_QUEUE`) with HLS (Q159), returning `503` with `Retry-After` and `Cache-Control: no-store` when full, killing/reaping `ffmpeg` and freeing the slot immediately on disconnect, EOF, or service stop, and never consuming a slot on `HEAD`. If a renderer rejects `AVTransport::Seek` (UPnP `710`) on a progressive stream, Librarian reloads the stream at `startSeconds`.
+- **Capability UI (#87).** The unconditional DLNA block is replaced by `castDeviceCapabilities`: DLNA renderers with verified `AVTransport` are selectable and show live controls; renderers missing `AVTransport`, failing description fetch or failing endpoint scope checks stay blocked with actionable reasons; renderers without `RenderingControl` keep Play/Pause/Seek/Stop active while disabling volume/mute with an explanation. Physical renderer validation steps and current simulation limits are recorded in `docs/playback-acceptance.md`.
+
+### Q162: When is only the audio converted, and what happens if a stream copy fails?
+**Answer:** When the picture is H.264 a browser decodes and only the audio is not (DTS, AC-3, E-AC-3, TrueHD,
+FLAC, PCM). `needs_transcode` then returns `AudioTranscode` (`transcode_decision: "audio_transcode"`), and the HLS
+variant runs `-map 0:v:0 -map <audio> -c:v copy -sn -dn -af aformat=channel_layouts=stereo|mono -c:a aac`. The
+picture keeps its own quality and costs no encode: on a synthetic 30 s 720p H.264 + 5.1 AC-3 file it took a small
+fraction of a full software re-encode's CPU (`tests/transcode_plans.rs` prints both).
+- **Which path:** direct play (container, video and audio fine), remux (only the container), audio-only conversion
+  (H.264 + unplayable audio), full conversion (everything else). Before copying, `browser_decision` reads the file's
+  first `VideoStream` through the generated entity query and keeps a full conversion for HDR, more than 8 bits
+  (Hi10P) or other than 4:2:0 chroma, which browsers do not decode. VP8/VP9 with unplayable audio are re-encoded:
+  MPEG-TS cannot carry them. Audio-only files and burned-in subtitles stay on-demand full encodes. Cast keeps its own
+  `REMUX`/`TRANSCODE` decision (Q58).
+- **Stream choice and timing:** the selected absolute audio index is mapped exactly as for a remux; subtitles stay on
+  their own route; timestamps are the source's.
+- **Seeking:** a copied picture can only be cut at the source's key frames, so where a segment starts is not known
+  until it is written. Like a remux, the variant is packaged start to finish with an `EVENT` playlist that grows as
+  ffmpeg works (copying video and encoding AAC runs far faster than playback), rather than the up-front `VOD` list of
+  a full on-demand transcode. A seek past what has been written waits for it.
+- **Fallback:** the playlist route waits with `TranscodeService::wait_for_packaged_playlist_limited`. If a remux or an
+  audio-only conversion exits with an error before writing its playlist, its partial output is cleared and the same
+  session is restarted once as a full software re-encode with the same audio selection (preserving any Cast output
+  limit). A second failure is an error (503), never a loop.
+
+### Q163: How is hardware encoding chosen, and what if it fails?
+**Answer:** It is optional and off by default. `TRANSCODE_HW_ACCEL` is `software` (default), `auto`, `vaapi`,
+`qsv` or `nvenc`; `TRANSCODE_HW_DEVICE` is the render node VAAPI and Quick Sync use (default `/dev/dri/renderD128`).
+An unreadable value is logged and read as `software`.
+- **Detection** (`services/transcode/hwaccel.rs`, in the background at service start): `ffmpeg -encoders` says which
+  of `h264_vaapi`, `h264_qsv` and `h264_nvenc` are built in, and the render node is checked for VAAPI and Quick Sync.
+  Unless the preference is `software`, each candidate then encodes one second of generated video with exactly the
+  options a session uses (15 s limit). Only an encoder that passes is selected: the preferred one, or under `auto` the
+  first of NVENC, Quick Sync, VAAPI. With `software` no device is opened. Until detection finishes, runs use software.
+- **Encoding:** decoding always stays in software and only the encode moves to the device, so any codec ffmpeg
+  decodes works with any encoder. VAAPI uploads 8-bit NV12 (`format=nv12,hwupload`, after any Cast scale filter and
+  burned-in subtitle overlay); Quick Sync takes NV12 and NVENC yuv420p. Key frames are forced at segment boundaries
+  as IDR frames, so on-demand segments line up whoever encoded them, and the rate is capped (8 Mb/s, 12 Mb/s peak, or
+  the Cast receiver's lower `OutputLimit` ceiling when present) rather than left to driver defaults. Software is
+  unchanged (`libx264 -preset veryfast`). Audio-only, packaged, and progressive DLNA runs always use software.
+- **Fallback:** a hardware run is watched for 5 s (until its first segment). If it fails first, the same segment is
+  started again in software (preserving any Cast `OutputLimit`), so the request still gets its segment. A session
+  that loses two hardware runs (at start or mid-stream) uses software for the rest of its life. Three failed hardware
+  runs in a row across sessions set the encoder aside until the transcode service restarts.
+- **Status:** `/healthz` gives signed-in callers `videoEncoding` (preference, each encoder's built-in/device/probe
+  result and reason, the active encoder, why it fell back, failures in a row), and the transcode service's health
+  message summarises it. Hardware trouble is reported, not a degradation: software still plays everything.
+- **Verification:** tests use generated media and a stand-in ffmpeg for missing, failing and set-aside hardware
+  (`tests/transcode_plans.rs`). `LIBRARIAN_TEST_HW_ACCEL=nvenc|qsv|vaapi` runs the same checks on a real device:
+  detection selects it, segments start on the same IDR boundaries as software, and SSIM against the source. Run so
+  far on an RTX 4080 Laptop GPU under WSL2 with ffmpeg 4.4.2: NVENC selected, segment starts identical to
+  libx264's, SSIM 0.9996 (libx264 0.9958), 1.26 CPU-s against 3.56 for 18 s of 720p. On the same host VAAPI's render
+  node exists but cannot be opened and Quick Sync cannot start an MFX session; both are reported as failed probes
+  and never selected. Still to check on real Intel hosts (VAAPI, Quick Sync), on NVIDIA under native Linux and in
+  Docker (device permissions, `render` group), and with 10-bit/HDR sources through the 8-bit upload.
+### Q164: How are picture subtitles burned in without a known length, and what does a player see while a packaged segment is still on its way?
+**Answer:** Both stay bounded and never refuse playback for want of a length probe.
+- **Unknown length:** a file whose catalogue duration is missing or zero cannot be listed up front, so a burned-in
+  variant is encoded start to finish (one software `libx264` run with the same overlay) into a growing event playlist
+  in its own session, keyed by the subtitle. `#EXT-X-ENDLIST` is written when ffmpeg reaches the end of the file;
+  until then the player can seek within what has been written. The run holds one transcode slot like any other, is
+  never preempted (it cannot resume mid-file), has no fallback (it is already a full re-encode) and is stopped with
+  its session. `/info` no longer answers 422 for it.
+- **Seeking into a subtitle:** an on-demand run started mid-file reads the picture subtitle from up to 10 s before
+  its first segment (a second input for an embedded stream, an earlier seek for a VobSub sidecar) and shifts it back
+  onto the picture, so a subtitle already on screen at the seek point is drawn instead of waiting for the next one.
+  A subtitle that began more than 10 s before the seek point is still missed until the next one. The cost is reading
+  the source twice for a burn-in run that starts mid-file; a run from the start reads it once.
+- **Packaged segments still to come:** a packaged (remux, audio-only conversion, unknown-length burn-in) segment is
+  served once it is complete: listed in the playlist, or on disk after the run ended (ffmpeg writes these segments in
+  place, so a file that merely exists may be partial). A request waits up to 15 s, polling the playlist and one stat.
+  If the run is still going it then answers `503` with `Retry-After: 2`; if the run ended without it, or the session
+  is gone, it answers `404` at once, so a player never retries for a segment that will not come. Retries join the
+  same run: none starts or duplicates `ffmpeg` work, and a client that goes away simply drops its wait.
+- **Players:** hls.js and native HLS ask only for segments the growing playlist lists. A resume beyond what has been
+  packaged waits on playlist reloads at the saved position (not the live edge) and keeps the pause state; it does
+  not depend on segment retries. When an in-flight seek or playlist request still receives `503` (busy slots or a
+  slow encode), `useMediaSource` honours `Retry-After` (clamped 1–15 s) for a bounded number of retries and resets
+  that budget once a fragment loads, while persistent `404`/media failures terminate quickly with Retry. Verified
+  over HTTP by `tests/burn_in_playback.rs` and in Chromium by the playback acceptance run
+  (`docs/playback-acceptance.md`, playback matrix).
+
+### Q165: How does the preview job keep its ffmpeg runs few and out of playback's way?
+**Answer:** By batching seek points and bounding decoders (issue #81). Several seek points share one ffmpeg run: each is its
+own input (`-skip_frame nokey -threads 1 -noaccurate_seek -ss <t> -i <file>`) with its own `filter_complex` chain cut short
+by `trim` (one frame per storyboard tile, six per crop point), so nothing past the frames needed is decoded; storyboard
+frames go to `<key>.tiles/<n>.rgb` under the file's storyboard folder (never next to the media), and crop logs are split by
+their `Parsed_cropdetect_<n>` instance. A process-wide semaphore allows at most four open seek points
+(`MAX_BACKGROUND_DECODERS`) across all preview runs. Before each run the job asks its pacing how wide it may be: four while
+the transcode service has no live sessions, and one, after a 1.5-second gap, while it has any. One bad seek point can stop a
+whole multi-input run, so a run that fails is repeated one point at a time; a run that finishes cleanly but leaves a point
+without a frame counts that frame as missing (a seek past the real end of an MP4 lands on its last keyframe instead, so a
+too-long recorded length repeats that frame). Frame runs pass `-vsync passthrough`: the keyframe a fast seek lands on is
+stamped before zero, and with the chain cut to one frame the default sync would drop it. Four failures before any frame decodes end the storyboard
+at once (a corrupt file), and more than a quarter missing still gives none; either is recorded as checked with no storyboard.
+A cancelled job (shutdown) or ffmpeg that cannot start is not recorded: the file is tried again later and the frames already
+in `<key>.tiles` are reused, as long as they were drawn with the same filter (a `filter.txt` marker; another crop or the HDR
+fallback starts afresh). A finished set whose sheets are already cached under the same key is kept without running ffmpeg,
+work folders of other keys (the file or layout changed) are removed, and a played file whose recorded sheets are missing
+from the cache is queued again, reusing its recorded crop. A file with no known length starts no ffmpeg run at all. A
+synthetic benchmark (`storyboard_benchmark_alongside_playback`, ignored by default) compares run counts, elapsed time and
+CPU with and without a real-time stream. Direct play (no transcode session) is not seen by the pacing.
+
+### Q166: How does Librarian survive a crash, a lost NAS or a full disk, and how is a server recovered?
+
+Issues #67–#69; operator guide in [`backup-and-recovery.md`](backup-and-recovery.md).
+
+- **Recovery is checked, not assumed.** `librarian backup restore` (verified snapshot into new
+  offline staging targets, unchanged) now ends with a recovery report
+  (`services::backup_recovery`): accounts and active administrators with a usable password hash,
+  libraries, settings, and every encrypted value (source credentials, feed addresses, file-server
+  and Usenet passwords, two-factor secrets) classified as readable, under another key, unreadable
+  or waiting for a key, using the credential key configured on the machine. `librarian backup
+  check --database <FILE>` repeats it read-only and exits non-zero until it is ready. Counts only:
+  no secret, envelope or key id is printed. The key is never in a backup.
+- **Restore drills are recorded on request** (`services::restore_verification`, read by the
+  system health screen, #74). `backup check --database <RESTORED> --record-for
+  <INSTANCE_DATABASE>` stores `{"format": "librarian.restore-verification/1", "at", "ok",
+  "detail", "seal"}` in the instance's `backup.restore_verification` setting (category `backup`)
+  through the generated `AppSetting` entity. `at` is when the check finished; `detail` is the
+  counts-only summary or the problems; a copy that cannot be read is recorded as failed. The seal
+  is HMAC-SHA256 over `[format, at, ok, detail]` with a key derived (HMAC, fixed context) from the
+  instance's credential key, which never leaves the machine and is not reachable through GraphQL,
+  so a generic setting write cannot claim a verified restore. `--record-for` must be the
+  environment's `DATABASE_PATH` and not the restored copy; the restored copy is opened read-only
+  and the backup repository is not touched. Readers accept a record only when its seal matches
+  and its time is at most 5 minutes ahead; `restore_verification_fixtures.json` holds the shared
+  synthetic cases both sides test.
+- **Space is promised before it is written** (`services::space_reserve`). One process-wide ledger
+  per volume key (the same keys as Q146). Extraction reserves the declared unpacked size on the
+  staging volume (keeping a fixed 1 GB margin; staging is temporary); a placement that copies
+  (another volume, or within a share) reserves the file's size on the target (keeping the critical
+  floor); hard links and same-volume renames reserve nothing. Check and reservation are one locked
+  step. A share that cannot report its size takes one job at a time; a volume that cannot be read
+  admits nothing. A shortfall says whether the work waits (fits once others finish, or the volume
+  returns) or needs space freed; waiting imports end `unmatched` and the retry sweep resumes them.
+  Reservations are not shrunk as bytes land, so a job's partial output is counted twice while it
+  runs (conservative).
+- **Grabs** (`download_refusal`, signature unchanged): refused when the download volume would not
+  keep its critical floor after the release, the bytes incomplete torrents still have to fetch and
+  the ledger's reservations there; a download volume whose last reading failed refuses every grab.
+- **Download guard.** Each capacity pass, if the download volume is critical or unreadable, active
+  downloads are paused and their hashes kept in the `storage_guard.paused_downloads` setting
+  (category `storage_guard`, written through the generated `AppSetting` entity); once it leaves
+  critical (alert hysteresis) and reads again, exactly those resume. Person-paused downloads are
+  never touched.
+- **Crash-safe placement.** Staged copies (`*.librarian-tmp-<uuid>`) are length-checked against the
+  size the source reported when opened (`library_storage::LengthChecked`, and the local
+  cross-device path compares and `fsync`s), then linked or renamed into place without replacing.
+  New names are made durable by syncing the folder. A full scan of a local library sweeps
+  `*.librarian-tmp-<uuid>` files over an hour old. Extraction syncs every file before writing its
+  completion marker (atomically), reuses a staging folder only when each listed file has its
+  recorded size, and discards a staging folder without a marker before unpacking again.
+- **Catalogue on outages.** A full walk that finds nothing in a library with records keeps every
+  record for local libraries too (a dropped NAS mount leaves an empty mount point) and records
+  `LIBRARY_ROOT_EMPTY`; shares already behaved so.
+
+### Q167: How does first setup stay one-time, and how are accounts recovered and looked up at scale?
 
 Issues #61–#63 (account hardening).
 
@@ -3333,7 +3624,7 @@ Issues #61–#63 (account hardening).
   names; idle names are swept every window, and when full the longest-idle name that is *not* blocked is evicted
   first, so a flood of made-up names cannot reset the throttle on an account under attack.
 
-### Q158: Which media actions need recent two-factor proof, and how is it checked?
+### Q168: Which media actions need recent two-factor proof, and how is it checked?
 
 Issue #65. Deleting a file from disk (`deleteMediaFileFromDisk`), moving a duplicate to the library's recoverable
 trash (`trashDuplicateScanIssue`) and settling every duplicate in a library (`settleDuplicateScanIssues`) need an
@@ -3359,7 +3650,7 @@ enforces it; the client only collects it.
   than were confirmed.
 - **Cancellation and recovery.** `cancelProtectedAction { token }` ends a challenge or an unused proof of this session.
   A lost authenticator is handled by recovery codes; with neither, another administrator's `resetUserTwoFactor` or the
-  offline `librarian accounts recover-admin` (Q157), then enrolling again.
+  offline `librarian accounts recover-admin` (Q167), then enrolling again.
 - **Audit.** Each request, verification (with method), wrong code, cancellation, application and refusal is logged
   with the account, session id, action and target ids (at most ten listed), never a token or code. They reach the
   persisted app log like any other entry.
@@ -3382,3 +3673,304 @@ enforces it; the client only collects it.
   scan then does for a library that opted in is a server job, not a person's action, and is unchanged; turning it off
   needs no proof. Trusted service writes go through the repository, which the field policy does not gate. Explorer
   stays read-only: it gets no move, rename or delete operations until those are separately approved.
+
+### Q169: What does an organisation dry run predict?
+
+The local administrator can review named movie and TV libraries without changing their settings.
+List the library through storage (local or SMB) and read its catalogue through the entity layer
+over a read-only database connection. Use the same pattern selection, target formatting, trash
+pruning and movie year guard as the unchanged-file pass (Q78). Only a current linked item can
+propose a move. A filename estimate is illustrative and never a match or a reserved destination.
+Distinguish unindexed files, missing files, records outside the library (stale), files changed
+since they were recorded, unchanged paths, blocked targets and possible collisions, including
+subtitle companions (Q118) and names that differ only by case. An unavailable directory makes the
+inventory incomplete, so fail the report. Do not probe, match, create folders, clean up, write
+records or issue moves. Results describe the inventory at review time. Scanning, metadata edits
+and external changes can invalidate them. There is no apply step, and automatic organisation stays
+an explicit per-library opt-in.
+
+### Q170: How is an episode identified from its path?
+
+The filename names the show, season and episode where it can (`S01E02`, `1x02`; a multi-episode
+file links to its first episode). A file numbered only inside a season folder ("Season 02/05 -
+Title", "Series 2/Episode 5", "Specials/01" for season 0) takes the season from the folder and the
+show, and its year, from the show folder above ("Fallout (2024)"), so a scan matches it by its path
+when its name alone has no numbers. Show titles are compared as titles: a dot is not an extension
+("Mr. Robot"), `&` reads as `and`, apostrophes drop, title punctuation (`:`) becomes space, and a
+trailing year may be dropped for a slightly lower score.
+An exact title outranks a title merely contained in the parsed name, so "Fallout Special" files
+never go to "Fallout". After a provider import, a file only matches episodes of the imported show,
+files of one show reuse that import instead of searching once per file, and the local candidate
+caches are refreshed. A retried import of an existing provider show reuses it rather than adding a
+second title.
+
+**Held for review (#72).** Automatic matching never guesses between shows. A file is held, unlinked,
+with its candidates, and an open scan issue names them, when:
+- *Ambiguous* (`MATCH_AMBIGUOUS`): two shows fit its name equally well (within 0.01 on the name
+  score, which includes the year), or a show it fits less well ranks first only through the
+  wanted/already-owned preference. "Doctor Who" with the 1963 and 2005 shows both in the library is
+  held; "Doctor Who 2005" is not. Episodes of one show (a multi-episode file) are never ambiguous.
+  It is not sent to the provider either.
+- *Ambiguous, provider side*: the provider's show is already in the library by title (and year
+  when both are known) but not under that provider entry, such as a show added by hand. Importing
+  it would add the same show twice.
+- *Low confidence* (`MATCH_LOW_CONFIDENCE`): its name only resembles a show of the library ("The
+  Boys" and "The Bear"). Resemblance alone never links, however high the similarity. The file goes
+  to the provider, which may import the real show. If the provider places it nowhere and a
+  resembling show scores at least 0.6, the file is held with that show as its candidate.
+
+A held file is not linked, imported or organised. It counts as unmatched in the run, which then
+completes with issues. A provider that fails is a failed request (`PROVIDER_REQUEST_FAILED`), not
+"no such show": nothing is imported, and the show's remaining files wait for the next scan instead
+of each asking again. Choosing the episode (Match on the file) or any later link closes the issue.
+Each scan, or a retry, asks again: the same hold counts once more on the same issue, and an issue a
+person resolved stays resolved. Candidates with equal scores are always listed in the same order.
+
+### Q171: How does Librarian know a request can really download, and what does it say happened?
+**Answer:** By checking everything a download depends on before accepting a request, and by reporting what the search
+truly did instead of promising a download (`services/acquisition_readiness.rs`; issues #55 and #56).
+- **Readiness** (`acquisitionReadiness(input)`, admin-only, read-only) reports, for a kind of media, a library or one
+  title: the scheduler (`auto_download.enabled`); the sources that can search that kind, and each enabled source whose
+  required credentials are empty (named by key, e.g. "Needs: ApiKey"), whose saved sign-in cannot be decrypted, or whose
+  sign-in was refused; the download client; the download folder; the session folder; the download disk's stored
+  free-space reading (Q146); and the quality profile that applies. Each check is `READY`, `WARNING` or `BLOCKED`, says
+  why, and links to the screen that fixes it. Credential values never leave the server.
+- **Folders are inspected, not probed.** A local folder is checked with `faccessat(W_OK|X_OK, AT_EACCESS)`, so the answer
+  is for the account Librarian runs as (named with its uid). A missing folder is fine when its nearest existing parent is
+  writable (a fresh install makes it on the first download); otherwise it is blocked, and a writable default is
+  suggested (`DOWNLOADS_PATH` or `./data/downloads`, then `downloads` beside the database). A share folder is looked up
+  only: an unreachable share is *offline* (the setting is kept and downloads wait, Q103), while a share that answers
+  without the folder is a *bad path*. A session folder the client could not use (it fell back to a temporary folder) or
+  that is on a share is a warning: downloads work, progress does not survive a restart (Q106). Nothing is changed
+  for anyone: no setting is rewritten and no existing torrent or path is touched.
+- **A repaired folder is used without a restart.** The client remembers a download folder that was unusable at start;
+  every add, `searchMissing` and scheduled pass probes it again (make, write and remove a probe file) and clears the
+  problem once it works. While it is still unusable a pass searches nothing (no backoff is spent and no grab is recorded
+  as failed).
+- **Accepting a request:** `searchMissing` refuses with `outcome: BLOCKED`, `success: false` and the blockers when no
+  source can search (and no RSS feed is watched), the client is not running, or the download folder cannot be used.
+  Automatic downloads being off is not a blocker for a search someone starts.
+- **Outcomes:** `QUEUED` (sent to the client, or already there), `SCHEDULED` (left for the next pass), `WAITING_FOR_RELEASE`
+  (wanted but not aired or released yet; `upcoming` counts them), `FILTERED` (releases found, none acceptable: profile,
+  wrong title, blocklist, pack contents), `UNAVAILABLE` (nothing found), `BLOCKED`, `FAILED` (a grab failed) and
+  `NOTHING_MISSING`. `retryScheduled` is true only when automatic downloads are on and something is left, so "it will
+  download when a match turns up" is said only when the scheduler will look again. With no searchable source but RSS
+  feeds watched and automatic downloads on, a request is `SCHEDULED` (a feed may list it).
+- **UI:** the after-add dialog shows the readiness for the title (one line when nothing needs doing, otherwise each
+  blocker and warning with its fix); the outcome toast comes from one helper (`features/acquisition/readiness.ts`) used
+  by the after-add dialog and a title's Search now; Settings › Downloads shows the client and folder problems.
+- **Limits:** the share check cannot prove a share folder writable without writing (the client's start-up and add-time
+  probes do); feeds are counted, not matched to the title's library; albums and audiobooks are never reported as waiting
+  for release.
+
+### Q172: How does a Usenet (NZB) release get from an indexer into the library?
+**Answer:** Through the same hunt, linkage and import as a torrent, with its own downloader
+(`services/usenet/`; issue #58).
+- **Sources and servers are separate.** A Usenet indexer is a `newznab` source (Newznab API, NZBGeek-compatible:
+  `t=caps`, `t=tvsearch`/`search`, `t=get`). A news server is a `UsenetServer` row (host, port, TLS, username,
+  connections, priority); its password is encrypted on write like source credentials and can never be read back.
+  `testSource` checks the indexer and `testUsenetServer` (admin-only) checks the server (connect, sign in, `DATE`),
+  each recording its own last error.
+- **Readiness** adds a `NEWS_SERVER` area: Usenet indexers with no enabled news server that has a usable password
+  cannot download, so they do not count as usable sources (blocked when nothing else can download, otherwise a
+  warning naming them); each enabled server whose password is missing or unreadable, or whose last check failed, is a
+  warning.
+- **Dispatch by protocol.** A release from a `UsenetIndexer` source is queued as a `UsenetDownload` instead of being
+  sent to the torrent client, carrying the same linkage (`libraryId`, show/season/episode, movie, album, track,
+  audiobook, chapter) as a torrent grab, the indexer id, redacted details and guid, and the NZB itself. The NZB is
+  fetched only from the source's own site through `Source::download`; the stored `nzbUrl` keeps no API key. An NZB
+  already queued or completed (same SHA-256) is not queued again; one that already failed is refused.
+- **NZBs are untrusted.** File names that are absolute, contain `..`, separators, drive letters or control characters,
+  message ids that could inject NNTP commands, entities, duplicate names and oversized lists are refused before
+  anything is written. yEnc names inside articles are ignored; the NZB's checked name is used.
+  `UsenetDownload` has no generated GraphQL write roots: only the server's grab and the worker write it (through
+  the entity layer), and the worker refuses any row whose job folder is not directly inside a `usenet` folder
+  (`<download dir>/usenet/<folder>`). `UsenetServer` has the admin-only generated roots.
+- **Download, verify, repair.** The worker (`usenet::worker`, woken on queue and polled) downloads articles over
+  pooled connections per server, falling back by priority when an article is missing, checks each part's CRC, then
+  verifies against the PAR2 index. Recovery volumes are fetched only when something is damaged; repair is
+  Reed–Solomon over GF(2^16) (PAR2 2.0), and obfuscated names are restored from the PAR2 set only when the recorded
+  name is safe. A set that cannot be repaired, or a release without PAR2 whose articles are damaged, fails without
+  importing.
+- **Import** goes through the torrent importer (`process_usenet_source_files`): archives are unpacked, targets come
+  from the linkage, files are placed without overwriting anything, episodes are linked and `PendingFileMatch` rows
+  record `sourceType: "usenet"` and the download id. Organisation being off does not stop the import. After a
+  completed import the job folder is removed.
+- **Failures and restarts.** A refused sign-in, a missing password, no news server, a hostile NZB, an unrepairable set
+  or a failed extraction fail at once with a reason that never contains the password; an unreachable server is
+  retried with backoff up to five times. A failed download's release is blocklisted (by its guid) so the next hunt
+  picks another. Progress is kept in the job folder: after a restart finished files are not fetched again, and a job
+  already importing re-imports without downloading. A per-download lock makes duplicate completions import once.
+- **Limits:** no frontend screens for news servers yet (GraphQL only); resume granularity is a whole file; all
+  recovery volumes are fetched together; the import conflict-approval flow is torrent-only; RAR unpacking follows the
+  shared extractor's support.
+
+### Q173: How does Librarian recover from failed or rejected releases without duplicate downloads, and prove scheduled premieres?
+**Answer:** Through persisted per-target failure and retry bounds, clock-aware search budgeting, protocol-agnostic
+recovery for both torrents and Usenet, explicit cancellation, and manual-review surfacing for ambiguous imports
+(`jobs/auto_recovery.rs`, `jobs/auto_download.rs`, `jobs/download_monitor.rs`, `services/usenet/`, `services/library_scan.rs`;
+issues #59 and #60).
+- **Persisted failure reasons and bounded retries across restarts.** Every failed grab or failed download records its
+  redacted reason, release title, timestamp and attempt count in `app_settings` (`auto_download.retry_state`), bounded
+  by `auto_download.max_retries_per_target` (default 3, clamped 1–20). Already-processed dead downloads are marked in
+  `auto_download.handled_failures` (`torrent:<info_hash>` / `usenet:<id>`) so restarts never re-trigger duplicate
+  re-hunts. Unresolved torrent import retries are likewise capped (`MAX_IMPORT_RETRIES = 5`), after which the torrent
+  moves to `needs_review` with its persisted error. Automatic passes stop retrying an exhausted target and leave an open
+  warning notification; a manual search (`searchMissing`) explicitly clears exhaustion for that target.
+- **Eligible alternatives and blocklists.** During a hunt pass, if the top-ranked release fails to grab, the hunt tries
+  eligible lower-ranked alternatives in order (bounded per pass and by the target's remaining retry cap). Permanent
+  release failures (corrupt/refused NZB, corrupt `.torrent`, HTTP 404/410, already-failed NZB, unsafe site link) are
+  added to `ReleaseBlocklist` immediately. Corrupt archives that fail extraction with zero imported files mark
+  `postProcessStatus = "failed"` on both torrents and Usenet downloads, and the retry sweep handles both dead torrents
+  and failed Usenet downloads uniformly (blocklist, persist attempt, clear backoff, scoped re-hunt to the failed
+  episode/target).
+- **Concurrent limits, persisted search budget, and cancellation.** Automatic sweeps, air-time passes and retries share
+  a persisted, clock-aware hourly search budget (`auto_download.search_budget`, bounded by
+  `auto_download.hourly_search_budget`) so restarts cannot burst past the hourly limit; manual searches stay exempt.
+  Active torrent and Usenet grabs both count against `auto_download.max_concurrent_grabs` and block duplicate grabs for
+  the same wanted target. `cancelUsenetDownload(id, blocklist)` transitions an active/queued NZB download to
+  `cancelled`, signals its in-flight worker token so download/verify/import halts without importing, cleans the job
+  folder, optionally blocklists the release, and never resumes after restart. `deleteTorrent` and target unmonitoring
+  (`NONE` / `ignored` / `wanted = false` / `auto_download.enabled = false`) stop further grabs and retries; pass
+  cancellation tokens halt sweeps cleanly.
+- **Ambiguous imports surface for manual review.** Competing video files matching the same episode in a linked release,
+  multiple unparseable video files on a single-episode grab, or closely scored competing candidates (within 10 percentage
+  points, even when a library is explicit) refuse to guess: `PendingFileMatch` rows record `verificationStatus =
+  "needs_review"` with the ambiguity reason, `postProcessStatus` becomes `"needs_review"`, an open `import_review`
+  warning notification is created, payload files stay untouched, and automatic discovery does not spawn duplicate grabs.
+- **Restart idempotency and controllable-clock premiere verification.** Startup torrent seeding marks every row with a
+  non-null `postProcessStatus` as already processed, and Usenet resume skips completed/cancelled rows, preventing
+  duplicate active grabs or duplicate imports across restarts. `AutoDownloadServiceConfig.clock` injects a controllable
+  UTC clock (system clock in production) so CI exercises air stamps (including positive/negative/compact timezone
+  offsets crossing UTC midnight), date-only records, grace periods, late availability, backoff retries, corrupt-then-good
+  releases, two-episode premieres, unrelated-title isolation, restart idempotency, and verified playback over both
+  torrent and NZB fixtures with zero external services or live credentials.
+- **Limits:** `auto_download.retry_state`, `auto_download.handled_failures` and `auto_download.search_budget` are stored
+  in `app_settings` (30-day retention) rather than dedicated tables; frontend UI controls for `cancelUsenetDownload` and
+  `max_retries_per_target` follow in a web slice.
+
+### Q174: System health: what does the administrator health screen check, and what do its states mean?
+**Answer:** One admin-only screen, Settings › Health (`/settings/health`), and one admin-only query,
+`systemHealth(refresh)` (`services/system_health.rs`; issue #74), bring existing signals together. Nothing is probed or
+changed to answer it: every area reads what the server already records.
+- **Areas and their signals.** *Network shares*: each saved file server's last test or use (`NetworkServer.status`,
+  `lastCheckedAt`) and each share's last free-space reading. *Free space*: the stored `StorageVolume` readings (Q146).
+  *Downloads* and *Sources*: the client, folder and source checks of acquisition readiness (Q171), gathered from its
+  public pieces so that no saved credential is decrypted on a refresh: a source is judged by being enabled, loaded by
+  the running sources manager (which decrypted it once, at load) and its recorded health. *Automatic
+  downloads*: `auto_download.enabled`, the service's own health and the last sweep in `auto_download.status`.
+  *Imports*: the newest completed and failed imports (`Torrent.postProcessStatus`, `processedAt`), looked for in the
+  last day, then 7, then 30 days. *Library scans*: running and queued `LibraryScanRun`s and each library's newest
+  finished run. *Media analysis* and *Transcoding*: the `library_scan` and `transcode` services' health (ffprobe and
+  ffmpeg presence, stopped workers, and any resource summary the transcoder puts in its message), plus failed analyses
+  in each library's newest run. *Backup*: the newest snapshot. *Restore verification*: the last restore drill, kept apart from backup: a snapshot
+  existing, or its files passing `verifyBackupSnapshot`, never makes restore verification healthy.
+- **Restore verification is a sealed record** (`services::restore_verification`, shared with the drill's writer in the
+  backup/recovery work). `librarian backup check --database <RESTORED> --record-for <INSTANCE_DATABASE>` stores
+  `{"format": "librarian.restore-verification/1", "at", "ok", "detail", "seal"}` in `backup.restore_verification`; the
+  seal is HMAC-SHA256 over `[format, at, ok, detail]` with a key derived from the credential key configured outside
+  the database (`LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE`, never the legacy database key), which GraphQL cannot read. The
+  report reads it with that key: nothing stored is `UNKNOWN`; a sealed success is `HEALTHY`, or `STALE` after 90 days;
+  a sealed failure (not ready, or a copy that could not be read) is `FAILED` with the drill's counts-only detail; a
+  value that is not a sealed record (a generic `createAppSetting`/`updateAppSetting` claim such as `{"ok": true}`), a
+  seal that does not match (edited, hand-made, another installation, or a rotated key), a missing field, or a time
+  more than 5 minutes ahead is `WARNING` ("cannot be trusted") and its claims and time are not shown; a server with no
+  configured key reports `UNAVAILABLE`. `restore_verification_fixtures.json` holds the synthetic cases both sides test.
+- **States.** `HEALTHY`; `UNKNOWN` (nothing recorded yet: no import, no scan, no restore drill, a share never tested);
+  `STALE` (the last reading is too old to trust: a share not confirmed for 24 h, free space not read for 40 min, no
+  sweep for two intervals plus 15 min, a backup older than 7 days, a restore drill older than 90 days); `WARNING`;
+  `UNAVAILABLE` (the signal could not be read now: a service is not running, a share did not answer, an area did not
+  answer within 8 s); `FAILED`. The overall state is the worst one. A scan with no progress for 15 min, or queued for
+  60 min, is reported as stalled.
+- **Fixes are scoped links.** Each check may carry a link: a settings page (network shares, downloads, sources,
+  libraries, backup, logs), Downloads, or one library's settings (`/libraries/{id}/settings`) for its scan and analysis
+  problems. The web client follows only those paths; anything else is dropped.
+- **Redaction.** Titles and details pass through URL redaction (the passkey rules in `services/redact.rs`) and lose
+  any `user:password@` in a `scheme://` address, including SMB; whitespace is folded and text is cut to 240 characters.
+  Credential values are never read into the report, and the storage guard's list of downloads it paused
+  (`storage_guard.paused_downloads`) is not read at all.
+- **Administrators only.** `systemHealth` calls `require_admin` before reading the cache, so a signed-in member is
+  refused (`FORBIDDEN`) whether or not a report is cached and whether or not they ask for a refresh, and their request
+  never gathers or replaces the cached report. The web screen skips the query for anyone but an administrator and
+  drops a report on screen when the role changes or the server refuses a refresh.
+- **Bounded cost.** Each area has an 8 s deadline and every query is limited (200 rows; more servers, volumes or scans
+  than 12 in one area fold into one "N more" line). A report is reused for 30 s; `refresh: true` gathers again only
+  when the last gathering is at least 10 s old (`refreshAfterSeconds` says when), and concurrent requests wait for one
+  gathering. The screen re-reads every 60 s while it is open.
+- **Integration points still open.** Scan progress uses the run's `updatedAt` as its activity time and has no item
+  counts; when `LibraryScanRun` gains `lastActivityAt`, `stageProcessed` and `stageTotal` (the scan reliability work),
+  `ScanRunFacts.last_activity_at`/`stage_progress` should read them. Until the backup/recovery work that writes
+  sealed restore records (`backup check --record-for`) is merged, restore verification stays `UNKNOWN`. Missing
+  required source credentials are no longer named here (that needs decryption); Settings › Downloads' readiness still
+  names them. Imports cover torrents only; Usenet downloads are not counted yet. NAS reachability is the last recorded
+  result, so a share that goes down between uses shows only once the next read or test fails.
+
+### Q175: Does importing or scanning a library ever enrol titles for automatic download?
+**Answer:** No. Monitoring is a choice someone makes, never a side effect of finding files or refreshing metadata.
+- **Scan-discovered titles start off.** A show, album or audiobook a library scan or identification creates gets
+  `autoDownloadMode = NONE` (`library_scan::SCAN_DISCOVERED_MODE`); a movie gets `monitored = false`
+  (`SCAN_DISCOVERED_MOVIE_MONITORED`), so `wanted` is false too. Before this, a scanned show was imported as
+  `WANTED` with every provider episode flagged wanted, so every gap in an imported library was hunted.
+- **Rescans preserve explicit choices.** Adding a show that is already in the library returns it untouched (mode,
+  cutoff and flags) and only backfills episodes. A provider sync (add, refresh, artwork backfill) creates a newly
+  listed episode with `wanted = false` (`providers::new_episode_wanted_default`) and writes back each existing
+  episode's stored `wanted` unchanged; it never writes `autoDownloadMode` or `monitorFrom`.
+- **`addTvShow` defaults to `NONE`** when no mode is given (it used to default to `ALL`).
+- **Existing intent is never reset.** Titles enrolled by the old behaviour stay as they are. Settings › Downloads ›
+  Monitored titles lists every monitored title with what it would search for (Q177); an administrator unticks the
+  ones to turn off and confirms. Turning a title off sets its mode to `NONE` (movies: `monitored = false`) and keeps
+  its `wanted` flags as recorded intent.
+
+### Q176: What are a show's monitoring choices, and how are they applied?
+**Answer:** `setShowMonitoring(input: { showId, mode, seasons, episodeIds })` (the show's owner or an admin) is the
+only bulk enrolment. The add flow ("Download automatically") and the show's Downloads tab both open the same chooser.
+- **Off (`NONE`)**: nothing is hunted; `wanted` flags are kept as they are.
+- **Chosen episodes (`WANTED`)**: exactly the seasons and episodes picked. Missing, non-ignored episodes get
+  `wanted = selected`, so the choice replaces the previous one. An empty choice is refused. Later provider episodes
+  are not added.
+- **Future episodes (`FUTURE`)**: every episode airing on or after the cutoff, plus any picked. The cutoff is fixed at
+  enrolment (`Show.monitorFrom`, RFC 3339). Re-saving `FUTURE` keeps the original cutoff so nothing in between is
+  lost. Earlier missing episodes that were not picked are set unwanted. An exact `airStamp` is compared exactly; a bare
+  `airDate` counts from the cutoff's day; an undated episode waits for a date. Episodes a later sync adds are
+  selected by the same rule, so a premiere already listed and an episode announced after enrolment are both hunted
+  once they air and their grace period passes (Q81). A `FUTURE` mode written without a cutoff selects only the
+  flagged episodes.
+- **Everything missing (`ALL`)**: every missing, non-ignored episode once aired; it takes no selection.
+- **Always**: episodes with a file and ignored episodes are never touched. Episode flags are written before the
+  show's mode, so a pass in between never sees the new mode with the old selection. The reply counts the chosen
+  episodes that are out (`aired`) and not out yet (`upcoming`). The add flow searches straight away only when
+  something is out.
+- Which episodes a mode selects is decided in one place, `jobs::monitoring::show_selects_episode`, used by the hunt
+  and the preview.
+
+### Q177: How is the scope of automatic downloads previewed and confirmed?
+**Answer:** `automaticDownloadScope(excludeTitles)` (admin) runs the hunt's own discovery in preview mode
+(`HuntScope::preview`): the same eligibility, timing, ignored, file, blocklist and in-flight rules, but no `wanted`
+flag is written, nothing is searched or grabbed and no backoff state changes. It returns:
+- per library: titles, items and a size estimate;
+- per monitored title: mode, items to search, their seasons, and what is held back (not out yet, already
+  downloading, ignored);
+- totals, plus unmonitored titles and their missing items (never searched);
+- enabled and disabled sources (with none enabled nothing can be searched; the scope is still shown);
+- a size estimate from each title's quality profile, `maxSizeMb × items` (per episode for packs), with items whose
+  profile has no maximum counted separately;
+- a `token`: SHA-256 over every item that would be searched, every excluded title and every enabled source.
+
+`confirmAutomaticDownloadScope(input: { token, excludeTitles, enable })` works the preview out again with the same
+exclusions. If the token differs (a selection, mode, file, air date or download changed), nothing is written and the
+new scope is returned with `changed = true` (a source turned on or off since the review counts as a change). Otherwise each excluded title is turned off (Q157) and, with `enable`,
+`auto_download.enabled` is set to true. In Settings › Downloads, switching automatic downloads on opens this review
+instead of saving the switch; turning it off saves as before. Monitored titles › Review opens the same review
+without turning anything on; the dialog does not confirm while a changed selection is still being worked out, and
+the form never writes the switch on.
+
+The review is a server lock, not only the interface's path. The app's mutation hook checks every `AppSetting` row a
+write creates or updates, inside that write's transaction: if the row was not an `auto_download.enabled` that read
+as on (read as the scheduler reads it; text that is not JSON is read as a bare word) and afterwards it is, the write
+fails with `FORBIDDEN` and is rolled back. That covers `createAppSetting`, `updateAppSetting`, a key renamed onto the
+setting, every row of `updateAppSettings`, and server code. Only `confirm_scope`, after the token matched, may turn
+it on (a task-local marker around its one write). Turning it off, deleting it, saving it on again while it is on,
+and every other setting are unaffected; the scheduler only reads the setting. A refused or stale submission
+therefore leaves automatic downloads exactly as they were. Not covered: an offline backup restore (it writes rows
+below the entity layer and reproduces the state that was backed up) and the small window between the recheck and
+the write inside `confirm_scope`.

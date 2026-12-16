@@ -2,9 +2,10 @@ import { LoadedDataTable } from "@/components/ui/LoadedDataTable";
 import { copyText } from "glass-ux/copy-button";
 import { useMutation } from "@apollo/client/react";
 import { defineActions } from "glass-ux/actions";
-import { Badge } from "glass-ux/badge";
+import { Badge, type BadgeTone } from "glass-ux/badge";
 import { createDataTableColumns, filters, RelativeTime } from "glass-ux/data-table";
 import { IconCopy, IconExternalLink } from "glass-ux/icons";
+import { TruncatedText } from "glass-ux/truncated-text";
 import { IconRotate } from "@tabler/icons-react";
 import { useMemo } from "react";
 
@@ -28,13 +29,41 @@ import { useSettingsConnection } from "./useSettingsConnection";
 
 type Row = ReleaseBlocklistFieldsFragment;
 
-/** Human wording for the reasons the backend records. */
-const REASON: Record<string, string> = {
-  import_failed: "Import failed",
-  stalled: "Stalled",
-  rejected: "Rejected",
-  manual: "Blocked by hand",
+/** Human wording for the categories the backend records (both plain codes and `code: detail`). */
+const REASON: Record<string, { label: string; tone: BadgeTone }> = {
+  import_failed: { label: "Import failed", tone: "danger" },
+  download_failed: { label: "Download failed", tone: "danger" },
+  grab_failed: { label: "Grab failed", tone: "danger" },
+  usenet_failed: { label: "Usenet failed", tone: "danger" },
+  stalled: { label: "Stalled", tone: "warning" },
+  rejected: { label: "Rejected", tone: "warning" },
+  cancelled: { label: "Cancelled", tone: "neutral" },
+  manual: { label: "Blocked by hand", tone: "neutral" },
 };
+
+export function parseBlocklistReason(raw: string): { code: string; label: string; tone: BadgeTone; detail: string | null } {
+  const trimmed = raw.trim();
+  const usenetPrefix = "Usenet download failed:";
+  if (trimmed.startsWith(usenetPrefix)) {
+    const detail = trimmed.slice(usenetPrefix.length).trim() || null;
+    if (detail?.toLowerCase() === "cancelled by user") {
+      return { code: "cancelled", ...REASON.cancelled!, detail };
+    }
+    return { code: "usenet_failed", ...REASON.usenet_failed!, detail };
+  }
+  const sep = trimmed.indexOf(":");
+  if (sep > 0) {
+    const prefix = trimmed.slice(0, sep).trim();
+    const spec = REASON[prefix];
+    if (spec) {
+      const detail = trimmed.slice(sep + 1).trim() || null;
+      return { code: prefix, ...spec, detail };
+    }
+  }
+  const direct = REASON[trimmed];
+  if (direct) return { code: trimmed, ...direct, detail: null };
+  return { code: trimmed, label: trimmed, tone: "warning", detail: null };
+}
 const UnblockIcon = glyph(IconRotate, "rotate");
 
 /** What the release was for, as a kind and id for its page. */
@@ -52,10 +81,23 @@ const columns = column.columns([
     header: "Release", width: 30, priority: 1, cardRole: "title", sortable: true,
     cell: ({ row }) => <ReleaseIdentity title={row.original.title} facts={row.original.infoHash ?? row.original.guid ?? undefined} />,
   }),
-  column.accessor("reason", {
-    header: "Reason", width: 10, priority: 2, cardRole: "status", sortable: true,
-    filter: filters.options({ field: "reason", nullable: false, operators: ["in"], options: Object.entries(REASON).map(([value, label]) => ({ value, label })) }),
-    cell: ({ row }) => <Badge size="sm" marker="dot" tone={row.original.reason === "manual" ? "neutral" : "warning"}>{REASON[row.original.reason] ?? row.original.reason}</Badge>,
+  column.accessor((row) => parseBlocklistReason(row.reason).code, {
+    id: "reason",
+    header: "Reason",
+    width: 22,
+    priority: 2,
+    cardRole: "status",
+    sortable: true,
+    filter: filters.options({ field: "reason", nullable: false, operators: ["in"], options: Object.entries(REASON).map(([value, spec]) => ({ value, label: spec.label })) }),
+    cell: ({ row }) => {
+      const parsed = parseBlocklistReason(row.original.reason);
+      return (
+        <div className="flex min-w-0 flex-col items-start gap-1 py-1">
+          <Badge size="sm" marker="dot" tone={parsed.tone}>{parsed.label}</Badge>
+          {parsed.detail ? <TruncatedText className="block min-w-0 max-w-full text-label-sm text-muted">{parsed.detail}</TruncatedText> : null}
+        </div>
+      );
+    },
   }),
   column.accessor("createdAt", { header: "Blocked", width: 9, priority: 3, sortable: true, sortDescFirst: true, cell: ({ row }) => <RelativeTime value={parseTimestamp(row.original.createdAt)} /> }),
   column.accessor((row) => row.expiresAt ?? "", { id: "expiresAt", header: "Until", width: 9, priority: 4, sortable: true, cell: ({ row }) => <RelativeTime value={parseTimestamp(row.original.expiresAt)} fallback="Permanent" /> }),

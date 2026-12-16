@@ -25,10 +25,13 @@ mod smb_file;
 mod smb_reader;
 mod staged;
 mod types;
+mod verified;
 mod watch;
 
 pub use capacity::{VolumeCapacity, local_capacity, local_volume_key};
-pub use local::{LocalStorage, place_no_clobber_blocking};
+pub use local::{
+    LocalStorage, is_interrupted_copy_name, place_no_clobber_blocking, sweep_interrupted_copies,
+};
 pub use location::{CredentialRef, LocationError, SmbLocation, StorageLocation};
 pub use path::{IntoStoragePath, StorageKind, StoragePath, is_smb_uri};
 pub use registry::{LibraryStorage, ShareProvider, ToolUrlIssuer, library_storage};
@@ -40,6 +43,7 @@ pub use types::{
     StorageError, StorageErrorKind, StorageResult, ToolInput, WalkCandidate, WalkEntry, WalkFilter,
     WalkOptions, WalkStream,
 };
+pub use verified::{LengthChecked, length_mismatch};
 pub use watch::{FolderWatch, WatchChange, WatchChangeKind, WatchSignal};
 
 use std::path::Path;

@@ -184,4 +184,72 @@ describe("VideoPlayer", () => {
       else delete (HTMLTrackElement.prototype as { track?: unknown }).track;
     }
   });
+
+  it("stays paused on streamed HLS subtitle offset re-attach and after autoplay refusal", async () => {
+    const { useState } = await import("react");
+    const originalTrack = Object.getOwnPropertyDescriptor(HTMLTrackElement.prototype, "track");
+    const tracksMap = new WeakMap<HTMLTrackElement, { mode: string; activeCues: null; addEventListener: () => void; removeEventListener: () => void }>();
+    Object.defineProperty(HTMLTrackElement.prototype, "track", {
+      configurable: true,
+      get(this: HTMLTrackElement) {
+        let track = tracksMap.get(this);
+        if (!track) {
+          track = { mode: "disabled", activeCues: null, addEventListener: () => {}, removeEventListener: () => {} };
+          tracksMap.set(this, track);
+        }
+        return track;
+      },
+    });
+    const refused = new DOMException("Autoplay blocked", "NotAllowedError");
+    const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockRejectedValueOnce(refused).mockResolvedValue(undefined);
+    try {
+      mocks.subtitles = [{ id: "sub-1", title: "English", language: "en", codec: "subrip", sourceType: "sidecar" }];
+      mocks.mediaSource = { url: "/api/media/file-1/hls/playlist.m3u8", isHls: true, duration: 300, info: null };
+      let triggerUpdate!: () => void;
+      function Harness() {
+        const [, setTick] = useState(0);
+        triggerUpdate = () => setTick((value) => value + 1);
+        return <VideoPlayer item={item} onBack={vi.fn()} />;
+      }
+      await renderWithProviders(<Harness />);
+      // Initial autoplay was refused; settle its rejection before changing subtitle timing.
+      await act(async () => { await Promise.resolve(); });
+      expect(play).toHaveBeenCalledTimes(1);
+      play.mockClear();
+      mocks.retry.mockClear();
+
+      // Adjusting subtitle timing reloads tracks (re-attaching the HLS source) without auto-resuming.
+      await userEvent.click(screen.getByRole("button", { name: "Subtitle options" }));
+      await userEvent.click(await screen.findByRole("menuitem", { name: /Earlier by/ }));
+      mocks.mediaSource = { url: "/api/media/file-1/hls/playlist.m3u8", isHls: true, duration: 300, info: null };
+      await act(async () => { triggerUpdate(); });
+      expect(mocks.retry).toHaveBeenCalledTimes(1);
+      expect(play).not.toHaveBeenCalled();
+    } finally {
+      play.mockRestore();
+      if (originalTrack) Object.defineProperty(HTMLTrackElement.prototype, "track", originalTrack);
+      else delete (HTMLTrackElement.prototype as { track?: unknown }).track;
+    }
+  });
+
+  it("keeps player controls shown on touch pointerout so taps reach buttons", async () => {
+    const { container } = await renderWithProviders(<VideoPlayer item={item} onBack={vi.fn()} />);
+    const stage = container.querySelector(".fa-media-stage") as HTMLElement;
+    const video = container.querySelector("video")!;
+    Object.defineProperty(video, "paused", { value: false, configurable: true });
+    fireEvent.play(video);
+    expect(stage.getAttribute("data-controls")).toBeNull();
+
+    // Touch lift fires pointerout before click; controls must stay shown so the tap hits the button.
+    const touchOut = new Event("pointerout", { bubbles: true });
+    Object.defineProperty(touchOut, "pointerType", { value: "touch" });
+    await act(async () => { stage.dispatchEvent(touchOut); });
+    expect(stage.getAttribute("data-controls")).toBeNull();
+
+    // Mouse leaving the stage still hides controls normally while playing.
+    const mouseOut = new Event("pointerout", { bubbles: true });
+    Object.defineProperty(mouseOut, "pointerType", { value: "mouse" });
+    await act(async () => { stage.dispatchEvent(mouseOut); });
+    expect(stage.getAttribute("data-controls")).toBe("hidden");
+  });
 });

@@ -22,6 +22,7 @@ pub struct LimeTorrentsSource {
     name: String,
     site_link: String,
     client: Client,
+    downloader: crate::services::indexer_destination::IndexerDownloader,
     rate_limiter: RateLimitedClient,
     capabilities: SourceCapabilities,
     _settings: HashMap<String, String>,
@@ -34,17 +35,21 @@ impl LimeTorrentsSource {
         site_url: Option<String>,
         settings: HashMap<String, String>,
     ) -> Result<Self> {
+        let site_link = site_url.unwrap_or_else(|| "https://www.limetorrents.lol/".to_string());
+        let destination =
+            crate::services::indexer_destination::DestinationPolicy::for_site(&site_link);
         Ok(Self {
             id,
             name,
-            site_link: site_url.unwrap_or_else(|| "https://www.limetorrents.lol/".to_string()),
-            client: crate::services::http_client::outbound_client_builder(
-                crate::services::http_client::OutboundHttpProfile::Indexer,
+            site_link,
+            client: crate::services::indexer_destination::indexer_client_builder(
+                destination.clone(),
             )
             .gzip(true)
             .timeout(Duration::from_secs(30))
             .connect_timeout(Duration::from_secs(10))
             .build()?,
+            downloader: download_client(destination)?,
             rate_limiter: RateLimitedClient::for_indexer(),
             capabilities: SourceCapabilities {
                 search_available: true,
@@ -142,7 +147,12 @@ impl Source for LimeTorrentsSource {
 
     async fn test_connection(&self) -> Result<bool> {
         self.rate_limiter.wait_for_permit().await;
-        let response = self.client.get(&self.site_link).send().await?;
+        let response = self
+            .client
+            .get(&self.site_link)
+            .send()
+            .await
+            .map_err(crate::services::indexer_destination::redacted_send_error)?;
         Ok(response.status().is_success())
     }
 
@@ -158,7 +168,12 @@ impl Source for LimeTorrentsSource {
             urlencoding::encode(term)
         );
         self.rate_limiter.wait_for_permit().await;
-        let response = self.client.get(search_url).send().await?;
+        let response = self
+            .client
+            .get(search_url)
+            .send()
+            .await
+            .map_err(crate::services::indexer_destination::redacted_send_error)?;
         let html = crate::services::http_client::response_text_limited(
             response,
             crate::services::http_client::INDEXER_RESPONSE_LIMIT,
@@ -256,7 +271,7 @@ impl Source for LimeTorrentsSource {
             anyhow::bail!("Magnet links are not directly downloadable");
         }
         self.rate_limiter.wait_for_permit().await;
-        let response = self.client.get(link).send().await?;
+        let response = self.downloader.get(link, None).await?;
         let bytes = crate::services::http_client::response_bytes_limited(
             response,
             crate::services::http_client::DOWNLOAD_RESPONSE_LIMIT,
@@ -264,4 +279,16 @@ impl Source for LimeTorrentsSource {
         .await?;
         Ok(bytes.to_vec())
     }
+}
+
+/// The download client: links from results are checked hop by hop against the site's policy.
+fn download_client(
+    destination: std::sync::Arc<crate::services::indexer_destination::DestinationPolicy>,
+) -> Result<crate::services::indexer_destination::IndexerDownloader> {
+    crate::services::indexer_destination::IndexerDownloader::new(destination, |builder| {
+        builder
+            .gzip(true)
+            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(10))
+    })
 }

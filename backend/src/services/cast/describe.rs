@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use quick_xml::Reader;
 use quick_xml::events::Event;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::CastDeviceType;
 
@@ -15,54 +15,106 @@ use super::CastDeviceType;
 pub const PROTOCOL_GOOGLE_CAST: &str = "googleCast";
 pub const PROTOCOL_DLNA: &str = "dlna";
 
+/// One resolved UPnP service endpoint scoped to the discovered renderer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DlnaServiceEndpoint {
+    /// Full UPnP serviceType URN (e.g. `urn:schemas-upnp-org:service:AVTransport:1`).
+    pub service_type: String,
+    /// Resolved `http://<renderer-ip>:<port>/...` SOAP control URL.
+    pub control_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scpd_url: Option<String>,
+}
+
+/// Resolved DLNA/UPnP endpoints and advertised format capabilities for a renderer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DlnaEndpoints {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub av_transport: Option<DlnaServiceEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendering_control: Option<DlnaServiceEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_manager: Option<DlnaServiceEndpoint>,
+    /// `Sink` entries from `ConnectionManager::GetProtocolInfo`, when available.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sink_protocols: Vec<String>,
+    /// Reason endpoints were refused (for example, out-of-scope URLBase or controlURL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_error: Option<String>,
+}
+
+impl DlnaEndpoints {
+    /// Whether this renderer has a verified, in-scope `AVTransport` endpoint for playback.
+    pub fn supports_playback(&self) -> bool {
+        self.scope_error.is_none() && self.av_transport.is_some()
+    }
+
+    /// Whether volume and mute controls are advertised by this renderer.
+    pub fn supports_volume(&self) -> bool {
+        self.scope_error.is_none() && self.rendering_control.is_some()
+    }
+}
+
 /// The JSON kept in `CastDevice.discoveryDetails`. Every field is optional so
 /// what one protocol does not report is simply left out.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiscoveryDetails {
-    pub protocol: &'static str,
+    #[serde(default)]
+    pub protocol: String,
     /// The name exactly as the receiver reported it, before tidying.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_number: Option<String>,
     /// mDNS: the advertised service instance and host.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
     /// Every address the receiver answered from.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub addresses: Vec<String>,
     /// Google Cast: what it can do, decoded from the `ca` bitmask.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub capabilities: Vec<&'static str>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
     /// Google Cast: the app it was showing when it was found (`rs`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_app: Option<String>,
     /// Google Cast: the raw TXT record.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub txt: BTreeMap<String, String>,
     /// DLNA: the device description and the SSDP headers that pointed to it.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description_url: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usn: Option<String>,
     /// DLNA: the UPnP services it offers, such as `AVTransport:1`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub services: Vec<String>,
     /// DLNA: why the description could not be read, when it could not.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description_error: Option<String>,
+    /// DLNA: resolved, renderer-scoped service endpoints and capabilities (#86, #87).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dlna: Option<DlnaEndpoints>,
 }
 
 impl DiscoveryDetails {
     pub fn to_json(&self) -> Option<String> {
         serde_json::to_string(self).ok()
+    }
+
+    pub fn from_json(raw: &str) -> Option<Self> {
+        serde_json::from_str(raw).ok()
     }
 }
 
@@ -75,14 +127,14 @@ const CAST_CAPABILITIES: [(u32, &str); 5] = [
     (32, "Speaker group"),
 ];
 
-pub fn cast_capabilities(ca: Option<&str>) -> Vec<&'static str> {
+pub fn cast_capabilities(ca: Option<&str>) -> Vec<String> {
     let Some(bits) = ca.and_then(|value| value.trim().parse::<u32>().ok()) else {
         return Vec::new();
     };
     CAST_CAPABILITIES
         .iter()
         .filter(|(bit, _)| bits & bit != 0)
-        .map(|(_, label)| *label)
+        .map(|(_, label)| (*label).to_string())
         .collect()
 }
 
@@ -138,9 +190,19 @@ pub fn tidy_friendly_name(name: &str) -> String {
     name.to_string()
 }
 
-/// The parts of a UPnP device description that name the root device.
+/// One raw `<service>` entry from a UPnP device description, before URL resolution.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpnpService {
+    pub service_type: String,
+    pub control_url: Option<String>,
+    pub scpd_url: Option<String>,
+    pub event_sub_url: Option<String>,
+}
+
+/// The parts of a UPnP device description that name the root device and its services.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UpnpDescription {
+    pub url_base: Option<String>,
     pub friendly_name: Option<String>,
     pub manufacturer: Option<String>,
     pub model_name: Option<String>,
@@ -149,20 +211,45 @@ pub struct UpnpDescription {
     pub udn: Option<String>,
     /// Service types without the `urn:schemas-upnp-org:service:` prefix.
     pub services: Vec<String>,
+    /// Raw service entries with their full URN and relative/absolute URLs.
+    pub service_entries: Vec<UpnpService>,
 }
 
-/// Reads the root `<device>` of a UPnP description. Embedded devices in a
-/// `<deviceList>` are skipped: the root is the one the SSDP reply announced.
+/// Reads the root `<device>` (and `<URLBase>`) of a UPnP description.
+/// Embedded devices in a `<deviceList>` are skipped for root metadata; if the
+/// root device declares no `AVTransport` service, services from an embedded
+/// `MediaRenderer` device are kept as a fallback.
 pub fn parse_upnp_description(xml: &str) -> anyhow::Result<UpnpDescription> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(false);
     let mut path: Vec<String> = Vec::new();
     let mut text = String::new();
     let mut out = UpnpDescription::default();
+    let mut current_service: Option<UpnpService> = None;
+    let mut embedded_is_renderer = false;
+    let mut embedded_services: Vec<UpnpService> = Vec::new();
+    let mut embedded_short_services: Vec<String> = Vec::new();
     loop {
         match reader.read_event()? {
             Event::Start(element) => {
-                path.push(element.name().local_name().as_ref().to_string());
+                let local = element.name().local_name().as_ref().to_string();
+                path.push(local);
+                let names: Vec<&str> = path.iter().map(String::as_str).collect();
+                if names.as_slice() == ["root", "device", "serviceList", "service"]
+                    || names.as_slice()
+                        == [
+                            "root",
+                            "device",
+                            "deviceList",
+                            "device",
+                            "serviceList",
+                            "service",
+                        ]
+                {
+                    current_service = Some(UpnpService::default());
+                } else if names.as_slice() == ["root", "device", "deviceList", "device"] {
+                    embedded_is_renderer = false;
+                }
                 text.clear();
             }
             Event::Text(value) => {
@@ -183,31 +270,82 @@ pub fn parse_upnp_description(xml: &str) -> anyhow::Result<UpnpDescription> {
             Event::End(_) => {
                 let value = text.trim();
                 let names: Vec<&str> = path.iter().map(String::as_str).collect();
-                let field = match names.as_slice() {
-                    ["root", "device", field] => Some(*field),
-                    _ => None,
-                };
-                if !value.is_empty() {
-                    let value = value.to_string();
-                    match field {
-                        Some("friendlyName") => out.friendly_name = Some(value),
-                        Some("manufacturer") => out.manufacturer = Some(value),
-                        Some("modelName") => out.model_name = Some(value),
-                        Some("modelNumber") => out.model_number = Some(value),
-                        Some("modelDescription") => out.model_description = Some(value),
-                        Some("UDN") => out.udn = Some(value),
-                        _ => {
-                            if names.as_slice()
-                                == ["root", "device", "serviceList", "service", "serviceType"]
-                            {
-                                let short = value
-                                    .rsplit_once(":service:")
-                                    .map_or(value.as_str(), |(_, short)| short)
-                                    .to_string();
-                                out.services.push(short);
+                match names.as_slice() {
+                    ["root", "URLBase"] if !value.is_empty() => {
+                        out.url_base = Some(value.to_string());
+                    }
+                    ["root", "device", field] if !value.is_empty() => {
+                        let value = value.to_string();
+                        match *field {
+                            "friendlyName" => out.friendly_name = Some(value),
+                            "manufacturer" => out.manufacturer = Some(value),
+                            "modelName" => out.model_name = Some(value),
+                            "modelNumber" => out.model_number = Some(value),
+                            "modelDescription" => out.model_description = Some(value),
+                            "UDN" => out.udn = Some(value),
+                            _ => {}
+                        }
+                    }
+                    ["root", "device", "deviceList", "device", "deviceType"]
+                        if value.to_ascii_lowercase().contains("mediarenderer") =>
+                    {
+                        embedded_is_renderer = true;
+                    }
+                    ["root", "device", "serviceList", "service", field]
+                    | [
+                        "root",
+                        "device",
+                        "deviceList",
+                        "device",
+                        "serviceList",
+                        "service",
+                        field,
+                    ] if !value.is_empty() => {
+                        if let Some(service) = current_service.as_mut() {
+                            match *field {
+                                "serviceType" => service.service_type = value.to_string(),
+                                "controlURL" => service.control_url = Some(value.to_string()),
+                                "SCPDURL" => service.scpd_url = Some(value.to_string()),
+                                "eventSubURL" => service.event_sub_url = Some(value.to_string()),
+                                _ => {}
                             }
                         }
                     }
+                    ["root", "device", "serviceList", "service"] => {
+                        if let Some(service) = current_service.take()
+                            && !service.service_type.is_empty()
+                        {
+                            let short = service
+                                .service_type
+                                .rsplit_once(":service:")
+                                .map_or(service.service_type.as_str(), |(_, short)| short)
+                                .to_string();
+                            out.services.push(short);
+                            out.service_entries.push(service);
+                        }
+                    }
+                    [
+                        "root",
+                        "device",
+                        "deviceList",
+                        "device",
+                        "serviceList",
+                        "service",
+                    ] => {
+                        if let Some(service) = current_service.take()
+                            && embedded_is_renderer
+                            && !service.service_type.is_empty()
+                        {
+                            let short = service
+                                .service_type
+                                .rsplit_once(":service:")
+                                .map_or(service.service_type.as_str(), |(_, short)| short)
+                                .to_string();
+                            embedded_short_services.push(short);
+                            embedded_services.push(service);
+                        }
+                    }
+                    _ => {}
                 }
                 path.pop();
                 text.clear();
@@ -215,6 +353,15 @@ pub fn parse_upnp_description(xml: &str) -> anyhow::Result<UpnpDescription> {
             Event::Eof => break,
             _ => {}
         }
+    }
+    let root_has_av_transport = out.service_entries.iter().any(|s| {
+        s.service_type
+            .to_ascii_lowercase()
+            .contains(":avtransport:")
+    });
+    if !root_has_av_transport && !embedded_services.is_empty() {
+        out.services.extend(embedded_short_services);
+        out.service_entries.extend(embedded_services);
     }
     Ok(out)
 }

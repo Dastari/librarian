@@ -650,7 +650,7 @@ pub struct AuthService {
     totp_replay: crate::services::account_security::MemoryTotpReplay,
     /// One recovery code is spent at a time, so two requests can't both use the same one.
     recovery_lock: tokio::sync::Mutex<()>,
-    /// Challenges and proofs for high-impact media actions (design.md Q158).
+    /// Challenges and proofs for high-impact media actions (design.md Q168).
     protected: crate::services::protected_actions::ProtectedActions,
 }
 

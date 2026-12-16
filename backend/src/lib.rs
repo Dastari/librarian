@@ -34,7 +34,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cli::{
-    BackupRestoreCommand, CliOptions, CredentialCommand, MaintenanceCommand, SchemaCommand,
+    BackupCheckCommand, BackupRestoreCommand, CliOptions, CredentialCommand, MaintenanceCommand,
+    SchemaCommand,
 };
 use crate::config::Config;
 use crate::db::Database;
@@ -170,8 +171,20 @@ async fn async_main() -> anyhow::Result<()> {
             "Forwarded scheme headers will only be accepted from configured trusted proxies"
         );
     }
+    crate::services::indexer_destination::set_trusted_networks(
+        config.indexer_trusted_networks.clone(),
+    );
+    if !config.indexer_trusted_networks.is_empty() {
+        tracing::info!(
+            trusted_network_count = config.indexer_trusted_networks.len(),
+            "Indexer sources may also reach the configured trusted local networks"
+        );
+    }
     if let Some(command) = cli.backup_restore {
         return run_backup_restore(config.as_ref(), command).await;
+    }
+    if let Some(command) = cli.backup_check {
+        return run_backup_check(config.as_ref(), command).await;
     }
     if let Some(command) = cli.schema_command {
         return run_schema_command(config.as_ref(), command).await;
@@ -190,28 +203,12 @@ async fn async_main() -> anyhow::Result<()> {
         db_layer_state: Some(db_layer_state),
         ..LoggingServiceConfig::default()
     };
-    let cast_media_base_url = if let Some(url) = config.advertised_media_url.clone() {
-        url
-    } else {
-        let cast_base_host = config
-            .host
-            .clone()
-            .filter(|h| !h.trim().is_empty() && h != "0.0.0.0" && h != "::")
-            .or_else(|| local_ip_address::local_ip().ok().map(|ip| ip.to_string()))
-            .unwrap_or_else(|| "127.0.0.1".to_string());
-        let cast_base_host = cast_base_host
-            .parse::<std::net::IpAddr>()
-            .map(|address| match address {
-                std::net::IpAddr::V4(_) => address.to_string(),
-                std::net::IpAddr::V6(_) => format!("[{address}]"),
-            })
-            .unwrap_or(cast_base_host);
-        tracing::warn!(
-            cast_base_host,
-            "LIBRARIAN_ADVERTISED_MEDIA_URL is unset; Cast media URL was auto-detected and may be wrong on multi-interface hosts"
+    if config.advertised_media_url.is_none() {
+        // Never log the chosen address: it is a private network detail (Q157).
+        tracing::info!(
+            "LIBRARIAN_ADVERTISED_MEDIA_URL is unset; each Cast receiver is sent the address of the interface that routes to it"
         );
-        format!("http://{}:{}", cast_base_host, config.port)
-    };
+    }
     let auth_config = AuthConfig::from_env()?;
 
     let services = ServicesManager::builder()
@@ -241,7 +238,11 @@ async fn async_main() -> anyhow::Result<()> {
             ..TorrentServiceConfig::default()
         })
         .add_service(CastServiceConfig {
-            media_base_url: cast_media_base_url,
+            media_origin: crate::services::cast::media_origin::MediaOriginConfig {
+                advertised_media_url: config.advertised_media_url.clone(),
+                listen_host: config.host.clone(),
+                port: config.port,
+            },
             auto_discovery: config.cast_auto_discovery,
             discovery_interval_secs: config.cast_discovery_interval_secs,
             discovery_timeout_ms: config.cast_discovery_timeout_ms,
@@ -265,6 +266,8 @@ async fn async_main() -> anyhow::Result<()> {
                 .ffmpeg_path
                 .clone()
                 .unwrap_or_else(|| "ffmpeg".to_string()),
+            hw: transcode_hw_config(&config),
+            limits: crate::services::transcode::TranscodeLimits::from_env(),
             ..TranscodeServiceConfig::default()
         })
         .add_service(BackupServiceConfig {
@@ -396,6 +399,31 @@ async fn async_main() -> anyhow::Result<()> {
 
 /// Offline administrative boundary: no service manager, HTTP listener, workers
 /// or startup seeding is installed against these exclusively-created targets.
+/// Hardware encoding settings for the transcode service. A preference that can't be read is
+/// reported and treated as software rather than stopping the server.
+fn transcode_hw_config(config: &Config) -> crate::services::transcode::hwaccel::HwConfig {
+    use crate::services::transcode::hwaccel::{HwConfig, HwPreference};
+    let mut hw = HwConfig::default();
+    if let Some(value) = config.transcode_hw_accel.as_deref() {
+        match HwPreference::parse(value) {
+            Ok(preference) => hw.preference = preference,
+            Err(error) => tracing::warn!(
+                value = %value,
+                "Transcode: {error}; transcoding in software"
+            ),
+        }
+    }
+    if let Some(device) = config
+        .transcode_hw_device
+        .as_deref()
+        .map(str::trim)
+        .filter(|device| !device.is_empty())
+    {
+        hw.render_device = PathBuf::from(device);
+    }
+    hw
+}
+
 async fn run_backup_restore(config: &Config, command: BackupRestoreCommand) -> anyhow::Result<()> {
     let database_path = PathBuf::from(&command.database_path);
     let object_root = PathBuf::from(&command.object_root);
@@ -442,6 +470,95 @@ async fn run_backup_restore(config: &Config, command: BackupRestoreCommand) -> a
         command.snapshot_id,
         database_path.display(),
         object_root.display()
+    );
+    let report = restored_report(&database_path).await?;
+    println!("{}", report.render());
+    if !report.problems().is_empty() {
+        println!(
+            "Fix the above, then run `librarian backup check --database {}` again before publishing.",
+            database_path.display()
+        );
+    }
+    println!(
+        "To record this drill for the instance's health screen, run `librarian backup check --database {} --record-for <INSTANCE_DATABASE>`.",
+        database_path.display()
+    );
+    Ok(())
+}
+
+/// The recovery report for a restored staging database, checked against the credential key this
+/// machine is configured with (issue #67). Opened read-only: the check never changes it.
+async fn restored_report(
+    database_path: &std::path::Path,
+) -> anyhow::Result<crate::services::backup_recovery::RecoveryReport> {
+    // A malformed key is reported as an error; a missing one is part of the report.
+    let config = crate::services::SourcesServiceConfig::from_env()?;
+    crate::services::backup_recovery::check_restored_file(database_path, config.credential_key())
+        .await
+}
+
+/// `librarian backup check --database <FILE> [--record-for <INSTANCE_DATABASE>]`: exits non-zero
+/// while the restore is not ready. With `--record-for`, the outcome (ready or not, or a check
+/// that could not finish) is sealed with the instance's credential key and stored in that
+/// instance's `backup.restore_verification` setting for Settings › Health. The restored copy is
+/// only ever read.
+async fn run_backup_check(config: &Config, command: BackupCheckCommand) -> anyhow::Result<()> {
+    use crate::services::backup_recovery;
+    let path = PathBuf::from(&command.database_path);
+    anyhow::ensure!(path.is_file(), "No restored database at {}", path.display());
+    let sources = crate::services::SourcesServiceConfig::from_env()?;
+    // Everything that would stop the record being written is settled before the check runs.
+    let target = match &command.record_for {
+        Some(record_for) => {
+            let configured = config
+                .database_url
+                .parse::<sqlx::sqlite::SqliteConnectOptions>()
+                .context("This environment's DATABASE_PATH is not a SQLite file")?
+                .get_filename()
+                .to_path_buf();
+            let instance = backup_recovery::resolve_record_target(
+                &path,
+                std::path::Path::new(record_for),
+                &configured,
+            )?;
+            let key = sources.credential_key().context(
+                "Recording needs the instance's credential key (LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE): the health screen trusts only records sealed with it",
+            )?;
+            Some((instance, key))
+        }
+        None => None,
+    };
+    let checked = backup_recovery::check_restored_file(&path, sources.credential_key()).await;
+    // The time the check finished, from this machine's clock.
+    let finished = chrono::Utc::now();
+    let verification = match &checked {
+        Ok(report) => {
+            println!("{}", report.render());
+            report.verification(finished)
+        }
+        Err(error) => {
+            eprintln!("The check could not finish: {error:#}");
+            backup_recovery::unreadable_verification(finished)
+        }
+    };
+    if let Some((instance, key)) = target {
+        backup_recovery::record_verification(&instance, &verification, key).await?;
+        println!(
+            "Recorded this {} restore check for the instance at {} (Settings › Health).",
+            if verification.ok {
+                "successful"
+            } else {
+                "failed"
+            },
+            instance.display()
+        );
+    }
+    let report = checked?;
+    let problems = report.problems();
+    anyhow::ensure!(
+        problems.is_empty(),
+        "The restored installation is not ready ({} problem(s) above)",
+        problems.len()
     );
     Ok(())
 }

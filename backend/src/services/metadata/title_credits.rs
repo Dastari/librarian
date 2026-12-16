@@ -731,6 +731,7 @@ impl MetadataService {
                     }),
                     ..Default::default()
                 })
+                .with_max_limit((budget.people * 2) as i64)
                 .limit((budget.people * 2) as i64)
                 .fetch_all()
                 .await?;

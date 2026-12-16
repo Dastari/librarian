@@ -543,7 +543,20 @@ impl RowPolicy for OwnershipRowPolicy {
         surface: EntityAccessSurface,
         row: &'a (dyn std::any::Any + Send + Sync),
     ) -> BoxFuture<'a, async_graphql::Result<bool>> {
-        Box::pin(Self::decide(ctx, db, surface, entity_name, row))
+        Box::pin(async move {
+            let allowed = Self::decide(ctx, db, surface, entity_name, row).await?;
+            // Returning false alone makes the ORM skip unreadable targets. A mixed
+            // torrent selection must abort before any of its rows are changed.
+            if !allowed
+                && entity_name == "Torrent"
+                && surface == EntityAccessSurface::GraphqlMutation
+            {
+                return Err(
+                    graphql_orm::graphql::errors::OrmPublicError::forbidden().into_graphql_error()
+                );
+            }
+            Ok(allowed)
+        })
     }
 }
 

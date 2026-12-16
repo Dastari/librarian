@@ -3,6 +3,8 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from "react"
 import { resolvePlaybackSource, type PlaybackSource } from "@/lib/api/urls";
 import { isConstrainedDevice } from "@/lib/tv-app";
 
+import { waitForListedPosition } from "./playlistWait";
+
 type HlsModule = typeof import("hls.js");
 type HlsInstance = import("hls.js").default;
 
@@ -22,6 +24,8 @@ export interface MediaSourceState {
   /** Full file duration; growing HLS playlists under-report it. */
   duration: number | undefined;
   hls: HlsInstance | null;
+  /** Waiting for a growing playlist to reach the start position (Q164): the seconds listed so far. */
+  preparing?: number;
   retry: () => void;
   /** Synchronous guard for pause/time events emitted by source teardown and loading. */
   isTransitioning: () => boolean;
@@ -30,6 +34,27 @@ export interface MediaSourceState {
 type SourceSnapshot = Omit<MediaSourceState, "retry" | "isTransitioning">;
 const emptySource: SourceSnapshot = { source: null, loading: false, error: null, duration: undefined, hls: null };
 const MAX_HLS_RECOVERIES = 2;
+const MAX_HLS_BUSY_RECOVERIES = 5;
+const DEFAULT_BUSY_RETRY_MS = 2000;
+const MAX_BUSY_RETRY_MS = 15_000;
+
+function hlsRetryAfterMs(data: { networkDetails?: unknown }): number {
+  const details = data.networkDetails as
+    | { getResponseHeader?: (name: string) => string | null; headers?: { get?: (name: string) => string | null } }
+    | null
+    | undefined;
+  const raw =
+    typeof details?.getResponseHeader === "function"
+      ? details.getResponseHeader("Retry-After")
+      : typeof details?.headers?.get === "function"
+        ? details.headers.get("Retry-After")
+        : null;
+  const seconds = raw !== null ? Number(raw) : NaN;
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(MAX_BUSY_RETRY_MS, Math.max(1000, Math.round(seconds * 1000)));
+  }
+  return DEFAULT_BUSY_RETRY_MS;
+}
 
 /**
  * hls.js buffer sizes. Elsewhere: 60 s ahead and 90 s behind (hls.js caps the forward buffer at
@@ -82,6 +107,14 @@ export function useMediaSource(
     let terminal = false;
     let hls: HlsInstance | null = null;
     let recoveries = 0;
+    let busyRecoveries = 0;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearRetryTimer = () => {
+      if (retryTimer !== undefined) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+      }
+    };
     const saved = previous.current;
     const start = saved?.fileId === mediaFileId && saved.activationKey === activationKey ? saved.position : startRef.current;
     const position = typeof start === "number" && Number.isFinite(start) && start > 0 ? start : 0;
@@ -100,6 +133,7 @@ export function useMediaSource(
       // destroy() can call media.load(), emitting pause/timeupdate at zero. Keep
       // those events suppressed and the last real position frozen until Retry.
       transition.current = true;
+      clearRetryTimer();
       hls?.destroy();
       hls = null;
       setState((snapshot) => ({ ...snapshot, error: message, loading: false, hls: null }));
@@ -135,6 +169,13 @@ export function useMediaSource(
       try {
         const source = await resolvePlaybackSource(mediaFileId, controller.signal, { audioStreamIndex, burnSubtitleId });
         if (!active() || terminal) return;
+        if (source.isHls && position > 0) {
+          // A growing playlist may not reach the start yet; players would start at its newest segment.
+          await waitForListedPosition(source.url, position, controller.signal, {
+            onWaiting: (listed) => { if (active() && !terminal) setState((snapshot) => ({ ...snapshot, preparing: listed.end })); },
+          });
+          if (!active() || terminal) return;
+        }
         if (!source.isHls) {
           setState({ source, loading: true, error: null, duration: source.duration, hls: null });
           media.src = source.url;
@@ -172,11 +213,36 @@ export function useMediaSource(
           fragLoadingTimeOut: 45_000,
         });
         hls = instance;
+        if (Hls.Events.FRAG_LOADED) {
+          instance.on(Hls.Events.FRAG_LOADED, () => {
+            if (!active() || terminal) return;
+            busyRecoveries = 0;
+            clearRetryTimer();
+          });
+        }
         instance.on(Hls.Events.ERROR, (_event, data) => {
           if (!active() || terminal || !data.fatal) return;
+          const isManifest = data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR || data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT;
+          const isBusy = data.type === Hls.ErrorTypes.NETWORK_ERROR && data.response?.code === 503;
+          if (isBusy) {
+            if (busyRecoveries < MAX_HLS_BUSY_RECOVERIES) {
+              busyRecoveries += 1;
+              clearRetryTimer();
+              const delay = hlsRetryAfterMs(data);
+              retryTimer = setTimeout(() => {
+                retryTimer = undefined;
+                if (!active() || terminal) return;
+                if (isManifest) instance.loadSource(source.url);
+                else instance.startLoad();
+              }, delay);
+              return;
+            }
+            fail("The server is still preparing this part of the file. Retry playback in a moment.");
+            return;
+          }
           if (recoveries < MAX_HLS_RECOVERIES) {
             recoveries += 1;
-            if (data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR || data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT) {
+            if (isManifest) {
               instance.loadSource(source.url);
               return;
             }
@@ -209,6 +275,7 @@ export function useMediaSource(
       if (!terminal) rememberPosition();
       previous.current = { fileId: mediaFileId, activationKey, position: lastPosition };
       controller.abort();
+      clearRetryTimer();
       media.removeEventListener("loadedmetadata", applyStart);
       media.removeEventListener("canplay", ready);
       media.removeEventListener("playing", ready);

@@ -62,6 +62,7 @@ interface VideoPlayerProps {
  */
 export function VideoPlayer({ item, onBack, onEnded, nextLabel, onNext, mini = false, userId, onMinimise, onExpand, onClose }: VideoPlayerProps) {
   const controller = useRef<MediaPlayerController>(null);
+  const hostRef = useRef<HTMLDivElement>(null);
   const element = useRef<HTMLMediaElement | null>(null);
   const stream = useRef<MediaStreamContext | null>(null);
   const attached = useRef(false);
@@ -73,7 +74,7 @@ export function VideoPlayer({ item, onBack, onEnded, nextLabel, onNext, mini = f
   const audioPlaying = usePlayerState().transport.playing;
   const [video, setVideo] = useState<HTMLMediaElement | null>(null);
   const [selectedAudio, setSelectedAudio] = useState<number>();
-  const [paused, setPaused] = useState(false);
+  const [paused, setPaused] = useState(Boolean(item.startPaused));
   const [chromeAwake, setChromeAwake] = useState(true);
   const [castPosition, setCastPosition] = useState<number>();
   // Subtitles: a picture one burned in (a new stream), the timing offset, and the search dialog.
@@ -88,15 +89,17 @@ export function VideoPlayer({ item, onBack, onEnded, nextLabel, onNext, mini = f
       toast.info("Playback was stopped from another device");
     },
   });
-  const media = useMediaSource(progress.loading ? null : item.mediaFileId, element, progress.resumePosition, { audioStreamIndex: selectedAudio, burnSubtitleId: burned });
+  const audioRows = useSettingsConnection(EntityAudioStreamListDocument, { where: { mediaFileId: { eq: item.mediaFileId } }, orderBy: [{ streamIndex: "ASC" }] }, (data) => data.audioStreams);
+  const subtitleRows = useSettingsConnection(EntitySubtitleListDocument, { where: { mediaFileId: { eq: item.mediaFileId } }, orderBy: [{ createdAt: "ASC" }] }, (data) => data.subtitles);
+  const chapterRows = useSettingsConnection(EntityMediaChapterListDocument, { where: { mediaFileId: { eq: item.mediaFileId } }, orderBy: [{ chapterIndex: "ASC" }] }, (data) => data.mediaChapters);
+  // Wait for initial subtitle tracks before attaching the stream so their first arrival does not
+  // tear down and restart playback (which could swallow an early Pause or detach an open menu).
+  const media = useMediaSource(progress.loading || subtitleRows.loading ? null : item.mediaFileId, element, progress.resumePosition, { audioStreamIndex: selectedAudio, burnSubtitleId: burned });
   const mediaErrorRef = useRef<string | null>(null);
   mediaErrorRef.current = media.error;
   const { describe } = progress;
   useEffect(() => { describe(playbackDetails(media.source)); }, [describe, media.source]);
   const cast = useCastAdapter(item.mediaFileId);
-  const audioRows = useSettingsConnection(EntityAudioStreamListDocument, { where: { mediaFileId: { eq: item.mediaFileId } }, orderBy: [{ streamIndex: "ASC" }] }, (data) => data.audioStreams);
-  const subtitleRows = useSettingsConnection(EntitySubtitleListDocument, { where: { mediaFileId: { eq: item.mediaFileId } }, orderBy: [{ createdAt: "ASC" }] }, (data) => data.subtitles);
-  const chapterRows = useSettingsConnection(EntityMediaChapterListDocument, { where: { mediaFileId: { eq: item.mediaFileId } }, orderBy: [{ chapterIndex: "ASC" }] }, (data) => data.mediaChapters);
 
   // Seek-bar previews and the picture inside any black bars (design.md Q122/Q123).
   const previews = useLiveQuery(MediaFilePreviewsDocument, { variables: { id: item.mediaFileId } });
@@ -158,7 +161,7 @@ export function VideoPlayer({ item, onBack, onEnded, nextLabel, onNext, mini = f
     if (player.getState().caption !== wanted) player.setCaption(wanted);
   }, [tracks, caption]);
   const changeBurn = (id: string | undefined) => {
-    playIntent.current = element.current ? !element.current.paused : true;
+    if (!media.isTransitioning() && element.current) playIntent.current = !element.current.paused;
     if (id) controller.current?.setCaption(null);
     setBurned(id);
   };
@@ -308,6 +311,7 @@ export function VideoPlayer({ item, onBack, onEnded, nextLabel, onNext, mini = f
       }
       if (error instanceof DOMException && error.name === "NotAllowedError") {
         playIntent.current = false;
+        setPaused(true);
       }
     });
   }, [media.source, video]);
@@ -417,12 +421,26 @@ export function VideoPlayer({ item, onBack, onEnded, nextLabel, onNext, mini = f
     else if (event.key === "ArrowRight") move(controls[index + 1]);
   };
 
-  const showChrome = chromeAwake || paused || Boolean(media.error);
+  // Glass UX 0.19.5's VideoPlayer hides controls in `onPointerLeave` without checking pointerType.
+  // On touch screens lifting a finger fires `pointerout` before `click`, hiding `.fa-media-controls`
+  // (`pointer-events: none`) so the tap's click falls through onto the video frame instead of the button.
+  useEffect(() => {
+    const node = hostRef.current;
+    if (!node) return;
+    const keepTouchControls = (event: PointerEvent) => {
+      if (event.pointerType === "touch") event.stopPropagation();
+    };
+    node.addEventListener("pointerout", keepTouchControls, true);
+    return () => node.removeEventListener("pointerout", keepTouchControls, true);
+  }, []);
+
+  const preparing = media.preparing !== undefined && !media.error;
+  const showChrome = chromeAwake || paused || Boolean(media.error) || preparing;
   const failed = audioRows.error || subtitleRows.error || chapterRows.error;
 
   return (
     // Full screen, the picture and its controls keep clear of a landscape iPhone's notch.
-    <div className={cn("relative h-full w-full overflow-clip bg-black text-white", !mini && "ps-(--safe-inline-start) pe-(--safe-inline-end)")} data-tv-volume={tvVolume ? (tvVolume.fixed ? "fixed" : "tv") : undefined} onPointerMove={wake} onPointerDown={wake} onKeyDownCapture={remoteKeys}>
+    <div ref={hostRef} className={cn("relative h-full w-full overflow-clip bg-black text-white", !mini && "ps-(--safe-inline-start) pe-(--safe-inline-end)")} data-tv-volume={tvVolume ? (tvVolume.fixed ? "fixed" : "tv") : undefined} onPointerMove={wake} onPointerDown={wake} onKeyDownCapture={remoteKeys}>
       <GlassVideoPlayer
         fill
         className="h-full"
@@ -440,7 +458,7 @@ export function VideoPlayer({ item, onBack, onEnded, nextLabel, onNext, mini = f
         defaultWindowRect={readMiniRect()}
         onWindowRectChange={saveMiniRect}
         castAdapter={cast.adapter}
-        loading={progress.loading}
+        loading={progress.loading || subtitleRows.loading}
         storyboard={seekPreview.storyboard}
         thumbnail={seekPreview.thumbnail}
         controlsEnd={
@@ -486,7 +504,7 @@ export function VideoPlayer({ item, onBack, onEnded, nextLabel, onNext, mini = f
                 <Menu.Trigger render={<Button variant="ghost" size="sm" shape="circle" icon={<IconVolume />} aria-label="Audio track" tooltip="Audio track" />} />
                 <Menu.Popup side="top" align="end">
                   <Menu.RadioGroup aria-label="Audio track" value={currentAudio} onValueChange={(value) => {
-                    playIntent.current = element.current ? !element.current.paused : true;
+                    if (!media.isTransitioning() && element.current) playIntent.current = !element.current.paused;
                     setSelectedAudio(Number(value));
                   }}>
                     {audioRows.rows.map((row) => <Menu.RadioItem closeOnClick key={row.streamIndex} value={row.streamIndex}>{row.title || row.language || `Audio ${row.streamIndex}`}</Menu.RadioItem>)}
@@ -503,7 +521,7 @@ export function VideoPlayer({ item, onBack, onEnded, nextLabel, onNext, mini = f
         <div className="min-w-0 flex-1">
           <p className="truncate text-title-md text-white text-shadow-hero">{item.title}</p>
           {item.subtitle ? <p className="truncate text-label text-white/70">{item.subtitle}</p> : null}
-          {media.error || failed ? <p role="status" className="truncate text-label-sm text-white/80">{media.error ?? "Some playback options could not be loaded."}</p> : null}
+          {media.error || failed ? <p role="status" className="truncate text-label-sm text-white/80">{media.error ?? "Some playback options could not be loaded."}</p> : preparing ? <p role="status" className="truncate text-label-sm text-white/80">Preparing this part of the file… {formatClock(media.preparing ?? 0)} ready so far</p> : null}
         </div>
       </div>
       ) : null}

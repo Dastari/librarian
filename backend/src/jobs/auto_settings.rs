@@ -24,6 +24,8 @@ pub const SETTING_MAX_CONCURRENT_GRABS: &str = "auto_download.max_concurrent_gra
 pub const SETTING_HOURLY_SEARCH_BUDGET: &str = "auto_download.hourly_search_budget";
 /// Download only the files of the missing episodes or tracks from a pack.
 pub const SETTING_ONLY_MISSING_FILES: &str = "auto_download.only_missing_files";
+/// Maximum automatic failure retries per wanted target before waiting for manual intervention.
+pub const SETTING_MAX_RETRIES_PER_TARGET: &str = "auto_download.max_retries_per_target";
 /// Written by the service after each pass so Settings can say when it last ran.
 pub const SETTING_STATUS: &str = "auto_download.status";
 
@@ -37,6 +39,7 @@ const ALL_KEYS: &[&str] = &[
     SETTING_MAX_CONCURRENT_GRABS,
     SETTING_HOURLY_SEARCH_BUDGET,
     SETTING_ONLY_MISSING_FILES,
+    SETTING_MAX_RETRIES_PER_TARGET,
 ];
 
 /// What the scheduler is told to do. Defaults are what a fresh install uses.
@@ -63,6 +66,9 @@ pub struct AutoDownloadSettings {
     /// tracker this can cost ratio: a partial download never completes the torrent, so it cannot
     /// be seeded to 100%.
     pub only_missing_files: bool,
+    /// Maximum automatic failure retries per wanted target before stopping and keeping the
+    /// persisted failure reason visible for manual action.
+    pub max_retries_per_target: u32,
 }
 
 impl Default for AutoDownloadSettings {
@@ -77,6 +83,7 @@ impl Default for AutoDownloadSettings {
             max_concurrent_grabs: 5,
             hourly_search_budget: 30,
             only_missing_files: true,
+            max_retries_per_target: 3,
         }
     }
 }
@@ -92,7 +99,12 @@ fn number(values: &HashMap<String, Value>, key: &str) -> Option<i64> {
 }
 
 fn flag(values: &HashMap<String, Value>, key: &str) -> Option<bool> {
-    match values.get(key)? {
+    flag_value(values.get(key)?)
+}
+
+/// How the scheduler reads an on/off value: a JSON boolean, or one of the usual words.
+pub fn flag_value(value: &Value) -> Option<bool> {
+    match value {
         Value::Bool(value) => Some(*value),
         Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => Some(true),
@@ -134,6 +146,10 @@ impl AutoDownloadSettings {
                 }),
             only_missing_files: flag(values, SETTING_ONLY_MISSING_FILES)
                 .unwrap_or(defaults.only_missing_files),
+            max_retries_per_target: number(values, SETTING_MAX_RETRIES_PER_TARGET)
+                .map_or(defaults.max_retries_per_target, |value| {
+                    value.clamp(1, 20) as u32
+                }),
         }
     }
 

@@ -72,7 +72,7 @@ function VerifyForm({ pending, challenge, onCancel }: { pending: PendingVerifica
 
 /**
  * The one dialog that collects recent two-factor proof for a high-impact media action
- * (design.md Q158). It is the action's only confirmation: it says what happens, asks for a
+ * (design.md Q168). It is the action's only confirmation: it says what happens, asks for a
  * code, and for several items asks to type how many. Closing it cancels the challenge.
  */
 export function ProtectedActionDialogHost() {

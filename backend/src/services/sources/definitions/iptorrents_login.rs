@@ -419,16 +419,16 @@ pub async fn fetch_rss_link(
     cookie_header: &str,
     user_agent: &str,
 ) -> anyhow::Result<Option<String>> {
-    use crate::services::http_client::{
-        INDEXER_RESPONSE_LIMIT, OutboundHttpProfile, outbound_client_builder, response_text_limited,
-    };
-    let client = outbound_client_builder(OutboundHttpProfile::Indexer)
-        .user_agent(if user_agent.trim().is_empty() {
-            DEFAULT_USER_AGENT
-        } else {
-            user_agent
-        })
-        .build()?;
+    use crate::services::http_client::{INDEXER_RESPONSE_LIMIT, response_text_limited};
+    let client = crate::services::indexer_destination::indexer_client_builder(
+        crate::services::indexer_destination::DestinationPolicy::for_site(site_link),
+    )
+    .user_agent(if user_agent.trim().is_empty() {
+        DEFAULT_USER_AGENT
+    } else {
+        user_agent
+    })
+    .build()?;
     let base = if site_link.ends_with('/') {
         site_link.to_string()
     } else {
@@ -463,21 +463,21 @@ pub async fn sign_in(
     password: &str,
     user_agent: &str,
 ) -> anyhow::Result<Result<Session, LoginProblem>> {
-    use crate::services::http_client::{
-        INDEXER_RESPONSE_LIMIT, OutboundHttpProfile, outbound_client_builder, response_text_limited,
-    };
+    use crate::services::http_client::{INDEXER_RESPONSE_LIMIT, response_text_limited};
     use reqwest::header;
 
-    let client = outbound_client_builder(OutboundHttpProfile::Indexer)
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(if user_agent.trim().is_empty() {
-            DEFAULT_USER_AGENT
-        } else {
-            user_agent
-        })
-        .timeout(std::time::Duration::from_secs(30))
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .build()?;
+    let client = crate::services::indexer_destination::indexer_client_builder(
+        crate::services::indexer_destination::DestinationPolicy::for_site(site_link),
+    )
+    .redirect(reqwest::redirect::Policy::none())
+    .user_agent(if user_agent.trim().is_empty() {
+        DEFAULT_USER_AGENT
+    } else {
+        user_agent
+    })
+    .timeout(std::time::Duration::from_secs(30))
+    .connect_timeout(std::time::Duration::from_secs(10))
+    .build()?;
     let base = if site_link.ends_with('/') {
         site_link.to_string()
     } else {

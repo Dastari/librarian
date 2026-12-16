@@ -27,6 +27,13 @@ describe("a download's identity", () => {
     expect(screen.getByText(/connection refused/)).toBeInTheDocument();
   });
 
+  it("shows persisted import failure and review reasons in row facts", () => {
+    const failed = row("seeding", null);
+    failed.record = { ...failed.record, postProcessStatus: "failed", postProcessError: "Archive extraction failed: bad CRC" };
+    render(<TorrentIdentity row={failed} />, { wrapper });
+    expect(screen.getByText(/Archive extraction failed: bad CRC/)).toBeInTheDocument();
+  });
+
   it("shows its usual facts otherwise", () => {
     render(<TorrentIdentity row={row("downloading", null)} />, { wrapper });
     expect(screen.queryByRole("img", { name: "Waiting for share" })).not.toBeInTheDocument();

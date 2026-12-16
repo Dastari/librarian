@@ -12,7 +12,7 @@ import { z } from "zod";
 import { Button, Dialog, FieldGroup } from "@/components/ui";
 import { LoadedDataTable } from "@/components/ui/LoadedDataTable";
 import { TableBulkActions } from "@/components/ui/TableBulkActions";
-import { castProtocol, playbackBlocker, protocolLabel, type CastDevice } from "@/features/casting/castDevice";
+import { playbackBlocker, protocolLabel, type CastDevice } from "@/features/casting/castDevice";
 import { CastDeviceIdentity } from "@/features/casting/CastDeviceIdentity";
 import { CastDeviceSettingsDialog } from "@/features/casting/CastDeviceSettingsDialog";
 import { useCastDeviceActions, type CastDeviceSettingsTab } from "@/features/casting/useCastDeviceActions";
@@ -97,7 +97,7 @@ export function CastingSettings() {
   const openDevice = useCallback((device: CastDevice, tab?: CastDeviceSettingsTab) => setEditing({ id: device.id, tab: tab ?? (isAdmin ? "general" : "discovery") }), [isAdmin]);
   const actions = useCastDeviceActions<CastDevice>({ isAdmin, open: openDevice, onChanged: refresh });
   const editingRow = editing ? rows.find((row) => row.id === editing.id) ?? null : null;
-  const listedOnly = rows.filter((row) => castProtocol(row) === "dlna").length;
+  const listedOnly = rows.filter((row) => row.enabled !== false && Boolean(playbackBlocker(row))).length;
   const playable = rows.filter((row) => !playbackBlocker(row)).length;
 
   const storedValues = useMemo<SettingsValues>(() => ({
@@ -162,7 +162,7 @@ export function CastingSettings() {
     <SettingsPage>
       <SettingsSection
         title="Cast devices"
-        description="TVs, speakers and dongles on this server's network. Google Cast receivers play from Librarian; DLNA ones are listed only."
+        description="TVs, speakers and dongles on this server's network. Google Cast receivers and supported DLNA renderers can play from Librarian."
         actions={isAdmin ? <>
           <Button size="sm" variant="ghost" onPress={() => void runDiscovery()} isPending={discovering}><IconRadar size={16} /> Look now</Button>
           <Button size="sm" variant="primary" onPress={() => { deviceForm.reset(deviceDefaults); setAddingOpen(true); }}><IconPlus /> Add by address</Button>
@@ -171,7 +171,7 @@ export function CastingSettings() {
         <SettingsLoadError error={devices.error} retry={refetch} hasRows={rows.length > 0} />
         {!devices.loading && rows.length > 0 && playable === 0 && listedOnly > 0 ? (
           <Notice tone="info">
-            {listedOnly === 1 ? "The receiver found so far uses DLNA, which" : "The receivers found so far use DLNA, which"} Librarian can list but not play to yet. A Chromecast, a Google TV or a TV with Chromecast built in on the same network appears here and can play.
+            {listedOnly === 1 ? "The receiver found so far cannot play from Librarian yet." : "The receivers found so far cannot play from Librarian yet."} Open a receiver's details to inspect missing DLNA playback services or connection problems, or look again when it is switched on.
           </Notice>
         ) : null}
         <LoadedDataTable<CastDevice>

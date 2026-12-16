@@ -124,6 +124,7 @@ impl ScheduleCacheCustomOperations {
     ) -> async_graphql::Result<Vec<ShowcaseArtwork>> {
         let db = ctx.data::<crate::db::Database>()?;
         let rows = ScheduleCache::query(db.pool())
+            .with_max_limit(200)
             .limit(200)
             .fetch_all()
             .await?;

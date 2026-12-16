@@ -8,6 +8,7 @@ unsound = "all"
 # no upstream fix yet are listed here (rsa 0.9.10 is lockfile-only via unused
 # sqlx-mysql and is absent from the built graph).
 ignore = [
+    "RUSTSEC-2026-0543", # chrono maintenance status only, review by 2027-01-31
     "RUSTSEC-2026-0293", # ringbuf 0.4.8 via librqbit-utp 0.7.0, elements are u8
     # libsqlite3-sys 0.30.1 (SQLite < 3.54) via sqlx 0.8.6: needs a crafted database and -wal pair.
     # Librarian opens only its own database; the fix is libsqlite3-sys 0.39, which needs sqlx 0.9.

@@ -118,6 +118,8 @@ impl DatabaseService {
         // this process; restarting invalidates them rather than reusing a key.
         *pool = pool
             .clone()
+            // Reject the entire bulk mutation when the selection includes foreign rows.
+            .with_narrow_bulk_writes_to_read_visibility(false)
             .with_authorized_scan_config(AuthorizedScanConfig::new(rand::random(), 256, 100_000));
         // Preserve the pre-0.3 ORM page behavior while existing Librarian operations are
         // migrated to bounded pagination. The consolidated ORM defaults to 50/100, while
@@ -1407,6 +1409,13 @@ impl WriteInputTransform for AppWriteInputTransform {
             {
                 self.prepare_network_server_create(ctx, db, input).await?;
             }
+            if entity_name == "UsenetServer"
+                && let Some(input) = input.downcast_mut::<CreateUsenetServerInput>()
+                && let Some(password) = input.encrypted_password.take()
+            {
+                // A news server password is stored like a source's credentials (Q172).
+                input.encrypted_password = Some(self.protect_server_password(ctx, password).await?);
+            }
             if entity_name == "AppSetting"
                 && let Some(input) = input.downcast_mut::<CreateAppSettingInput>()
                 && crate::services::subtitles::provider::SECRET_SETTING_KEYS
@@ -1494,6 +1503,13 @@ impl WriteInputTransform for AppWriteInputTransform {
                 && let Some(link) = input.link.take()
             {
                 input.link = Some(self.protect_feed_secret(ctx, link).await?);
+            }
+            if entity_name == "UsenetServer"
+                && let Some(input) = input.downcast_mut::<UpdateUsenetServerInput>()
+                && let Some(Some(password)) = input.encrypted_password.as_mut()
+            {
+                let plaintext = std::mem::take(password);
+                *password = self.protect_server_password(ctx, plaintext).await?;
             }
             if entity_name == "NetworkServer"
                 && let Some(input) = input.downcast_mut::<UpdateNetworkServerInput>()
@@ -4459,6 +4475,22 @@ impl MutationHook for AppMutationHook {
             crate::services::graphql::personal_policy::on_mutation(ctx, hook_ctx, event).await?;
             if event.phase == MutationPhase::Before {
                 Self::require_admin_account_write(ctx, event.entity_name, &event.action)?;
+            }
+            if event.phase == MutationPhase::After
+                && event.entity_name == "AppSetting"
+                && matches!(event.action, ChangeAction::Created | ChangeAction::Updated)
+            {
+                // Inside the write's transaction, per row (bulk updates included): an error here
+                // rolls the whole write back, so automatic downloads are only turned on through
+                // a reviewed scope (design.md Q177).
+                let before = event.before::<AppSetting>()?;
+                let after = event.after::<AppSetting>()?;
+                crate::jobs::monitoring::refuse_unreviewed_activation(before, after).map_err(
+                    |message| {
+                        async_graphql::Error::new(message)
+                            .extend_with(|_, extensions| extensions.set("code", "FORBIDDEN"))
+                    },
+                )?;
             }
             match (&event.phase, &event.action, event.entity_name) {
                 (MutationPhase::Before, ChangeAction::Deleted, "Library") => {

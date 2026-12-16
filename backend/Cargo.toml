@@ -2,6 +2,7 @@
 name = "librarian"
 version = "0.6.0"
 edition = "2024"
+rust-version = "1.97.1"
 authors = ["toby@dastari.net"]
 description = "Rust backend for Librarian media library"
 publish = false
@@ -116,6 +117,11 @@ qrcode = { version = "0.15.0", default-features = false, features = ["svg"] }
 rust_decimal = { version = "1.43.0", features = ["serde"] }
 rust-embed = { version = "8.14.0", optional = true }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs"] }
+# Usenet (services::usenet): TLS to news servers, yEnc part CRCs and PAR2 checksums.
+tokio-rustls = { version = "0.26.6", default-features = false }
+webpki-roots = "1.0.11"
+crc32fast = "1.5.4"
+md-5 = "0.11.0"
 
 # XML parsing for RSS feeds and Torznab responses
 quick-xml = "0.42.0"
@@ -129,7 +135,7 @@ base64 = "0.23.1"
 rand = "0.10.5"
 
 # Chromecast/Google Cast support
-rust_cast = { version = "0.21.0", path = "../vendor/rust_cast" }
+rust_cast = { version = "0.21.0", path = "../vendor/rust_cast", features = ["thread_safe"] }
 
 # mDNS device discovery
 mdns-sd = "0.23.0"
@@ -166,6 +172,9 @@ tokio-tungstenite = "0.30.0"
 # TOTP codes for the two-factor sign-in tests (RFC 6238 uses HMAC-SHA1); sha1 0.11 is already in
 # the lock graph through agql-auth 0.29 and pairs with our direct hmac 0.13 dependency.
 sha1 = "0.11.0"
+# Drives the real Axum router in-process with a synthetic receiver peer address
+# (`api/media_cast_tests.rs`); already in the lock graph through axum.
+tower = { version = "0.5.3", features = ["util"] }
 # regex is already a main dependency, but we use it in tests too
 
 [patch.crates-io]

@@ -1,4 +1,4 @@
-# Recent two-factor proof for high-impact media actions (design.md Q158): begin, confirm with a
+# Recent two-factor proof for high-impact media actions (design.md Q168): begin, confirm with a
 # code and the affected count, then pass `verification` to the action; or cancel.
 
 mutation BeginProtectedAction($input: BeginProtectedActionInput!) {

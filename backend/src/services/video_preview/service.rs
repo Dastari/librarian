@@ -9,6 +9,11 @@
 //! 2. **Analysis**: a freshly analysed file is queued at the back.
 //! 3. **Backfill**: when the queue is empty, files never done are picked up a few at a time, with
 //!    a pause after each, unless the `playback.video_preview_backfill` setting is off.
+//!
+//! A job's ffmpeg runs are batched and paced by [`PlaybackPacing`]: up to
+//! [`MAX_BACKGROUND_DECODERS`] seek points per run while nothing is streaming, one at a time with
+//! a gap while something is (design.md Q165). Finished sheets and part-taken frames are reused, and
+//! a file whose cached sheets have gone is made again the next time it is played.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -33,7 +38,9 @@ use crate::services::library_storage::tool_argument;
 use crate::services::manager::ServicesManager;
 
 use super::cropdetect::CropDecision;
-use super::extract::{Tools, detect_crop, render_storyboard};
+use super::extract::{
+    MAX_BACKGROUND_DECODERS, Pacing, Tools, detect_crop, is_interrupted, render_storyboard,
+};
 use super::storyboard::{self, LAYOUT_VERSION};
 
 /// `false` stops the background backfill; playback and analysis still queue files.
@@ -51,6 +58,32 @@ const RETRY_AFTER: Duration = Duration::from_secs(6 * 3600);
 const PLAYBACK_RECHECK: Duration = Duration::from_secs(10 * 60);
 /// Codecs of cover art in music files, which ffprobe also calls video.
 const STILL_CODECS: &[&str] = &["mjpeg", "png", "bmp", "gif", "webp", "tiff"];
+/// While something is streaming, a run opens one seek point, after this gap.
+const PLAYBACK_BATCH: usize = 1;
+const PLAYBACK_GAP: Duration = Duration::from_millis(1500);
+/// Suffix of a storyboard's work folder of part-taken frames.
+const WORK_SUFFIX: &str = ".tiles";
+
+/// Paces a job's runs around playback: the widest batch while nothing streams, and one seek
+/// point at a time, after a pause, while the transcode service has live sessions.
+pub struct PlaybackPacing {
+    manager: Arc<ServicesManager>,
+}
+
+impl Pacing for PlaybackPacing {
+    async fn next_batch(&self) -> usize {
+        let streaming = match self.manager.get_transcode().await {
+            Some(transcode) => transcode.active_session_count().await,
+            None => 0,
+        };
+        if streaming > 0 {
+            tokio::time::sleep(PLAYBACK_GAP).await;
+            PLAYBACK_BATCH
+        } else {
+            MAX_BACKGROUND_DECODERS
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct VideoPreviewConfig {
@@ -124,6 +157,52 @@ pub fn sheet_path(cache_path: &Path, media_file_id: &str, key: &str, sheet: u32)
 
 fn storyboards_dir(cache_path: &Path) -> PathBuf {
     cache_path.join("storyboards")
+}
+
+/// Whether every sheet of the set `key` (with `sheet_count` sheets) is in the cache.
+async fn sheets_cached(
+    cache_path: &Path,
+    media_file_id: &str,
+    key: &str,
+    sheet_count: u32,
+) -> bool {
+    for sheet in 0..sheet_count {
+        if tokio::fs::metadata(sheet_path(cache_path, media_file_id, key, sheet))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+    }
+    sheet_count > 0
+}
+
+/// Whether a record says it has a storyboard whose sheets are no longer in the cache (it was
+/// cleared or moved), so the file should be done again.
+async fn sheets_missing(cache_path: &Path, file: &MediaFile) -> bool {
+    let Some(board) = file.storyboard.as_ref() else {
+        return false;
+    };
+    if !valid_storyboard_key(&board.key) || !is_video(file) {
+        return false;
+    }
+    let count = u32::try_from(board.sheet_count).unwrap_or(0);
+    !sheets_cached(cache_path, &file.id, &board.key, count).await
+}
+
+/// Remove part-made sets and part-taken frames for the file that belong to a version other
+/// than `key` (the file changed, or the layout did).
+async fn clear_stale_work(file_dir: &Path, key: &str) {
+    let Ok(mut entries) = tokio::fs::read_dir(file_dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let work = name.ends_with(WORK_SUFFIX) || name.ends_with(".partial");
+        if work && !name.starts_with(key) {
+            let _ = tokio::fs::remove_dir_all(entry.path()).await;
+        }
+    }
 }
 
 /// Whether a record is a video worth previewing.
@@ -219,9 +298,13 @@ impl VideoPreviewService {
                 Ok(db) => MediaFile::get(db.pool(), &id).await.ok().flatten(),
                 Err(_) => None,
             };
-            let Some(file) = file.filter(needs_previews) else {
+            let Some(file) = file else {
                 return;
             };
+            let stale = sheets_missing(service.cache_path(), &file).await;
+            if !needs_previews(&file) && !stale {
+                return;
+            }
             let mut queue = service.queue.lock().await;
             queue.failed.remove(&id);
             queue.backfill.remove(&id);
@@ -236,7 +319,9 @@ impl VideoPreviewService {
             info!(
                 media_file_id = %id,
                 media_file_path = %file.path,
-                "Video previews queued first because the file is being played: '{}'",
+                stale_cache = stale,
+                "Video previews queued first because the file is being played{}: '{}'",
+                if stale { " and its cached sheets are gone" } else { "" },
                 file.path
             );
             service.wake.notify_one();
@@ -282,6 +367,7 @@ impl VideoPreviewService {
                 }),
                 ..Default::default()
             })
+            .with_max_limit(BACKFILL_PAGE)
             .limit(BACKFILL_PAGE)
             .offset(offset)
             .fetch_all()
@@ -357,6 +443,10 @@ impl VideoPreviewService {
                 continue;
             };
             let outcome = self.make_previews(&id).await;
+            if self.cancel.is_cancelled() {
+                // Shutting down: part-taken frames are kept for the next start.
+                break;
+            }
             {
                 let mut queue = self.queue.lock().await;
                 queue.queued.remove(&id);
@@ -391,10 +481,15 @@ impl VideoPreviewService {
         else {
             return Ok(());
         };
-        if !needs_previews(&file) {
+        let refresh = !needs_previews(&file);
+        if refresh && !sheets_missing(&self.config.cache_path, &file).await {
             return Ok(());
         }
         let started = Instant::now();
+        let cancel = self.cancel.child_token();
+        let pacing = PlaybackPacing {
+            manager: self.manager.clone(),
+        };
         let (width, height) = (file.width.unwrap_or(0), file.height.unwrap_or(0));
         let duration = f64::from(file.duration.unwrap_or(0));
         let display_aspect = VideoStream::query(db.pool())
@@ -422,7 +517,15 @@ impl VideoPreviewService {
             .await
             .with_context(|| format!("Cannot give ffmpeg access to '{}'", file.path))?;
 
-        let decision = detect_crop(&tools, &input, duration, width, height).await?;
+        // Only the sheets went missing: the recorded crop still describes this version.
+        let decision = if refresh {
+            match file.picture_crop.clone() {
+                Some(crop) => CropDecision::Bars(crop),
+                None => CropDecision::FullFrame,
+            }
+        } else {
+            detect_crop(&tools, &input, duration, width, height, &pacing, &cancel).await?
+        };
         let crop = decision.crop();
         let aspect = storyboard::picture_aspect(
             width,
@@ -430,33 +533,61 @@ impl VideoPreviewService {
             display_aspect.as_deref(),
             crop.as_ref().map(|crop| (crop.width, crop.height)),
         );
+        let file_dir = storyboards_dir(&self.config.cache_path).join(&file.id);
+        let mut runs = 0;
+        let mut reused = 0;
         let storyboard = match storyboard::plan(duration, aspect) {
             Some(layout) => {
-                match render_storyboard(
-                    &tools,
-                    &input,
-                    duration,
-                    &layout,
-                    crop.as_ref(),
-                    file.is_hdr,
-                )
-                .await
-                {
-                    Ok(sheets) => {
-                        let key = content_key(&file, &layout, crop.as_ref());
-                        self.save_sheets(&file.id, &key, &sheets).await?;
-                        Some(VideoStoryboard {
-                            key,
-                            interval: layout.interval,
-                            tile_width: layout.tile_width as i32,
-                            tile_height: layout.tile_height as i32,
-                            columns: layout.columns as i32,
-                            rows: layout.rows as i32,
-                            frame_count: layout.frame_count as i32,
-                            sheet_count: layout.sheet_count as i32,
-                        })
-                    }
+                let key = content_key(&file, &layout, crop.as_ref());
+                clear_stale_work(&file_dir, &key).await;
+                let work_dir = file_dir.join(format!("{key}{WORK_SUFFIX}"));
+                let made =
+                    if sheets_cached(&self.config.cache_path, &file.id, &key, layout.sheet_count)
+                        .await
+                    {
+                        // The same version was drawn before (its record was cleared, or the job
+                        // stopped after saving): keep those sheets.
+                        reused = layout.frame_count;
+                        let _ = tokio::fs::remove_dir_all(&work_dir).await;
+                        Ok(())
+                    } else {
+                        match render_storyboard(
+                            &tools,
+                            &input,
+                            duration,
+                            &layout,
+                            crop.as_ref(),
+                            file.is_hdr,
+                            &work_dir,
+                            &pacing,
+                            &cancel,
+                        )
+                        .await
+                        {
+                            Ok(rendered) => {
+                                runs = rendered.runs;
+                                reused = rendered.reused;
+                                self.save_sheets(&file.id, &key, &rendered.sheets).await?;
+                                Ok(())
+                            }
+                            Err(error) => Err(error),
+                        }
+                    };
+                match made {
+                    Ok(()) => Some(VideoStoryboard {
+                        key,
+                        interval: layout.interval,
+                        tile_width: layout.tile_width as i32,
+                        tile_height: layout.tile_height as i32,
+                        columns: layout.columns as i32,
+                        rows: layout.rows as i32,
+                        frame_count: layout.frame_count as i32,
+                        sheet_count: layout.sheet_count as i32,
+                    }),
+                    // Stopped or ffmpeg could not start: try again later, from the frames kept.
+                    Err(error) if is_interrupted(&error) => return Err(error),
                     Err(error) => {
+                        let _ = tokio::fs::remove_dir_all(&work_dir).await;
                         warn!(
                             media_file_id = %file.id,
                             media_file_path = %file.path,
@@ -495,11 +626,16 @@ impl VideoPreviewService {
             picture = %decision.describe(),
             storyboard_frames = storyboard.as_ref().map_or(0, |board| board.frame_count),
             storyboard_sheets = storyboard.as_ref().map_or(0, |board| board.sheet_count),
+            ffmpeg_runs = runs,
+            reused_frames = reused,
+            refresh,
             elapsed_secs = started.elapsed().as_secs(),
-            "Made video previews for '{}': {}, {} storyboard frames in {}s",
+            "Made video previews for '{}': {}, {} storyboard frames ({} reused) in {} ffmpeg runs, {}s",
             file.path,
             decision.describe(),
             storyboard.as_ref().map_or(0, |board| board.frame_count),
+            reused,
+            runs,
             started.elapsed().as_secs()
         );
         if matches!(decision, CropDecision::Inconclusive) {

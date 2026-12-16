@@ -118,8 +118,9 @@ export function TorrentDetail({ row, rates, actions, open, onClose, finalFocus }
   const needsChoice = identification.items.filter((item) => item.status === "needs_choice").length;
   // Once something has been identified, the results say what happened to each thing in the download.
   const identifiedInstead = identification.items.length > 0;
-  const failure = !identifiedInstead && record.postProcessError && record.postProcessStatus !== "needs_review";
-  const showStatus = !identifiedInstead && !failure;
+  const failure = !identifiedInstead && Boolean(record.postProcessError);
+  const clientError = !failure && (live?.state ?? record.state).toLowerCase() === "error" && Boolean(live?.statusDetail);
+  const showStatus = !identifiedInstead && !failure && !clientError;
 
   const sections = [
     { value: "identified", label: "Identified", icon: <IconSearch />, count: identification.items.length || undefined, marker: needsChoice > 0 ? "error" as const : undefined },
@@ -143,6 +144,10 @@ export function TorrentDetail({ row, rates, actions, open, onClose, finalFocus }
           ) : failure ? (
             <Notice tone={record.postProcessStatus === "failed" ? "danger" : "warning"} title={imported.label} className="min-w-0 shrink-0">
               <p className="line-clamp-2 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{noticeText(record.postProcessError!, files.files.length > 0)}</p>
+            </Notice>
+          ) : clientError ? (
+            <Notice tone="danger" title="Download error" className="min-w-0 shrink-0">
+              <p className="line-clamp-2 whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{live!.statusDetail}</p>
             </Notice>
           ) : null}
           {progress >= 1 ? null : (

@@ -519,7 +519,24 @@ fn rbac_policy_hooks_and_sensitive_entity_annotations_are_registered() {
     assert!(user.contains("#[graphql_orm(private)]"));
     assert!(refresh_token.matches("#[graphql_orm(private)]").count() >= 3);
     assert!(invite_token.contains("#[graphql_orm(private)]"));
-    assert!(usenet_server.matches("#[graphql_orm(private)]").count() >= 2);
+    // Admins supply a write-only password. The nonce remains entirely private.
+    let compact = usenet_server.split_whitespace().collect::<String>();
+    assert!(
+        compact.contains(
+            "#[graphql(skip)]#[input_only]#[graphql_orm(sensitive)]pubencrypted_password:"
+        )
+    );
+    assert!(compact.contains("#[graphql_orm(private)]pubpassword_nonce:"));
+    let schema = read(backend_root().join("../web/schema.graphql"));
+    let server = schema
+        .split_once("type UsenetServer {")
+        .unwrap()
+        .1
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    assert!(!server.contains("encryptedPassword:"));
+    assert!(!server.contains("passwordNonce:"));
 }
 
 #[test]

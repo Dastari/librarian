@@ -36,7 +36,7 @@ type IssueView = (typeof ISSUE_VIEWS)[number]["value"];
 /** Issue codes the scanner writes (library_scan.rs); the filter lists them by name. */
 const ISSUE_CODES = [
   "BYTE_IDENTICAL_DUPLICATE", "DUPLICATE_HASH_FAILED", "NOT_ANALYZED", "FFPROBE_UNAVAILABLE", "FFPROBE_TIMEOUT", "FFPROBE_MALFORMED_OUTPUT", "FFPROBE_OUTPUT_TOO_LARGE",
-  "MEDIA_UNSUPPORTED_OR_CORRUPT", "MEDIA_PERMISSION_DENIED", "ANALYSIS_QUEUE_FAILED", "ANALYSIS_SETTLE_TIMEOUT", "ANALYSIS_INTERNAL_ERROR", "MATCH_PIPELINE_FAILED",
+  "MEDIA_UNSUPPORTED_OR_CORRUPT", "MEDIA_PERMISSION_DENIED", "ANALYSIS_QUEUE_FAILED", "ANALYSIS_SETTLE_TIMEOUT", "ANALYSIS_INTERNAL_ERROR", "MATCH_PIPELINE_FAILED", "MATCH_AMBIGUOUS", "MATCH_LOW_CONFIDENCE",
   "PROVIDER_REQUEST_FAILED", "TMDB_NOT_CONFIGURED", "FILE_DISCOVERY_ERROR", "LIBRARY_ROOT_UNAVAILABLE", "QUEUE_UNAVAILABLE", "SCAN_FAILED", "SCAN_CANCELLED",
 ];
 const IssueGlyph = ENTITY_KINDS.scanIssue.icon;
@@ -285,7 +285,7 @@ export function ScansPanel({ libraryId, section, scanRunId, onScanRunChange, onS
 
 /**
  * Every open duplicate in the library at once: keep the copy each title plays. The verification
- * dialog is the one confirmation; it shows how many duplicates this settles (design.md Q158).
+ * dialog is the one confirmation; it shows how many duplicates this settles (design.md Q168).
  */
 function SettleDuplicates({ libraryId, onDone }: { libraryId: string; onDone: () => void }) {
   const [settle, { loading }] = useMutation(SettleDuplicateScanIssuesDocument);

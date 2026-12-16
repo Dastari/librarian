@@ -378,6 +378,7 @@ pub(crate) async fn feed_search_pages(
             pub_date: Some(OrderDirection::Desc),
             ..Default::default()
         })
+        .with_max_limit(FEED_SEARCH_LIMIT)
         .limit(FEED_SEARCH_LIMIT)
         .fetch_all()
         .await

@@ -346,6 +346,10 @@ pub fn feed_url_problem(url: &str) -> Option<String> {
         Ok(parsed) if parsed.host_str().is_none() => {
             Some("the feed address has no host".to_string())
         }
+        Ok(parsed) if !parsed.username().is_empty() || parsed.password().is_some() => Some(
+            "the feed address has a user name or password written into it, which is not sent"
+                .to_string(),
+        ),
         Ok(_) => None,
     }
 }
@@ -393,12 +397,32 @@ pub async fn reveal_item_link(manager: &Arc<ServicesManager>, stored: &str) -> R
 /// Fetch one feed from `address` (its revealed URL). A host that asks to be left alone (429/503
 /// with `Retry-After`) is believed. Nothing in an error may quote the address: it holds the
 /// account's passkey.
-async fn fetch_feed(
-    client: &reqwest::Client,
-    address: &str,
-) -> Result<Vec<SourceRelease>, FeedFailure> {
+///
+/// The fetch is under the indexer destination policy, with the feed's own host as its site: a
+/// feed on the LAN (a self-hosted Jackett, say) works, but a redirect from it may not reach
+/// another local service, step down from https to http, or go through an environment proxy.
+async fn fetch_feed(address: &str) -> Result<Vec<SourceRelease>, FeedFailure> {
+    use crate::services::indexer_destination::{
+        DestinationPolicy, destination_denial, indexer_client_builder,
+    };
     let url = validate_feed_url(address)
         .map_err(|error| FeedFailure::new(error.to_string(), None, FailureKind::Other))?;
+    let policy = DestinationPolicy::for_site(url.as_str());
+    let refused = |denied: crate::services::indexer_destination::DestinationDenied| {
+        FeedFailure::new(
+            format!("the feed address was refused: {denied}"),
+            None,
+            FailureKind::Other,
+        )
+    };
+    policy.check_url(&url).map_err(refused)?;
+    let client = indexer_client_builder(policy).build().map_err(|_| {
+        FeedFailure::new(
+            "the feed client could not be built".to_string(),
+            None,
+            FailureKind::Other,
+        )
+    })?;
     let response = client
         .get(url)
         .header(
@@ -407,15 +431,16 @@ async fn fetch_feed(
         )
         .send()
         .await
-        .map_err(|error| {
-            FeedFailure::new(
+        .map_err(|error| match destination_denial(&error) {
+            Some(denied) => refused(denied),
+            None => FeedFailure::new(
                 redact_text(&format!(
                     "the feed could not be reached: {}",
                     error.without_url()
                 )),
                 None,
                 FailureKind::Unreachable,
-            )
+            ),
         })?;
     let status = response.status();
     if !status.is_success() {
@@ -875,6 +900,7 @@ pub async fn rematch_unmatched(db: &Database, feed: &RssFeed, index: &TitleIndex
             seen_at: Some(OrderDirection::Desc),
             ..Default::default()
         })
+        .with_max_limit(REMATCH_BATCH)
         .limit(REMATCH_BATCH)
         .fetch_all()
         .await
@@ -1068,10 +1094,6 @@ pub async fn poll_feeds(
         return Ok(summary);
     }
 
-    let client = crate::services::http_client::outbound_client(
-        crate::services::http_client::OutboundHttpProfile::Indexer,
-    )?;
-
     // Fetch first, without holding the hunt lock: this is the slow part, and it grabs nothing.
     let mut fetched = Vec::new();
     for (position, feed) in due.into_iter().enumerate() {
@@ -1080,7 +1102,7 @@ pub async fn poll_feeds(
         }
         let polled_at = Utc::now();
         let fetched_items = match reveal_feed_url(manager, &feed).await {
-            Ok(address) => fetch_feed(&client, &address).await,
+            Ok(address) => fetch_feed(&address).await,
             Err(error) => Err(FeedFailure::new(
                 redact_text(&format!("{error:#}")),
                 None,

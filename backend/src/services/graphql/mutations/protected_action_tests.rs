@@ -1,4 +1,4 @@
-//! Recent two-factor proof for high-impact media actions (design.md Q158, issue #65), through
+//! Recent two-factor proof for high-impact media actions (design.md Q168, issue #65), through
 //! the real schema roots, real sessions and real ORM rows in a temporary SQLite database. No
 //! network, real media or real accounts: the library paths are fixtures and nothing is deleted
 //! (the fixture has no scan service, so an accepted action stops right after the guard).
@@ -173,6 +173,10 @@ async fn fixture() -> Fixture {
             library_id: library.id.clone(),
             status: "completed".into(),
             current_stage: "done".into(),
+            stage_processed: None,
+            stage_total: None,
+            last_activity_at: None,
+            stage_timings: None,
             started_at: None,
             finished_at: None,
             discovered_count: 0,

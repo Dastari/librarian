@@ -43,6 +43,12 @@ pub async fn build_app(state: AppState) -> Router<()> {
         // Read by tools on this machine only (loopback peer, one-file token); no login.
         .merge(crate::api::tool::router())
         .layer(cors_layer(&state.config))
+        // Outside the app-wide CORS layer: grant-carrying Cast media requests
+        // get receiver CORS and preflights; everything else passes through.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::api::media::cast_receiver_cors,
+        ))
         .layer(
             TraceLayer::new_for_http().make_span_with(|request: &Request<axum::body::Body>| {
                 // Path only, never the query string: Cast stream requests carry a

@@ -3,7 +3,7 @@ import { useSyncExternalStore } from "react";
 import type { ProtectedActionKind } from "@/graphql/generated/graphql";
 
 /**
- * Recent two-factor proof for high-impact media actions (design.md Q158). An action asks with
+ * Recent two-factor proof for high-impact media actions (design.md Q168). An action asks with
  * `requestVerification`; the one `ProtectedActionDialogHost` in the shell asks the person for a
  * code (and, for several items, to type how many), and resolves with the `verification` to pass
  * to the mutation, once per target, from this session. The server enforces all of it: this only
