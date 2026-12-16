@@ -49,6 +49,40 @@ describe("ProtectedActionDialogHost", () => {
     await expect(verification).resolves.toBe("proof-1");
   });
 
+  it("asks for the reviewed count even when it is zero", async () => {
+    await renderWithProviders(<ProtectedActionDialogHost />, {
+      mocks: [
+        {
+          request: { query: BeginProtectedActionDocument, variables: { input: { action: "ENABLE_AUTO_RESOLVE_DUPLICATES", targetIds: ["library-1"] } } },
+          result: { data: { beginProtectedAction: { __typename: "ProtectedActionChallengeResult", success: true, error: null, challengeToken: "challenge-1", action: "ENABLE_AUTO_RESOLVE_DUPLICATES", targetCount: 1, affectedCount: 0, recoverable: true, expiresIn: 300 } } },
+        },
+        {
+          request: { query: ConfirmProtectedActionDocument, variables: { input: { challengeToken: "challenge-1", code: "123456", confirmAffectedCount: 0 } } },
+          result: { data: { confirmProtectedAction: { __typename: "ProtectedActionProofResult", success: true, error: null, verification: "proof-1", affectedCount: 0, expiresIn: 300 } } },
+        },
+      ],
+    });
+    let verification: Promise<string> = Promise.resolve("");
+    act(() => {
+      verification = requestVerification({
+        action: "ENABLE_AUTO_RESOLVE_DUPLICATES",
+        targetIds: ["library-1"],
+        title: "Settle duplicates after every scan?",
+        body: "Later scans move identical copies to the trash without asking.",
+        confirmLabel: "Turn on settling",
+        countLabel: (count) => `Type ${count} to confirm the open duplicates`,
+      });
+    });
+    const count = await screen.findByLabelText(/Type 0 to confirm the open duplicates/);
+    await userEvent.click(screen.getAllByRole("textbox").find((input) => input !== count)!);
+    await userEvent.keyboard("123456");
+    await userEvent.click(screen.getByRole("button", { name: "Turn on settling" }));
+    expect(await screen.findByText("Type 0 to confirm")).toBeInTheDocument();
+    await userEvent.type(count, "0");
+    await userEvent.click(screen.getByRole("button", { name: "Turn on settling" }));
+    await expect(verification).resolves.toBe("proof-1");
+  });
+
   it("cancels the challenge on the server when closed", async () => {
     let cancelled = false;
     await renderWithProviders(<ProtectedActionDialogHost />, {

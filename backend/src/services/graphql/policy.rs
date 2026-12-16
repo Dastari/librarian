@@ -61,10 +61,48 @@ impl EntityPolicy for AppEntityPolicy {
     }
 }
 
+/// Field policy of `Library.autoResolveDuplicates`; see [`AppFieldPolicy::auto_resolve_write`].
+pub(crate) const AUTO_RESOLVE_POLICY: &str = "library.auto_resolve";
+
 #[derive(Debug, Default)]
 pub struct AppFieldPolicy;
 
 impl AppFieldPolicy {
+    /// `Library.autoResolveDuplicates` through generic GraphQL writes (create, update, bulk
+    /// update): anyone who may edit the library may keep its current setting or turn it off,
+    /// but newly turning it on is refused for everyone, administrators included. That takes
+    /// `enableLibraryAutoResolveDuplicates` with a recent two-factor verification, which writes
+    /// through the trusted repository. Fails closed when the stored row can't be read.
+    fn auto_resolve_write(
+        user: Option<&AuthUser>,
+        record: Option<&(dyn std::any::Any + Send + Sync)>,
+        value: Option<&(dyn std::any::Any + Send + Sync)>,
+    ) -> async_graphql::Result<bool> {
+        let Some(user) = user else {
+            return Ok(false);
+        };
+        if !user.is_admin() && !user.has_role(Role::Member) {
+            return Ok(false);
+        }
+        let enabling = value.is_some_and(|value| {
+            value.downcast_ref::<Option<bool>>() == Some(&Some(true))
+                || value.downcast_ref::<bool>() == Some(&true)
+        });
+        if !enabling {
+            return Ok(true);
+        }
+        let already_on = record
+            .and_then(|record| record.downcast_ref::<Library>())
+            .is_some_and(|library| library.auto_resolve_duplicates == Some(true));
+        if already_on {
+            return Ok(true);
+        }
+        Err(crate::services::graphql::error::public_error(
+            super::mutations::protected_actions::VERIFICATION_REQUIRED_CODE,
+            super::mutations::protected_actions::AUTO_RESOLVE_NEEDS_VERIFICATION,
+        ))
+    }
+
     fn string_value(value: Option<&(dyn std::any::Any + Send + Sync)>) -> Option<&str> {
         let value = value?;
         value
@@ -289,6 +327,9 @@ impl FieldPolicy for AppFieldPolicy {
                     value,
                 )
                 .await;
+            }
+            if policy_key == Some(AUTO_RESOLVE_POLICY) {
+                return Self::auto_resolve_write(ctx.data_opt::<AuthUser>(), record, value);
             }
             if policy_key == Some("owned.mutable-link") {
                 return Self::mutable_torrent_library(

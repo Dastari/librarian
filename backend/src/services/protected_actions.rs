@@ -59,6 +59,10 @@ pub enum ProtectedAction {
     TrashDuplicate,
     /// `settleDuplicateScanIssues`: one library; every open duplicate in it. Recoverable.
     SettleDuplicates,
+    /// `enableLibraryAutoResolveDuplicates`: one library whose scans will then settle its
+    /// duplicates unattended. The affected count is the open duplicates the next scan would
+    /// settle, typed back as the explicit review. Recoverable.
+    EnableAutoResolveDuplicates,
 }
 
 impl ProtectedAction {
@@ -67,6 +71,7 @@ impl ProtectedAction {
             Self::DeleteMediaFileFromDisk => "delete_media_file_from_disk",
             Self::TrashDuplicate => "trash_duplicate",
             Self::SettleDuplicates => "settle_duplicates",
+            Self::EnableAutoResolveDuplicates => "enable_auto_resolve_duplicates",
         }
     }
 
@@ -77,7 +82,10 @@ impl ProtectedAction {
 
     /// Whether it names exactly one target that stands for many (a library).
     pub fn single_scope(self) -> bool {
-        matches!(self, Self::SettleDuplicates)
+        matches!(
+            self,
+            Self::SettleDuplicates | Self::EnableAutoResolveDuplicates
+        )
     }
 }
 

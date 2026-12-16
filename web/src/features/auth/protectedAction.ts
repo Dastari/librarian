@@ -18,6 +18,11 @@ export interface VerificationRequest {
   body: string;
   /** The submit button, e.g. "Delete 3 files". */
   confirmLabel: string;
+  /**
+   * Ask to type the affected count back even for zero or one item: an explicit review for
+   * actions whose count is not just "the items chosen" (turning on unattended settling).
+   */
+  countLabel?: (affectedCount: number) => string;
 }
 
 /** Thrown when the person closes the dialog: nothing was changed. */

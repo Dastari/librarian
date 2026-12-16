@@ -11,7 +11,9 @@ import { useEffect, useMemo, useState } from "react";
 import { z } from "zod";
 
 import { Button, ConfirmDialog } from "@/components/ui";
+import { requestVerification, VerificationCancelled } from "@/features/auth/protectedAction";
 import {
+  EnableLibraryAutoResolveDuplicatesDocument,
   EntityLibraryDeleteDocument,
   EntityLibraryUpdateDocument,
   NamingPatternsForTypeDocument,
@@ -89,6 +91,7 @@ export function LibrarySettingsDialog({ library, open, onOpenChange, tab: chosen
   const isAdmin = useIsAdmin();
   const tab = isAdmin || READ_ONLY_TABS.includes(chosenTab) ? chosenTab : READ_ONLY_TABS[0]!;
   const [update] = useMutation(EntityLibraryUpdateDocument);
+  const [enableSettling] = useMutation(EnableLibraryAutoResolveDuplicatesDocument);
   const [remove, { loading: deleting }] = useMutation(EntityLibraryDeleteDocument);
   const patterns = useQuery(NamingPatternsForTypeDocument, { variables: { libraryType: library.libraryType.toLowerCase() } });
   const profiles = useQuery(QualityProfilesListDocument);
@@ -100,9 +103,30 @@ export function LibrarySettingsDialog({ library, open, onOpenChange, tab: chosen
     defaultValues: valuesOf(library),
     validators: { onDynamic: schema },
     onSubmit: async ({ value, formApi }) => {
-      const { data } = await update({ variables: { id: library.id, input: { ...value, qualityProfileId: value.qualityProfileId || null } } });
+      // Newly turning on duplicate settling is verified on its own (design.md Q158): the other
+      // settings save first, with the setting as it was, then the verification turns it on.
+      const enabling = value.autoResolveDuplicates && !library.autoResolveDuplicates;
+      const saved = enabling ? { ...value, autoResolveDuplicates: Boolean(library.autoResolveDuplicates) } : value;
+      const { data } = await update({ variables: { id: library.id, input: { ...saved, qualityProfileId: saved.qualityProfileId || null } } });
       assertSuccess(data?.updateLibrary, "Could not save the library");
-      formApi.reset(value);
+      formApi.reset(saved);
+      if (!enabling) return;
+      try {
+        const verification = await requestVerification({
+          action: "ENABLE_AUTO_RESOLVE_DUPLICATES",
+          targetIds: [library.id],
+          title: "Settle duplicates after every scan?",
+          body: "After each scan, Librarian will keep the copy a title plays and move identical copies to the library's .librarian-trash folder without asking. Pairs where both copies are played are left for you.",
+          confirmLabel: "Turn on settling",
+          countLabel: (count) => `Type ${count} to confirm: the open duplicates the next scan would move`,
+        });
+        await enableSettling({ variables: { libraryId: library.id, verification } });
+        formApi.reset(value);
+        toast.success("Duplicate settling is on.");
+      } catch (error) {
+        if (error instanceof VerificationCancelled) toast.info("Settings saved. Duplicate settling is still off.");
+        else toast.danger(errorMessage(error, "Settings saved, but duplicate settling could not be turned on"));
+      }
     },
   });
   // Another library, or this one reopened: start from what's saved.

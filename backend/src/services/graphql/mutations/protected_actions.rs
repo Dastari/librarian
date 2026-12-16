@@ -14,9 +14,13 @@ use graphql_orm::graphql::filters::StringFilter;
 use super::authorized_media_file;
 use crate::db::Database;
 use crate::graphql::auth::AuthExt;
-use crate::graphql::entities::{Library, LibraryScanIssue, LibraryScanIssueWhereInput};
+use crate::graphql::entities::{
+    Library, LibraryScanIssue, LibraryScanIssueWhereInput, UpdateLibraryInput,
+};
 use crate::services::auth::AuthService;
-use crate::services::graphql::error::{internal_message, public_error, service_unavailable};
+use crate::services::graphql::error::{
+    CONFLICT_CODE, internal_message, public_error, service_unavailable,
+};
 use crate::services::graphql::session_authority::SessionAuthority;
 use crate::services::protected_actions::{self as protected, ProtectedAction, SessionBinding};
 
@@ -42,10 +46,15 @@ const PUBLIC_MESSAGES: &[&str] = &[
     "The two-factor secret could not be read",
     NOTHING_TO_SETTLE,
     TARGET_GONE,
+    ALREADY_SETTLING,
 ];
 
 const NOTHING_TO_SETTLE: &str = "There are no open duplicates to settle in this library.";
 const TARGET_GONE: &str = "Some of the chosen items no longer exist or are already settled.";
+const LIBRARY_GONE: &str = "Library not found";
+const ALREADY_SETTLING: &str = "This library already settles its duplicates after each scan.";
+/// Why a generic library write that would newly turn on duplicate settling is refused.
+pub(crate) const AUTO_RESOLVE_NEEDS_VERIFICATION: &str = "Turning on duplicate settling needs an administrator's verification. Use enableLibraryAutoResolveDuplicates.";
 
 fn public_message(operation: &'static str, error: &anyhow::Error) -> String {
     let detail = error.to_string();
@@ -175,6 +184,20 @@ async fn check_targets(
                 0 => Ok(Err(NOTHING_TO_SETTLE)),
                 count => Ok(Ok(count)),
             }
+        }
+        ProtectedAction::EnableAutoResolveDuplicates => {
+            let library_id = targets.iter().next().cloned().unwrap_or_default();
+            let Some(library) = Library::get(db.pool(), &library_id)
+                .await
+                .map_err(|error| async_graphql::Error::new(error.to_string()))?
+            else {
+                return Ok(Err(TARGET_GONE));
+            };
+            if library.auto_resolve_duplicates == Some(true) {
+                return Ok(Err(ALREADY_SETTLING));
+            }
+            // Zero is a valid review: nothing is open now, later scans settle what they find.
+            Ok(Ok(open_duplicate_count(db, &library_id).await?))
         }
     }
 }
@@ -355,6 +378,67 @@ impl ProtectedActionMutations {
                 },
             },
         )
+    }
+
+    /// Turn on a library's unattended duplicate settling (`autoResolveDuplicates`): after each
+    /// scan, identical copies no title plays move to the library's trash. Newly turning it on
+    /// takes an administrator and a verification for `ENABLE_AUTO_RESOLVE_DUPLICATES` on this
+    /// library; generic library writes can only keep it as it is or turn it off. Already on:
+    /// returns the library and spends nothing.
+    #[graphql(name = "enableLibraryAutoResolveDuplicates")]
+    async fn enable_library_auto_resolve_duplicates(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(name = "libraryId")] library_id: String,
+        #[graphql(
+            name = "verification",
+            desc = "From `confirmProtectedAction` for `ENABLE_AUTO_RESOLVE_DUPLICATES` on this library."
+        )]
+        verification: Option<String>,
+    ) -> Result<Library> {
+        let admin_id = ctx.require_admin()?.user_id.clone();
+        let db = ctx.data::<Database>()?;
+        let library = Library::get(db.pool(), &library_id)
+            .await
+            .map_err(|error| async_graphql::Error::new(error.to_string()))?
+            .ok_or_else(|| public_error(CONFLICT_CODE, LIBRARY_GONE))?;
+        if library.auto_resolve_duplicates == Some(true) {
+            return Ok(library);
+        }
+        require_verification(
+            ctx,
+            ProtectedAction::EnableAutoResolveDuplicates,
+            &library_id,
+            None,
+            verification.as_deref(),
+        )
+        .await?;
+        // The proof is spent: write through the trusted repository, past the field policy that
+        // refuses this change on generic GraphQL writes.
+        let updated = Library::update_by_id(
+            db,
+            &library_id,
+            UpdateLibraryInput {
+                auto_resolve_duplicates: Some(Some(true)),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|error| {
+            async_graphql::Error::new(internal_message(
+                "library.enableAutoResolveDuplicates",
+                &error,
+            ))
+        })?
+        .ok_or_else(|| public_error(CONFLICT_CODE, LIBRARY_GONE))?;
+        tracing::info!(
+            library_id = %library_id,
+            user_id = %admin_id,
+            "Turned on duplicate settling for library {} after verification by account {}",
+            library_id,
+            admin_id
+        );
+        Ok(updated)
     }
 
     /// Cancel a challenge or an unused verification of this session.

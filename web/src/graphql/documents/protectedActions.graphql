@@ -30,3 +30,12 @@ mutation CancelProtectedAction($input: CancelProtectedActionInput!) {
     cancelled
   }
 }
+
+# Turning on a library's unattended duplicate settling needs a verification for
+# ENABLE_AUTO_RESOLVE_DUPLICATES; generic library updates can only keep it or turn it off.
+mutation EnableLibraryAutoResolveDuplicates($libraryId: String!, $verification: String) {
+  enableLibraryAutoResolveDuplicates(libraryId: $libraryId, verification: $verification) {
+    id
+    autoResolveDuplicates
+  }
+}

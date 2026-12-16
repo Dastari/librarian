@@ -13,8 +13,8 @@ use super::{LibraryScanMutations, ProtectedActionMutations};
 use crate::db::Database;
 use crate::graphql::entities::{
     CreateLibraryInput, CreateLibraryScanIssueInput, CreateLibraryScanRunInput,
-    CreateMediaFileInput, CreateUserInput, Library, LibraryQueries, LibraryScanIssue,
-    LibraryScanRun, MediaFile, User,
+    CreateMediaFileInput, CreateUserInput, Library, LibraryMutations, LibraryQueries,
+    LibraryScanIssue, LibraryScanRun, MediaFile, UpdateLibraryInput, User,
 };
 use crate::services::auth::{AuthConfig, AuthService, RegisterInput, SignIn};
 use crate::services::graphql::auth::AuthUser;
@@ -33,11 +33,19 @@ const CANCEL: &str =
 const DELETE: &str = "mutation($id:String!,$v:String){deleteMediaFileFromDisk(mediaFileId:$id,verification:$v){success reason}}";
 const TRASH: &str = "mutation($id:String!,$v:String){trashDuplicateScanIssue(issueId:$id,verification:$v){success message}}";
 const SETTLE: &str = "mutation($id:String!,$v:String){settleDuplicateScanIssues(libraryId:$id,verification:$v){success message}}";
+const ENABLE: &str = "mutation($id:String!,$v:String){enableLibraryAutoResolveDuplicates(libraryId:$id,verification:$v){id autoResolveDuplicates}}";
+const UPDATE_LIBRARY: &str = "mutation($id:String!,$input:UpdateLibraryInput!){updateLibrary(id:$id,input:$input){success error library{id name autoResolveDuplicates}}}";
+const UPDATE_LIBRARIES: &str = "mutation($id:String!,$input:UpdateLibraryInput!){updateLibraries(where:{id:{eq:$id}},input:$input){success error}}";
+const CREATE_LIBRARY: &str = "mutation($input:CreateLibraryInput!){createLibrary(input:$input){success error library{id autoResolveDuplicates}}}";
 
 #[derive(Default, MergedObject)]
 struct Queries(LibraryQueries);
 #[derive(Default, MergedObject)]
-struct Mutations(ProtectedActionMutations, LibraryScanMutations);
+struct Mutations(
+    ProtectedActionMutations,
+    LibraryScanMutations,
+    LibraryMutations,
+);
 
 /// A signed-in session, as the HTTP handler puts it on a request.
 #[derive(Clone)]
@@ -891,4 +899,265 @@ async fn target_permissions_are_checked_again_when_applied() {
         response.errors[0].message.contains("access denied"),
         "{response:?}"
     );
+}
+
+// --- Unattended duplicate settling (`Library.autoResolveDuplicates`) --------------------------
+
+async fn settling_on(f: &Fixture, library_id: &str) -> Option<bool> {
+    Library::get(f.db.pool(), &library_id.to_string())
+        .await
+        .unwrap()
+        .unwrap()
+        .auto_resolve_duplicates
+}
+
+/// A generic write was refused: a top-level error or an unsuccessful payload.
+fn refused(response: &Response, field: &str) -> bool {
+    !response.errors.is_empty()
+        || response.data.clone().into_json().unwrap()[field]["success"] == json!(false)
+}
+
+#[tokio::test]
+async fn generic_library_writes_cannot_newly_turn_on_duplicate_settling() {
+    let f = fixture().await;
+    enrol(&f).await;
+    let id = f.library.id.clone();
+    for session in [&f.admin_session, &f.member_session] {
+        for input in [
+            json!({ "autoResolveDuplicates": true }),
+            json!({ "autoResolveDuplicates": true, "name": "Renamed" }),
+        ] {
+            let one = run(
+                &f,
+                session,
+                UPDATE_LIBRARY,
+                json!({ "id": id, "input": input }),
+            )
+            .await;
+            assert!(refused(&one, "updateLibrary"), "{one:?}");
+            let many = run(
+                &f,
+                session,
+                UPDATE_LIBRARIES,
+                json!({ "id": id, "input": input }),
+            )
+            .await;
+            assert!(refused(&many, "updateLibraries"), "{many:?}");
+        }
+    }
+    // Refused, not dropped: a create that asks for it fails and leaves nothing behind.
+    let created = run(
+        &f,
+        &f.admin_session,
+        CREATE_LIBRARY,
+        json!({ "input": {
+            "userId": f.admin.id, "name": "Auto", "path": "/fixture/auto", "libraryType": "movies",
+            "autoScan": false, "autoOrganize": false, "autoResolveDuplicates": true,
+            "namingPattern": "", "scanIntervalMinutes": 60, "watchForChanges": false,
+            "scanning": false,
+        } }),
+    )
+    .await;
+    assert!(refused(&created, "createLibrary"), "{created:?}");
+    let all = Library::query(f.db.pool()).fetch_all().await.unwrap();
+    assert!(
+        all.iter()
+            .all(|library| library.auto_resolve_duplicates != Some(true))
+    );
+    assert_eq!(settling_on(&f, &id).await, None);
+    assert_eq!(
+        Library::get(f.db.pool(), &id).await.unwrap().unwrap().name,
+        "Fixture films",
+        "the refused write changed nothing else either"
+    );
+
+    // Unrelated edits and turning it off still work through the generic update.
+    let renamed = run(
+        &f,
+        &f.admin_session,
+        UPDATE_LIBRARY,
+        json!({ "id": id, "input": { "name": "Films", "autoResolveDuplicates": false } }),
+    )
+    .await;
+    assert_eq!(
+        data(&renamed)["updateLibrary"]["success"],
+        true,
+        "{renamed:?}"
+    );
+    assert_eq!(settling_on(&f, &id).await, Some(false));
+}
+
+#[tokio::test]
+async fn turning_on_duplicate_settling_takes_a_verification_for_that_library() {
+    let f = fixture().await;
+    let (_, codes) = enrol(&f).await;
+    let id = f.library.id.clone();
+    duplicate(&f).await;
+
+    // Without, or with a blank or made-up verification: refused before anything changes.
+    for verification in [Value::Null, json!(""), json!("made-up-token")] {
+        let response = run(
+            &f,
+            &f.admin_session,
+            ENABLE,
+            json!({ "id": id, "v": verification }),
+        )
+        .await;
+        assert_eq!(
+            error_code(&response).as_deref(),
+            Some("VERIFICATION_REQUIRED"),
+            "{response:?}"
+        );
+    }
+    // A member can neither start nor apply it.
+    let response = run(
+        &f,
+        &f.member_session,
+        ENABLE,
+        json!({ "id": id, "v": Value::Null }),
+    )
+    .await;
+    assert!(!response.errors.is_empty());
+    let response = run(
+        &f,
+        &f.member_session,
+        BEGIN,
+        json!({ "input": { "action": "ENABLE_AUTO_RESOLVE_DUPLICATES", "targetIds": [id] } }),
+    )
+    .await;
+    assert!(!response.errors.is_empty());
+    // Another action's verification doesn't cover it.
+    let settle = verify(&f, "SETTLE_DUPLICATES", &[&id], &codes[0]).await;
+    let response = run(
+        &f,
+        &f.admin_session,
+        ENABLE,
+        json!({ "id": id, "v": settle }),
+    )
+    .await;
+    assert_eq!(
+        error_code(&response).as_deref(),
+        Some("VERIFICATION_REQUIRED")
+    );
+    assert_eq!(settling_on(&f, &id).await, None);
+
+    // The explicit review: the open duplicates the next scan would settle, typed back.
+    let challenge = begin(
+        &f,
+        &f.admin_session,
+        "ENABLE_AUTO_RESOLVE_DUPLICATES",
+        &[&id],
+    )
+    .await;
+    assert_eq!(challenge["success"], true, "{challenge}");
+    assert_eq!(challenge["affectedCount"], 1);
+    assert_eq!(challenge["recoverable"], true);
+    let wrong = confirm(&f, &f.admin_session, &challenge, &codes[1], 0).await;
+    assert_eq!(wrong["success"], false, "{wrong}");
+    let proof = confirm(&f, &f.admin_session, &challenge, &codes[1], 1).await;
+    assert_eq!(proof["success"], true, "{proof}");
+    let verification = proof["verification"].as_str().unwrap().to_string();
+
+    // Bound to the session that verified it.
+    let response = run(
+        &f,
+        &f.other_session,
+        ENABLE,
+        json!({ "id": id, "v": verification }),
+    )
+    .await;
+    assert_eq!(
+        error_code(&response).as_deref(),
+        Some("VERIFICATION_REQUIRED")
+    );
+    // Another session's use voided it; verify again on this one.
+    let response = run(
+        &f,
+        &f.admin_session,
+        ENABLE,
+        json!({ "id": id, "v": verification }),
+    )
+    .await;
+    assert_eq!(
+        error_code(&response).as_deref(),
+        Some("VERIFICATION_REQUIRED")
+    );
+    let verification = verify(&f, "ENABLE_AUTO_RESOLVE_DUPLICATES", &[&id], &codes[2]).await;
+    let enabled = run(
+        &f,
+        &f.admin_session,
+        ENABLE,
+        json!({ "id": id, "v": verification }),
+    )
+    .await;
+    assert_eq!(
+        data(&enabled)["enableLibraryAutoResolveDuplicates"]["autoResolveDuplicates"],
+        true
+    );
+    assert_eq!(settling_on(&f, &id).await, Some(true));
+    // Already on: nothing more to verify, and nothing to begin.
+    let again = run(
+        &f,
+        &f.admin_session,
+        ENABLE,
+        json!({ "id": id, "v": Value::Null }),
+    )
+    .await;
+    assert!(again.errors.is_empty(), "{again:?}");
+    let challenge = begin(
+        &f,
+        &f.admin_session,
+        "ENABLE_AUTO_RESOLVE_DUPLICATES",
+        &[&id],
+    )
+    .await;
+    assert_eq!(challenge["success"], false, "{challenge}");
+
+    // While on, generic edits that keep it on still save; turning it off needs no proof.
+    let kept = run(
+        &f,
+        &f.admin_session,
+        UPDATE_LIBRARY,
+        json!({ "id": id, "input": { "name": "Films", "autoResolveDuplicates": true } }),
+    )
+    .await;
+    assert_eq!(data(&kept)["updateLibrary"]["success"], true, "{kept:?}");
+    assert_eq!(settling_on(&f, &id).await, Some(true));
+    let off = run(
+        &f,
+        &f.admin_session,
+        UPDATE_LIBRARY,
+        json!({ "id": id, "input": { "autoResolveDuplicates": false } }),
+    )
+    .await;
+    assert_eq!(data(&off)["updateLibrary"]["success"], true, "{off:?}");
+    assert_eq!(settling_on(&f, &id).await, Some(false));
+    // Off again: turning it back on through a generic write is refused again.
+    let back = run(
+        &f,
+        &f.admin_session,
+        UPDATE_LIBRARY,
+        json!({ "id": id, "input": { "autoResolveDuplicates": true } }),
+    )
+    .await;
+    assert!(refused(&back, "updateLibrary"), "{back:?}");
+    assert_eq!(settling_on(&f, &id).await, Some(false));
+}
+
+/// Trusted service writes (scheduled scans, bootstrap, the verified mutation) use the
+/// repository, which the GraphQL field policy doesn't gate: an opted-in library stays opted in.
+#[tokio::test]
+async fn trusted_repository_writes_keep_the_scheduled_setting() {
+    let f = fixture().await;
+    Library::update_by_id(
+        &f.db,
+        &f.library.id,
+        UpdateLibraryInput {
+            auto_resolve_duplicates: Some(Some(true)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(settling_on(&f, &f.library.id).await, Some(true));
 }

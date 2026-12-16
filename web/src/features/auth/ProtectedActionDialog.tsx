@@ -21,7 +21,8 @@ function VerifyForm({ pending, challenge, onCancel }: { pending: PendingVerifica
   const [confirm] = useMutation(ConfirmProtectedActionDocument);
   const [recovery, setRecovery] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const bulk = challenge.affectedCount > 1;
+  const review = pending.request.countLabel;
+  const bulk = review !== undefined || challenge.affectedCount > 1;
   const schema = z.object({
     code: recovery ? otpSchema({ length: 10, characters: "alphanumeric" }) : otpSchema({ length: 6 }),
     count: bulk ? z.string().refine((value) => value.trim() === String(challenge.affectedCount), `Type ${challenge.affectedCount} to confirm`) : z.string(),
@@ -51,7 +52,7 @@ function VerifyForm({ pending, challenge, onCancel }: { pending: PendingVerifica
       </p>
       {error ? <p role="alert" className="text-body-sm text-danger">{error}</p> : null}
       {bulk ? (
-        <form.AppField name="count">{(field) => <field.TextField label={`Type ${challenge.affectedCount} to confirm how many items this affects`} inputMode="numeric" autoComplete="off" required />}</form.AppField>
+        <form.AppField name="count">{(field) => <field.TextField label={review ? review(challenge.affectedCount) : `Type ${challenge.affectedCount} to confirm how many items this affects`} inputMode="numeric" autoComplete="off" required />}</form.AppField>
       ) : null}
       <form.AppField name="code" key={recovery ? "recovery" : "totp"}>
         {(field) => (recovery

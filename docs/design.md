@@ -3368,7 +3368,16 @@ enforces it; the client only collects it.
 - **Client.** `requestVerification()` opens the one `ProtectedActionDialogHost` in the shell, which replaces the
   actions' earlier confirmation dialogs: one dialog says what happens, asks for the count when several items are
   affected, and takes a code or recovery code. A bulk selection verifies once and spends one target per row.
-- **Not covered.** Challenges and proofs are process-local, so a restart asks people to verify again. Settling
-  duplicates automatically after a scan (a library's own setting) is a server job, not a person's action, and is
-  unchanged. Explorer stays read-only: it gets no move, rename or delete operations until those are separately
-  approved.
+- **Turning on unattended settling.** A library's `autoResolveDuplicates` makes every later scan settle its
+  duplicates without asking, so *newly turning it on* is protected too. Generic library writes (`createLibrary`,
+  `updateLibrary`, `updateLibraries`) may keep the stored value or turn it off, but a write that would turn it on is
+  refused with `VERIFICATION_REQUIRED` for everyone, administrators included (field policy `library.auto_resolve`,
+  checked against the stored row; it fails closed). Turning it on is
+  `enableLibraryAutoResolveDuplicates(libraryId, verification)` with a proof for `ENABLE_AUTO_RESOLVE_DUPLICATES`
+  on that one library. Its explicit review is the count typed back: the open duplicates the next scan would settle,
+  zero included (the dialog always asks for it). Already on, it returns the library and spends nothing. The settings
+  dialog saves the other settings first, with the setting as it was, then asks for the verification.
+- **Not covered.** Challenges and proofs are process-local, so a restart asks people to verify again. The settling a
+  scan then does for a library that opted in is a server job, not a person's action, and is unchanged; turning it off
+  needs no proof. Trusted service writes go through the repository, which the field policy does not gate. Explorer
+  stays read-only: it gets no move, rename or delete operations until those are separately approved.
