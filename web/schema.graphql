@@ -12601,6 +12601,12 @@ type Query {
 	"""
 	acquisitionReadiness(input: AcquisitionReadinessInput): AcquisitionReadiness!
 	"""
+	NAS, free space, downloads, sources, scheduler, imports, scans, probes, transcodes, backup
+	and restore verification. `refresh` gathers again unless the last report is only seconds
+	old (`refreshAfterSeconds`). Credentials and URL secrets never appear in it.
+	"""
+	systemHealth(refresh: Boolean): SystemHealthReport!
+	"""
 	Get a list of #plural_name with optional filtering, sorting, and pagination
 	List Library records
 	"""
@@ -18446,6 +18452,92 @@ input SubtitleWhereInput {
 	Logical NOT of condition
 	"""
 	not: SubtitleWhereInput
+}
+
+"""
+What part of the server a check is about.
+"""
+enum SystemHealthArea {
+	NAS
+	CAPACITY
+	DOWNLOADS
+	SOURCES
+	SCHEDULER
+	IMPORTS
+	SCANS
+	PROBES
+	TRANSCODES
+	BACKUP
+	RESTORE_VERIFICATION
+}
+
+"""
+One finding. Never carries a credential, and free text in it is redacted.
+"""
+type SystemHealthCheck {
+	area: SystemHealthArea!
+	state: SystemHealthState!
+	title: String!
+	detail: String
+	"""
+	When the signal this check is based on was recorded (RFC 3339), when known.
+	"""
+	observedAt: String
+	"""
+	An app path that fixes it (`/settings/backup`, `/libraries/{id}/settings`).
+	"""
+	fixPath: String
+	fixLabel: String
+}
+
+"""
+The whole report.
+"""
+type SystemHealthReport {
+	"""
+	The worst state of any check.
+	"""
+	overall: SystemHealthState!
+	"""
+	When the signals were read (RFC 3339).
+	"""
+	generatedAt: String!
+	"""
+	The report was reused, not gathered for this request.
+	"""
+	fromCache: Boolean!
+	"""
+	Seconds until a forced refresh gathers again; until then it returns this report.
+	"""
+	refreshAfterSeconds: Int!
+	checks: [SystemHealthCheck!]!
+}
+
+"""
+How one check stands. Ordered from best to worst for [`SystemHealthReport::overall`].
+"""
+enum SystemHealthState {
+	HEALTHY
+	"""
+	Nothing has been recorded yet, so there is nothing to judge.
+	"""
+	UNKNOWN
+	"""
+	The last reading is too old to trust.
+	"""
+	STALE
+	"""
+	Works, but something needs attention.
+	"""
+	WARNING
+	"""
+	The signal could not be read now.
+	"""
+	UNAVAILABLE
+	"""
+	Broken: something does not work until it is fixed.
+	"""
+	FAILED
 }
 
 input TestLlmParserInput {

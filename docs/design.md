@@ -3337,3 +3337,47 @@ truly did instead of promising a download (`services/acquisition_readiness.rs`; 
 - **Limits:** the share check cannot prove a share folder writable without writing (the client's start-up and add-time
   probes do); feeds are counted, not matched to the title's library; albums and audiobooks are never reported as waiting
   for release.
+
+### System health: what does the administrator health screen check, and what do its states mean?
+*(Unnumbered: several open PRs already claim Q157–Q160; give it the next free number when it merges.)*
+**Answer:** One admin-only screen, Settings › Health (`/settings/health`), and one admin-only query,
+`systemHealth(refresh)` (`services/system_health.rs`; issue #74), bring existing signals together. Nothing is probed or
+changed to answer it: every area reads what the server already records.
+- **Areas and their signals.** *Network shares*: each saved file server's last test or use (`NetworkServer.status`,
+  `lastCheckedAt`) and each share's last free-space reading. *Free space*: the stored `StorageVolume` readings (Q146).
+  *Downloads* and *Sources*: the client, folder and source checks of acquisition readiness (Q157), gathered from its
+  public pieces so that no saved credential is decrypted on a refresh: a source is judged by being enabled, loaded by
+  the running sources manager (which decrypted it once, at load) and its recorded health. *Automatic
+  downloads*: `auto_download.enabled`, the service's own health and the last sweep in `auto_download.status`.
+  *Imports*: the newest completed and failed imports (`Torrent.postProcessStatus`, `processedAt`), looked for in the
+  last day, then 7, then 30 days. *Library scans*: running and queued `LibraryScanRun`s and each library's newest
+  finished run. *Media analysis* and *Transcoding*: the `library_scan` and `transcode` services' health (ffprobe and
+  ffmpeg presence, stopped workers, and any resource summary the transcoder puts in its message), plus failed analyses
+  in each library's newest run. *Backup*: the newest snapshot. *Restore verification*: the last restore drill, kept apart from backup: a snapshot
+  existing, or its files passing `verifyBackupSnapshot`, never makes restore verification healthy.
+- **States.** `HEALTHY`; `UNKNOWN` (nothing recorded yet: no import, no scan, no restore drill, a share never tested);
+  `STALE` (the last reading is too old to trust: a share not confirmed for 24 h, free space not read for 40 min, no
+  sweep for two intervals plus 15 min, a backup older than 7 days, a restore drill older than 90 days); `WARNING`;
+  `UNAVAILABLE` (the signal could not be read now: a service is not running, a share did not answer, an area did not
+  answer within 8 s); `FAILED`. The overall state is the worst one. A scan with no progress for 15 min, or queued for
+  60 min, is reported as stalled.
+- **Fixes are scoped links.** Each check may carry a link: a settings page (network shares, downloads, sources,
+  libraries, backup, logs), Downloads, or one library's settings (`/libraries/{id}/settings`) for its scan and analysis
+  problems. The web client follows only those paths; anything else is dropped.
+- **Redaction.** Titles and details pass through URL redaction (the passkey rules in `services/redact.rs`) and lose
+  any `user:password@` in a `scheme://` address, including SMB; whitespace is folded and text is cut to 240 characters.
+  Credential values are never read into the report, and the storage guard's list of downloads it paused
+  (`storage_guard.paused_downloads`) is not read at all.
+- **Bounded cost.** Each area has an 8 s deadline and every query is limited (200 rows; more servers, volumes or scans
+  than 12 in one area fold into one "N more" line). A report is reused for 30 s; `refresh: true` gathers again only
+  when the last gathering is at least 10 s old (`refreshAfterSeconds` says when), and concurrent requests wait for one
+  gathering. The screen re-reads every 60 s while it is open.
+- **Integration points still open.** Scan progress uses the run's `updatedAt` as its activity time and has no item
+  counts; when `LibraryScanRun` gains `lastActivityAt`, `stageProcessed` and `stageTotal` (the scan reliability work),
+  `ScanRunFacts.last_activity_at`/`stage_progress` should read them. Restore verification reads an optional
+  `backup.restore_verification` setting, `{"at": RFC 3339, "ok": bool, "detail": string}`, which the restore drill
+  (`librarian backup restore` / `backup check` and their recovery report, the backup/recovery work) should write when it
+  runs against this installation's database; today that report is printed only, so the state is `UNKNOWN`. Missing
+  required source credentials are no longer named here (that needs decryption); Settings › Downloads' readiness still
+  names them. Imports cover torrents only; Usenet downloads are not counted yet. NAS reachability is the last recorded
+  result, so a share that goes down between uses shows only once the next read or test fails.

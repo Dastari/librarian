@@ -9,6 +9,7 @@ pub mod genres;
 pub mod resume;
 pub mod source_capabilities;
 pub mod statistics;
+pub mod system_health;
 
 pub use acquisition_readiness::AcquisitionReadinessQueries;
 pub use artwork::ArtworkQueries;
@@ -19,3 +20,4 @@ pub use genres::GenreQueries;
 pub use resume::ResumeQueries;
 pub use source_capabilities::SourceCapabilityQueries;
 pub use statistics::StatisticsQueries;
+pub use system_health::SystemHealthQueries;
