@@ -555,7 +555,10 @@ impl TranscodeService {
             "negative audio stream index"
         );
         let limit = limit.filter(|_| kind == TranscodeKind::Transcode);
-        anyhow::ensure!(burn.is_none() || kind == TranscodeKind::Transcode, "burn-in requires transcoding");
+        anyhow::ensure!(
+            burn.is_none() || kind == TranscodeKind::Transcode,
+            "burn-in requires transcoding"
+        );
         let key = SessionKey::new(media_file_id, kind, audio_stream)
             .with_burn(burn.map(ffmpeg::BurnIn::key))
             .with_limit(limit.map(ffmpeg::OutputLimit::key));
@@ -1063,7 +1066,12 @@ impl TranscodeService {
         limit: Option<&ffmpeg::OutputLimit>,
     ) -> Option<(PathBuf, RunState)> {
         let key = SessionKey::new(media_file_id, kind, audio_stream)
-            .with_burn(burn.map(ffmpeg::BurnIn::key)).with_limit(limit.filter(|_| kind == TranscodeKind::Transcode).map(ffmpeg::OutputLimit::key));
+            .with_burn(burn.map(ffmpeg::BurnIn::key))
+            .with_limit(
+                limit
+                    .filter(|_| kind == TranscodeKind::Transcode)
+                    .map(ffmpeg::OutputLimit::key),
+            );
         let dir = self.sessions.touch_variant(&key).await?;
         let state = self.sessions.run_state(&key).await?;
         Some((dir, state))
