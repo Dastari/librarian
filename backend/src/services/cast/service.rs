@@ -1776,11 +1776,15 @@ async fn describe_dlna_renderer(answer: SsdpAnswer) -> DiscoveredCastDevice {
 }
 
 async fn fetch_upnp_description(location: &str) -> Result<describe::UpnpDescription> {
-    let client = reqwest::Client::builder()
-        .timeout(UPNP_DESCRIPTION_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("Could not build the HTTP client")?;
+    // The policy factory's LAN profile (no redirects, short connect deadline),
+    // with the description's own tighter overall deadline on top.
+    let client = crate::services::http_client::outbound_client_builder(
+        crate::services::http_client::OutboundHttpProfile::LocalService,
+    )
+    .timeout(UPNP_DESCRIPTION_TIMEOUT)
+    .redirect(reqwest::redirect::Policy::none())
+    .build()
+    .context("Could not build the HTTP client")?;
     let mut response = client
         .get(location)
         .send()
