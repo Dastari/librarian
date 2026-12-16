@@ -237,9 +237,8 @@ fn a_season_pack_from_search_is_ready_to_play_with_organisation_off() {
             let placed = season.join(format!("{name}.mkv"));
             assert_eq!(&std::fs::read(&placed).unwrap(), source, "{name}");
             // A hard link into the library: the seeding copy costs no second copy on disk.
-            assert_eq!(
+            assert!(
                 same_inode(&placed, &payload.join(source_name(source, &first, &second))),
-                true,
                 "{name} should share the download's blocks"
             );
             let linked = episode(&mut admin, episode_id).await;
@@ -465,12 +464,11 @@ fn feed_episodes_import_onto_a_share_without_overwriting_and_play() {
         let placed = format!("{library_path}/Share Show/Season 01/Share Show - S01E01 - One.mkv");
         let placed_local = library_local.join("Share Show/Season 01/Share Show - S01E01 - One.mkv");
         assert_eq!(std::fs::read(&placed_local).unwrap(), first);
-        assert_eq!(
-            same_inode(
+        assert!(
+            !same_inode(
                 &placed_local,
                 &payload_one.join("Share.Show.S01E01.1080p.mkv")
             ),
-            false,
             "a share has no hard links: the library gets its own copy"
         );
         let subtitle_local =
