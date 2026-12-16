@@ -98,6 +98,7 @@ async fn show(db: &Database, library: &Library, name: &str, mode: AutoDownloadMo
             status: None,
             auto_download: mode != AutoDownloadMode::None,
             auto_download_mode: mode,
+            monitor_from: None,
             quality_profile_id: None,
             path: None,
         },

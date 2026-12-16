@@ -221,6 +221,13 @@ pub struct ManualFileTarget {
 
 /// `match_type` recorded when a person chose the target.
 const MANUAL_MATCH_TYPE: &str = "manual";
+
+/// Monitoring of a show, album or audiobook a scan creates from files on disk: off. Importing what
+/// is already there never enrols its missing items for automatic download (design.md Q157).
+pub(crate) const SCAN_DISCOVERED_MODE: AutoDownloadMode = AutoDownloadMode::None;
+
+/// Whether a movie a scan creates from a file on disk is monitored: no, for the same reason.
+pub(crate) const SCAN_DISCOVERED_MOVIE_MONITORED: bool = false;
 /// Where a library keeps duplicates a person removed, recoverable. Directly under the root.
 const LIBRARY_TRASH_DIR: &str = ".librarian-trash";
 
@@ -7617,7 +7624,8 @@ impl LibraryScanService {
                 provider_id: candidate.provider_id,
                 library_id: library_uuid,
                 user_id: user_uuid,
-                monitored: true,
+                // A movie found on disk is not enrolled for automatic download (Q157).
+                monitored: SCAN_DISCOVERED_MOVIE_MONITORED,
             })
             .await?;
         self.link_movie(
@@ -7751,7 +7759,9 @@ impl LibraryScanService {
                 provider_id: candidate.provider_id,
                 library_id: library_uuid,
                 user_id: user_uuid,
-                monitor_type: AutoDownloadMode::Wanted,
+                // A show found on disk is not enrolled for automatic download (Q157): its missing
+                // episodes stay unwanted until someone chooses what to monitor.
+                monitor_type: SCAN_DISCOVERED_MODE,
                 path: None,
             })
             .await?;
@@ -8427,7 +8437,7 @@ impl LibraryScanService {
                 provider_id: candidate.provider_id,
                 library_id: library_uuid,
                 user_id: user_uuid,
-                monitor_type: AutoDownloadMode::None,
+                monitor_type: SCAN_DISCOVERED_MODE,
             })
             .await?;
 

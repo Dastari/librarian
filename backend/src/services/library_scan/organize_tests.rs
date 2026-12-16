@@ -684,6 +684,7 @@ impl Harness {
                 status: None,
                 auto_download: false,
                 auto_download_mode: AutoDownloadMode::None,
+                monitor_from: None,
                 quality_profile_id: None,
                 path: None,
             },

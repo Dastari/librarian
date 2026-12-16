@@ -3650,7 +3650,7 @@ impl LibraryScanService {
                     provider_id: provider_id.to_string(),
                     library_id: library,
                     user_id: owner,
-                    monitor_type: AutoDownloadMode::None,
+                    monitor_type: super::SCAN_DISCOVERED_MODE,
                 })
                 .await?
                 .id
@@ -3661,7 +3661,7 @@ impl LibraryScanService {
                     provider_id: provider_id.parse()?,
                     library_id: library,
                     user_id: owner,
-                    monitored: false,
+                    monitored: super::SCAN_DISCOVERED_MOVIE_MONITORED,
                 })
                 .await?
                 .id
@@ -3672,7 +3672,7 @@ impl LibraryScanService {
                     provider_id: provider_id.parse()?,
                     library_id: library,
                     user_id: owner,
-                    monitor_type: AutoDownloadMode::None,
+                    monitor_type: super::SCAN_DISCOVERED_MODE,
                     path: None,
                 })
                 .await?
@@ -3684,7 +3684,7 @@ impl LibraryScanService {
                     provider_id: provider_id.to_string(),
                     library_id: library,
                     user_id: owner,
-                    monitor_type: AutoDownloadMode::None,
+                    monitor_type: super::SCAN_DISCOVERED_MODE,
                     listing: None,
                 })
                 .await?

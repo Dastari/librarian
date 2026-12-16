@@ -770,6 +770,12 @@ pub struct AddAudiobookOptions {
     pub monitor_type: AutoDownloadMode,
 }
 
+/// The `wanted` flag of an episode a provider sync creates. Always `false`: importing or
+/// refreshing metadata never enrols anything for automatic download (design.md Q157).
+pub(crate) fn new_episode_wanted_default() -> bool {
+    false
+}
+
 /// GraphQL enum name for an [`AutoDownloadMode`], for use in JSON mutation
 /// variables (the Rust `Display` impl is lowercase and not the schema name).
 fn auto_download_mode_graphql_name(mode: AutoDownloadMode) -> &'static str {
@@ -777,6 +783,7 @@ fn auto_download_mode_graphql_name(mode: AutoDownloadMode) -> &'static str {
         AutoDownloadMode::None => "NONE",
         AutoDownloadMode::All => "ALL",
         AutoDownloadMode::Wanted => "WANTED",
+        AutoDownloadMode::Future => "FUTURE",
     }
 }
 
@@ -3443,15 +3450,10 @@ impl MetadataService {
             let existing_show = Show::get(self.db.pool(), &show_id)
                 .await?
                 .ok_or_else(|| anyhow::anyhow!("Show not found after query"))?;
-            let wanted_default = options.monitor_type != AutoDownloadMode::None;
-            // Ensure episodes are backfilled even when show already exists.
-            self.sync_show_episodes_from_tvmaze(
-                &auth_user,
-                &existing_show.id,
-                options.provider_id,
-                wanted_default,
-            )
-            .await?;
+            // Ensure episodes are backfilled even when show already exists. The show's monitoring
+            // choice is left exactly as it was: a rescan or a second add never changes it (Q157).
+            self.sync_show_episodes_from_tvmaze(&auth_user, &existing_show.id, options.provider_id)
+                .await?;
             self.sync_show_seasons_best_effort(&auth_user, &existing_show.id, options.provider_id)
                 .await;
             debug!("Show '{}' already exists in library", existing_show.name);
@@ -3472,7 +3474,8 @@ impl MetadataService {
                 "imdbId": details.imdb_id, "overview": details.overview, "network": details.network,
                 "runtime": details.runtime, "genres": details.genres, "posterUrl": details.poster_url,
                 "backdropUrl": details.backdrop_url, "status": details.status,
-                "autoDownload": auto_download, "autoDownloadMode": options.monitor_type.to_string().to_uppercase(),
+                "autoDownload": auto_download, "autoDownloadMode": auto_download_mode_graphql_name(options.monitor_type),
+                "monitorFrom": (options.monitor_type == AutoDownloadMode::Future).then(|| chrono::Utc::now().to_rfc3339()),
                 "qualityProfileId": null, "path": options.path
             }})).await?;
         let id = data["upsertShow"]["show"]["id"]
@@ -3483,13 +3486,8 @@ impl MetadataService {
             .ok_or_else(|| anyhow::anyhow!("Imported show disappeared after upsert"))?;
 
         // Populate episodes through generated mutations so subscription notifications fire.
-        self.sync_show_episodes_from_tvmaze(
-            &auth_user,
-            &show.id,
-            options.provider_id,
-            auto_download,
-        )
-        .await?;
+        self.sync_show_episodes_from_tvmaze(&auth_user, &show.id, options.provider_id)
+            .await?;
         self.sync_show_seasons_best_effort(&auth_user, &show.id, options.provider_id)
             .await;
         // A show's credits take a request per season; the credits job reads them (Q132).
@@ -3683,12 +3681,7 @@ impl MetadataService {
             }
             if missing_stills
                 && let Err(error) = self
-                    .sync_show_episodes_from_tvmaze(
-                        &auth_user,
-                        &show.id,
-                        tvmaze_id as u32,
-                        show.auto_download,
-                    )
+                    .sync_show_episodes_from_tvmaze(&auth_user, &show.id, tvmaze_id as u32)
                     .await
             {
                 warn!(show_id = %show.id, error = %error, "Failed to backfill episode stills");
@@ -3704,13 +3697,18 @@ impl MetadataService {
     }
 
     /// Sync episodes for a show from TVMaze using generated Episode mutations.
+    ///
+    /// Monitoring intent is never decided here (design.md Q157): an episode the provider lists
+    /// for the first time is created unwanted, and an existing episode keeps its stored `wanted`
+    /// flag. Whether a new episode is hunted follows from the show's mode (`ALL`, or `FUTURE` with
+    /// an air time on or after `monitorFrom`), evaluated by the scheduler.
     async fn sync_show_episodes_from_tvmaze(
         &self,
         auth_user: &AuthUser,
         show_id: &str,
         tvmaze_id: u32,
-        wanted_default: bool,
     ) -> Result<()> {
+        let wanted_default = new_episode_wanted_default();
         let tvmaze = self.get_tvmaze_client().await?;
         let episodes = tvmaze.get_episodes(tvmaze_id).await?;
 
@@ -4911,13 +4909,8 @@ impl MetadataService {
             .ok_or_else(|| anyhow::anyhow!("Show not found after refresh"))?;
 
         // Keep episodes in sync with provider metadata via generated mutations.
-        self.sync_show_episodes_from_tvmaze(
-            &auth_user,
-            &show.id,
-            tvmaze_id as u32,
-            show.auto_download,
-        )
-        .await?;
+        self.sync_show_episodes_from_tvmaze(&auth_user, &show.id, tvmaze_id as u32)
+            .await?;
         self.sync_show_seasons_best_effort(&auth_user, &show.id, tvmaze_id as u32)
             .await;
         // Cast and crew of the show, its seasons and episodes, and its details (Q130).

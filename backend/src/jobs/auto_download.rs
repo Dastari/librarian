@@ -16,6 +16,12 @@
 //!   aired/released is treated as wanted; the job flips `wanted = true` on
 //!   those rows so the UI status matches reality (a future episode becomes
 //!   wanted by itself once its air date passes).
+//! - `FUTURE`— (shows) episodes airing on or after the show's `monitorFrom` cutoff, plus any
+//!   episode flagged `wanted`; albums and audiobooks treat it as `WANTED`. Which episodes a mode
+//!   selects is decided in one place, `monitoring::show_selects_episode` (design.md Q157).
+//!
+//! A preview pass (`HuntScope::preview`) runs the same discovery but writes nothing, so Settings
+//! can show exactly what turning automatic downloads on would hunt (`monitoring`, Q159).
 //!
 //! Episodes are not searched the moment they air: they wait out a grace period for releases to
 //! appear, are retried on a quick schedule for a few days, and then on the ordinary backoff (see
@@ -77,6 +83,7 @@ use super::auto_schedule::{
 };
 use super::auto_settings::AutoDownloadSettings;
 use super::auto_trail::{GrabRecord, Trail, Trigger};
+use super::monitoring::{marks_selected_wanted, show_selects_episode};
 
 /// App setting holding the per-target "last searched at" map (JSON object of
 /// `target key -> RFC3339 timestamp`).
@@ -175,6 +182,9 @@ pub struct HuntScope {
     /// or not it is flagged wanted or its show is on auto-download, and nothing is marked wanted.
     /// Nothing is ever grabbed from such a pass.
     pub include_unwanted: bool,
+    /// A read-only preview of what the hunt would select (`monitoring::preview_scope`): the same
+    /// eligibility rules, but no `wanted` flag is written. Nothing is grabbed from such a pass.
+    pub preview: bool,
 }
 
 impl HuntScope {
@@ -194,6 +204,12 @@ impl HuntScope {
             || self.artist_id.is_some()
             || self.audiobook_id.is_some()
             || self.library_id.is_some()
+    }
+
+    /// Whether discovery may write `wanted = true` on rows its mode implies are wanted. Never for
+    /// recommendations or previews.
+    fn writes_wanted(&self) -> bool {
+        !self.include_unwanted && !self.preview
     }
 
     fn wants_shows(&self) -> bool {
@@ -513,13 +529,13 @@ async fn mark_episode_wanted(db: &Database, episode: &Episode, show_name: &str) 
             show = %show_name,
             episode = %format!("S{:02}E{:02}", episode.season, episode.episode),
             error = %error,
-            "Auto-download: failed to mark episode wanted for ALL mode"
+            "Auto-download: failed to mark episode wanted for its show's mode"
         );
     } else {
         info!(
             show = %show_name,
             episode = %format!("S{:02}E{:02}", episode.season, episode.episode),
-            "Auto-download: marked missing aired episode wanted (mode ALL)"
+            "Auto-download: marked missing aired episode wanted (mode ALL or FUTURE)"
         );
     }
 }
@@ -690,18 +706,24 @@ async fn discover_episode_candidates(
             .cloned()
             .collect();
 
-        // ALL mode: everything missing and aired counts as wanted, and the row
-        // is updated so status reflects that.
-        if mode == AutoDownloadMode::All && !scope.include_unwanted {
-            for episode in missing.iter().filter(|episode| !episode.wanted) {
+        // ALL and FUTURE: every missing, aired episode the mode selects counts as wanted, and the
+        // row is updated so status reflects that. A preview writes nothing.
+        if marks_selected_wanted(mode) && scope.writes_wanted() {
+            for episode in missing.iter().filter(|episode| {
+                !episode.wanted && show_selects_episode(mode, show.monitor_from.as_deref(), episode)
+            }) {
                 mark_episode_wanted(db, episode, &show.name).await;
             }
         }
 
-        let mut targets: Vec<Episode> = match mode {
-            _ if scope.include_unwanted => missing.clone(),
-            AutoDownloadMode::All => missing.clone(),
-            _ => missing.iter().filter(|e| e.wanted).cloned().collect(),
+        let mut targets: Vec<Episode> = if scope.include_unwanted {
+            missing.clone()
+        } else {
+            missing
+                .iter()
+                .filter(|episode| show_selects_episode(mode, show.monitor_from.as_deref(), episode))
+                .cloned()
+                .collect()
         };
         if let Some(season) = scope.season {
             targets.retain(|episode| episode.season == season);
@@ -871,7 +893,7 @@ async fn discover_track_candidates(
             .filter(|track| !is_ignored(track.ignored))
             .collect();
 
-        if mode == AutoDownloadMode::All && !scope.include_unwanted {
+        if mode == AutoDownloadMode::All && scope.writes_wanted() {
             for track in missing.iter().filter(|track| !track.wanted) {
                 if let Err(error) = Track::update_by_id(
                     db,
@@ -1016,7 +1038,7 @@ async fn discover_audiobook_candidates(
             .filter(|chapter| !is_ignored(chapter.ignored))
             .collect();
 
-        if mode == AutoDownloadMode::All && !scope.include_unwanted {
+        if mode == AutoDownloadMode::All && scope.writes_wanted() {
             for chapter in missing.iter().filter(|chapter| !chapter.wanted) {
                 if let Err(error) = Chapter::update_by_id(
                     db,

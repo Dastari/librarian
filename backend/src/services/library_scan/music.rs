@@ -345,7 +345,7 @@ impl LibraryScanService {
                     provider_id,
                     library_id: Uuid::parse_str(&library.id)?,
                     user_id: Uuid::parse_str(&library.user_id)?,
-                    monitor_type: AutoDownloadMode::None,
+                    monitor_type: super::SCAN_DISCOVERED_MODE,
                     listing,
                 })
                 .await
