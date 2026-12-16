@@ -144,17 +144,33 @@ struct Tvmaze {
     episode_lookups: Arc<AtomicUsize>,
 }
 
-/// id, name, premiere year, episodes as (season, number).
-const PROVIDER_SHOWS: &[(u32, &str, i32, &[(u32, u32)])] = &[
-    (1, "Severance", 2022, &[(1, 1), (1, 2), (1, 3)]),
-    (2, "The Boys", 2019, &[(1, 1), (1, 2)]),
+struct ProviderShow {
+    id: u32,
+    name: &'static str,
+    year: i32,
+    episodes: &'static [(u32, u32)],
+}
+
+const PROVIDER_SHOWS: &[ProviderShow] = &[
+    ProviderShow {
+        id: 1,
+        name: "Severance",
+        year: 2022,
+        episodes: &[(1, 1), (1, 2), (1, 3)],
+    },
+    ProviderShow {
+        id: 2,
+        name: "The Boys",
+        year: 2019,
+        episodes: &[(1, 1), (1, 2)],
+    },
 ];
 
 fn provider_show(id: u32) -> Option<serde_json::Value> {
-    let (id, name, year, _) = PROVIDER_SHOWS.iter().find(|show| show.0 == id)?;
+    let show = PROVIDER_SHOWS.iter().find(|show| show.id == id)?;
     Some(serde_json::json!({
-        "id": id, "name": name, "type": "Scripted", "language": "English", "genres": [],
-        "status": "Running", "premiered": format!("{year}-02-18"),
+        "id": show.id, "name": show.name, "type": "Scripted", "language": "English", "genres": [],
+        "status": "Running", "premiered": format!("{}-02-18", show.year),
     }))
 }
 
@@ -172,8 +188,8 @@ impl Tvmaze {
             Ok(Json(serde_json::Value::Array(
                 PROVIDER_SHOWS
                     .iter()
-                    .filter(|show| show.1.to_lowercase() == q)
-                    .filter_map(|show| provider_show(show.0))
+                    .filter(|show| show.name.to_lowercase() == q)
+                    .filter_map(|show| provider_show(show.id))
                     .map(|show| serde_json::json!({ "score": 0.9, "show": show }))
                     .collect(),
             )))
@@ -190,18 +206,19 @@ impl Tvmaze {
             UrlPath(id): UrlPath<u32>,
         ) -> Result<Json<serde_json::Value>, StatusCode> {
             state.episode_lookups.fetch_add(1, Ordering::SeqCst);
-            let (_, _, year, list) = PROVIDER_SHOWS
+            let show = PROVIDER_SHOWS
                 .iter()
-                .find(|show| show.0 == id)
+                .find(|show| show.id == id)
                 .ok_or(StatusCode::NOT_FOUND)?;
             Ok(Json(serde_json::Value::Array(
-                list.iter()
+                show.episodes
+                    .iter()
                     .map(|(season, number)| {
                         serde_json::json!({
                             "id": id * 1000 + season * 100 + number,
                             "name": format!("Episode {number}"),
                             "season": season, "number": number, "type": "regular",
-                            "airdate": format!("{year}-03-{number:02}"),
+                            "airdate": format!("{}-03-{number:02}", show.year),
                         })
                     })
                     .collect(),
