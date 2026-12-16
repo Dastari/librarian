@@ -104,6 +104,9 @@ pub struct TestAppOptions {
     pub torrent_seed_ratio_limit: f64,
     pub torrent_seed_time_minutes: i64,
     pub torrent_remove_after_import: bool,
+    /// The sources credential key (base64). A fresh random key when `None`; a test that seals
+    /// something with the server's key (restore verification) passes a known synthetic one.
+    pub credential_key: Option<String>,
 }
 
 impl Default for TestAppOptions {
@@ -122,6 +125,7 @@ impl Default for TestAppOptions {
             torrent_seed_ratio_limit: 0.0,
             torrent_seed_time_minutes: 0,
             torrent_remove_after_import: false,
+            credential_key: None,
         }
     }
 }
@@ -248,7 +252,10 @@ impl TestApp {
                 repository_path: root.join("backups"),
             })
             .add_service(SourcesServiceConfig::with_key(
-                CredentialEncryption::generate_key(),
+                options
+                    .credential_key
+                    .clone()
+                    .unwrap_or_else(CredentialEncryption::generate_key),
             ))
             .add_service(LibraryScanServiceConfig::default());
 

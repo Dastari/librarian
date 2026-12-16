@@ -12,7 +12,9 @@
 //! - **Imports**: the newest completed and failed imports (`Torrent.postProcessStatus`).
 //! - **Scans**: running, queued and recently finished `LibraryScanRun`s, with stalls.
 //! - **Probes and transcodes**: the library scan and transcode services' own health.
-//! - **Backup and restore verification**: the newest snapshot and the last recorded restore check.
+//! - **Backup and restore verification**: the newest snapshot, and the last restore drill recorded
+//!   by `librarian backup check --record-for`, trusted only when its seal matches this server's
+//!   credential key (`services::restore_verification`).
 //!
 //! Every check has an explicit state. `Unknown` means nothing has been recorded yet; `Stale`
 //! means the last reading is too old to trust; `Unavailable` means the signal could not be read
@@ -45,6 +47,7 @@ use crate::services::acquisition_readiness::{
     self, AcquisitionReadiness, ReadinessArea, ReadinessLevel, SourceFacts,
 };
 use crate::services::manager::{HealthStatus, ServiceHealth};
+use crate::services::restore_verification::{self, RecordStatus};
 use crate::services::storage_capacity::human_bytes;
 
 // ===========================================================================
@@ -95,8 +98,8 @@ pub const IMPORT_WINDOWS_DAYS: [i64; 3] = [1, 7, 30];
 pub const BACKUP_STALE_AFTER: chrono::Duration = chrono::Duration::days(7);
 /// A restore check older than this is stale.
 pub const RESTORE_STALE_AFTER: chrono::Duration = chrono::Duration::days(90);
-/// The setting where a restore drill records its result (see design.md "System health").
-pub const SETTING_RESTORE_VERIFICATION: &str = "backup.restore_verification";
+/// The setting where a restore drill records its sealed result (`services::restore_verification`).
+pub const SETTING_RESTORE_VERIFICATION: &str = restore_verification::SETTING_KEY;
 
 /// Rows read per query; reports never page further.
 const QUERY_LIMIT: i64 = 200;
@@ -1137,68 +1140,71 @@ pub fn backup_check(facts: &BackupFacts, now: DateTime<Utc>) -> HealthCheck {
     check.fix(FIX_BACKUP, "Open backup settings")
 }
 
-/// The result of the last restore drill, as recorded in [`SETTING_RESTORE_VERIFICATION`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RestoreVerificationFacts {
-    pub at: Option<DateTime<Utc>>,
-    pub ok: bool,
-    pub detail: Option<String>,
-}
-
-/// `{"at": "...", "ok": true, "detail": "..."}`. Anything else is treated as not recorded.
-pub fn parse_restore_verification(value: Option<&str>) -> Option<RestoreVerificationFacts> {
-    let json: serde_json::Value = serde_json::from_str(value?).ok()?;
-    let ok = json.get("ok")?.as_bool()?;
-    Some(RestoreVerificationFacts {
-        at: parse_time(json.get("at").and_then(|at| at.as_str())),
-        ok,
-        detail: json
-            .get("detail")
-            .and_then(|detail| detail.as_str())
-            .map(str::to_string),
-    })
-}
-
-pub fn restore_check(facts: Option<&RestoreVerificationFacts>, now: DateTime<Utc>) -> HealthCheck {
+/// The last restore drill, judged from [`SETTING_RESTORE_VERIFICATION`] with this server's
+/// credential key (`services::restore_verification`). Only a record sealed by
+/// `librarian backup check --record-for` with this server's key counts; a value written through
+/// the generic settings API never does, whatever it claims.
+pub fn restore_check(status: &RecordStatus, now: DateTime<Utc>) -> HealthCheck {
     let area = HealthArea::RestoreVerification;
-    let check = match facts {
-        None => HealthCheck::new(
+    let check = match status {
+        RecordStatus::Missing => HealthCheck::new(
             area,
             HealthState::Unknown,
             "No restore has been verified",
         )
         .with_detail(
-            "This server has no record of a restore drill: a backup restored into a staging copy and checked with `librarian backup check`. Verifying a snapshot's files does not count. Until a drill is recorded, backups are not known to restore.",
+            "This server has no record of a restore drill: a backup restored into a staging copy and checked with `librarian backup check --record-for`. Verifying a snapshot's files does not count. Until a drill is recorded, backups are not known to restore.",
         ),
-        Some(facts) if !facts.ok => HealthCheck::new(
+        RecordStatus::Untrusted(reason) => HealthCheck::new(
             area,
-            HealthState::Failed,
-            "The last restore check failed",
+            HealthState::Warning,
+            "The recorded restore check cannot be trusted",
+        )
+        .with_detail(format!(
+            "{} Run a restore drill with `librarian backup check --record-for`.",
+            reason.explain()
+        )),
+        RecordStatus::CannotConfirm => HealthCheck::new(
+            area,
+            HealthState::Unavailable,
+            "The recorded restore check cannot be confirmed",
         )
         .with_detail(
-            facts
-                .detail
-                .clone()
-                .unwrap_or_else(|| "The restored copy was not usable.".to_string()),
+            "A restore check is recorded, but this server has no credential key configured (LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE) to confirm its seal with.",
+        ),
+        RecordStatus::Trusted(record) if !record.ok => HealthCheck::new(
+            area,
+            HealthState::Failed,
+            format!(
+                "The last restore check failed {} ago",
+                human_age(now - record.at)
+            ),
         )
-        .observed(facts.at),
-        Some(facts) => match facts.at {
-            Some(at) if now - at > RESTORE_STALE_AFTER => HealthCheck::new(
+        .with_detail(if record.detail.is_empty() {
+            "The restored copy was not usable.".to_string()
+        } else {
+            record.detail.clone()
+        })
+        .observed(Some(record.at)),
+        RecordStatus::Trusted(record) if now - record.at > RESTORE_STALE_AFTER => {
+            HealthCheck::new(
                 area,
                 HealthState::Stale,
-                format!("A restore was last verified {} ago", human_age(now - at)),
+                format!(
+                    "A restore was last verified {} ago",
+                    human_age(now - record.at)
+                ),
             )
-            .with_detail("Verify a recent backup again."),
-            Some(at) => HealthCheck::new(
-                area,
-                HealthState::Healthy,
-                format!("A restore was verified {} ago", human_age(now - at)),
-            )
-            .with_detail(facts.detail.clone().unwrap_or_default()),
-            None => HealthCheck::new(area, HealthState::Stale, "A restore was verified")
-                .with_detail("When is not recorded; verify a recent backup again."),
+            .with_detail("Verify a recent backup again.")
+            .observed(Some(record.at))
         }
-        .observed(facts.at),
+        RecordStatus::Trusted(record) => HealthCheck::new(
+            area,
+            HealthState::Healthy,
+            format!("A restore was verified {} ago", human_age(now - record.at)),
+        )
+        .with_detail(record.detail.clone())
+        .observed(Some(record.at)),
     };
     check.fix(FIX_BACKUP, "Open backup settings")
 }
@@ -1614,14 +1620,15 @@ pub async fn gather(
         &[HealthArea::Backup, HealthArea::RestoreVerification],
         async {
             let facts = read_backup(manager).await;
-            let restore = parse_restore_verification(
-                read_setting(db, SETTING_RESTORE_VERIFICATION)
-                    .await?
-                    .as_deref(),
-            );
+            let stored = read_setting(db, SETTING_RESTORE_VERIFICATION).await?;
+            let sources = manager.get_sources().await;
+            let key = sources
+                .as_deref()
+                .and_then(|sources| sources.configured_credential_key());
+            let restore = restore_verification::read(stored.as_deref(), key, now);
             Ok(vec![
                 backup_check(&facts, now),
-                restore_check(restore.as_ref(), now),
+                restore_check(&restore, now),
             ])
         },
     );

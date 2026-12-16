@@ -1,11 +1,32 @@
-import { screen } from "@testing-library/react";
+import { act, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SystemHealthDocument, type SystemHealthQuery } from "@/graphql/generated/graphql";
 import { renderWithProviders } from "@/test";
 
 import { SystemHealthSettings } from "../SystemHealthSettings";
+
+// The signed-in person's role, switchable mid-test the way a session reconciliation changes it.
+const role = vi.hoisted(() => {
+  let admin = true;
+  const listeners = new Set<() => void>();
+  return {
+    isAdmin: () => admin,
+    set(next: boolean) {
+      admin = next;
+      listeners.forEach((listener) => listener());
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+  };
+});
+vi.mock("@/lib/auth/useSession", async () => {
+  const { useSyncExternalStore } = await import("react");
+  return { useIsAdmin: () => useSyncExternalStore(role.subscribe, role.isAdmin, role.isAdmin) };
+});
 
 type Check = SystemHealthQuery["systemHealth"]["checks"][number];
 
@@ -38,6 +59,7 @@ const report = (checks: Array<ReturnType<typeof check>>, refresh: boolean, fromC
 });
 
 describe("SystemHealthSettings", () => {
+  beforeEach(() => role.set(true));
   it("lists problems by area with their state, detail and a scoped fix link", async () => {
     const failing: Array<ReturnType<typeof check>> = [
       check({ area: "NAS", state: "FAILED", title: "NAS could not be reached", detail: "connection timed out", fixPath: "/settings/network-shares", fixLabel: "Test the connection" }),
@@ -70,5 +92,67 @@ describe("SystemHealthSettings", () => {
     await userEvent.click(screen.getByRole("button", { name: "Check again" }));
     expect(await screen.findByText("Everything is working")).toBeInTheDocument();
     expect(refreshed).toHaveBeenCalledTimes(1);
+  });
+
+  it("never asks for or shows the report to a signed-in member", async () => {
+    role.set(false);
+    const asked = vi.fn(() => report([check({ title: "NAS is reachable" })], false).result);
+    await renderWithProviders(<SystemHealthSettings />, {
+      mocks: [
+        { request: { query: SystemHealthDocument, variables: { refresh: false } }, result: asked },
+        { request: { query: SystemHealthDocument, variables: { refresh: true } }, result: asked },
+      ],
+    });
+    expect(await screen.findByText("Only administrators can see system health")).toBeInTheDocument();
+    expect(screen.queryByText("NAS is reachable")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Check again" })).not.toBeInTheDocument();
+    expect(asked).not.toHaveBeenCalled();
+  });
+
+  it("drops a report already on screen once the person is no longer an administrator", async () => {
+    await renderWithProviders(<SystemHealthSettings />, { mocks: [report([check({ title: "NAS is reachable" })], false)] });
+    expect(await screen.findByText("NAS is reachable")).toBeInTheDocument();
+    act(() => role.set(false));
+    expect(await screen.findByText("Only administrators can see system health")).toBeInTheDocument();
+    expect(screen.queryByText("NAS is reachable")).not.toBeInTheDocument();
+  });
+
+  it("drops the report when the server refuses a refresh", async () => {
+    await renderWithProviders(<SystemHealthSettings />, {
+      mocks: [
+        report([check({ title: "NAS is reachable" })], false),
+        {
+          request: { query: SystemHealthDocument, variables: { refresh: true } },
+          result: { errors: [{ message: "Role 'admin' required", extensions: { code: "FORBIDDEN" } }] as never },
+        },
+      ],
+    });
+    expect(await screen.findByText("NAS is reachable")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Check again" }));
+    expect(await screen.findByText("Only administrators can see system health")).toBeInTheDocument();
+    expect(screen.queryByText("NAS is reachable")).not.toBeInTheDocument();
+  });
+
+  it("tells missing, stale, failed and untrusted restore checks apart", async () => {
+    // The states the server gives the shared restore verification fixtures
+    // (backend/src/services/restore_verification_fixtures.json).
+    const restore: Array<ReturnType<typeof check>> = [
+      check({ area: "RESTORE_VERIFICATION", state: "UNKNOWN", title: "No restore has been verified" }),
+      check({ area: "RESTORE_VERIFICATION", state: "STALE", title: "A restore was last verified 4 months ago" }),
+      check({ area: "RESTORE_VERIFICATION", state: "FAILED", title: "The last restore check failed 28 hours ago" }),
+      check({ area: "RESTORE_VERIFICATION", state: "WARNING", title: "The recorded restore check cannot be trusted" }),
+    ];
+    await renderWithProviders(<SystemHealthSettings />, { mocks: [report(restore, false)] });
+    expect(await screen.findByRole("heading", { name: "Restore verification" })).toBeInTheDocument();
+    for (const [title, label] of [
+      ["No restore has been verified", "Unknown"],
+      ["A restore was last verified 4 months ago", "Out of date"],
+      ["The last restore check failed 28 hours ago", "Failed"],
+      ["The recorded restore check cannot be trusted", "Needs attention"],
+    ] as const) {
+      const row = screen.getByText(title).closest("[data-health-state]");
+      expect(row?.textContent).toContain(label);
+    }
+    expect(screen.queryByText("Healthy")).not.toBeInTheDocument();
   });
 });

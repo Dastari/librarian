@@ -502,37 +502,142 @@ fn backup_age_and_availability() {
     );
 }
 
+/// The shared fixtures (`restore_verification_fixtures.json`), which the drill's writer (#100) is
+/// tested against too, give the state each stored value must show.
 #[test]
-fn restore_verification_is_unknown_until_recorded() {
-    assert_eq!(restore_check(None, now()).state, HealthState::Unknown);
-    assert_eq!(parse_restore_verification(Some("garbage")), None);
-    assert_eq!(parse_restore_verification(Some(r#"{"at":"x"}"#)), None);
+fn restore_verification_follows_the_shared_fixtures() {
+    use crate::services::restore_verification::tests::{fixtures, read_case};
+    let fixtures = fixtures();
+    assert_eq!(fixtures.now, now());
+    for case in &fixtures.cases {
+        let name = case["name"].as_str().unwrap();
+        let check = restore_check(&read_case(&fixtures, case), fixtures.now);
+        let expected = match case["health"].as_str().unwrap() {
+            "HEALTHY" => HealthState::Healthy,
+            "UNKNOWN" => HealthState::Unknown,
+            "STALE" => HealthState::Stale,
+            "WARNING" => HealthState::Warning,
+            "UNAVAILABLE" => HealthState::Unavailable,
+            "FAILED" => HealthState::Failed,
+            other => panic!("unknown state {other}"),
+        };
+        assert_eq!(check.state, expected, "{name}: {check:?}");
+        assert_eq!(check.fix_path.as_deref(), Some(FIX_BACKUP), "{name}");
+        if case["status"] == "trusted" {
+            if expected == HealthState::Stale {
+                assert_eq!(
+                    check.detail.as_deref(),
+                    Some("Verify a recent backup again."),
+                    "{name}: a stale drill asks for a fresh verification"
+                );
+            } else {
+                assert_eq!(
+                    check.detail.as_deref(),
+                    case["detail"].as_str(),
+                    "{name}: the drill's own summary is shown"
+                );
+            }
+            let observed_at: DateTime<Utc> = check
+                .observed_at
+                .as_deref()
+                .expect("trusted restore check should carry observed_at")
+                .parse()
+                .unwrap();
+            let expected_at: DateTime<Utc> = case["at"].as_str().unwrap().parse().unwrap();
+            assert_eq!(
+                observed_at, expected_at,
+                "{name}: observed_at matches the sealed timestamp"
+            );
+        } else {
+            assert_eq!(
+                check.observed_at, None,
+                "{name}: an untrusted time is never shown"
+            );
+        }
+    }
+}
 
-    let failed = parse_restore_verification(Some(
-        r#"{"at":"2026-12-15T12:00:00Z","ok":false,"detail":"2 source credentials are under another key"}"#,
-    ));
-    let check = restore_check(failed.as_ref(), now());
-    assert_eq!(check.state, HealthState::Failed);
-    assert_eq!(
-        check.detail.as_deref(),
-        Some("2 source credentials are under another key")
+#[test]
+fn missing_stale_failed_and_untrusted_records_read_differently() {
+    use crate::services::restore_verification::{RestoreVerification, UntrustedReason};
+    let missing = restore_check(&RecordStatus::Missing, now());
+    let failed = restore_check(
+        &RecordStatus::Trusted(RestoreVerification {
+            at: now() - chrono::Duration::days(1),
+            ok: false,
+            detail: String::new(),
+        }),
+        now(),
     );
+    let stale = restore_check(
+        &RecordStatus::Trusted(RestoreVerification {
+            at: now() - chrono::Duration::days(91),
+            ok: true,
+            detail: "ready".into(),
+        }),
+        now(),
+    );
+    let fresh = restore_check(
+        &RecordStatus::Trusted(RestoreVerification {
+            at: now() - chrono::Duration::days(89),
+            ok: true,
+            detail: "ready".into(),
+        }),
+        now(),
+    );
+    let claim = restore_check(&RecordStatus::Untrusted(UntrustedReason::NotARecord), now());
+    assert_eq!(
+        [
+            missing.state,
+            failed.state,
+            stale.state,
+            fresh.state,
+            claim.state
+        ],
+        [
+            HealthState::Unknown,
+            HealthState::Failed,
+            HealthState::Stale,
+            HealthState::Healthy,
+            HealthState::Warning
+        ]
+    );
+    assert_eq!(missing.title, "No restore has been verified");
+    assert_eq!(failed.title, "The last restore check failed 24 hours ago");
+    assert_eq!(
+        failed.detail.as_deref(),
+        Some("The restored copy was not usable.")
+    );
+    assert!(stale.title.starts_with("A restore was last verified"));
+    assert_eq!(claim.title, "The recorded restore check cannot be trusted");
+    assert!(claim.detail.unwrap().contains("--record-for"));
+}
 
-    let ok = parse_restore_verification(Some(r#"{"at":"2026-12-15T12:00:00Z","ok":true}"#));
-    let check = restore_check(ok.as_ref(), now());
-    assert_eq!(check.state, HealthState::Healthy);
-    assert_eq!(
-        check.observed_at.as_deref(),
-        Some("2026-12-15T12:00:00+00:00")
-    );
-
-    let old = parse_restore_verification(Some(r#"{"at":"2026-06-01T00:00:00Z","ok":true}"#));
-    assert_eq!(restore_check(old.as_ref(), now()).state, HealthState::Stale);
-    let undated = parse_restore_verification(Some(r#"{"ok":true}"#));
-    assert_eq!(
-        restore_check(undated.as_ref(), now()).state,
-        HealthState::Stale
-    );
+/// A generic setting claiming a verified restore, as any administrator could write through
+/// `createAppSetting`, is never healthy: with or without a date, a detail or a made-up seal.
+#[test]
+fn generic_setting_claims_of_a_healthy_restore_are_rejected() {
+    let key = crate::services::restore_verification::tests::fixtures().key;
+    for claim in [
+        r#"{"ok":true}"#,
+        r#"{"at":"2026-12-15T12:00:00Z","ok":true}"#,
+        r#"{"at":"2026-12-15T12:00:00Z","ok":true,"detail":"Restore verified"}"#,
+        r#"{"format":"librarian.restore-verification/1","at":"2026-12-15T12:00:00Z","ok":true,"detail":"x","seal":"deadbeef"}"#,
+        r#"{"format":"librarian.restore-verification/1","at":"2026-12-15T12:00:00Z","ok":true,"detail":"x"}"#,
+        "true",
+        "\"verified\"",
+    ] {
+        let status = restore_verification::read(Some(claim), Some(&key), now());
+        assert!(
+            matches!(status, RecordStatus::Untrusted(_)),
+            "{claim}: {status:?}"
+        );
+        assert_eq!(
+            restore_check(&status, now()).state,
+            HealthState::Warning,
+            "{claim}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -21,6 +21,7 @@
     "test:coverage": "vitest run --coverage",
     "test:e2e": "playwright test",
     "schema:pull": "node scripts/pull-schema.mjs",
+    "schema:check": "node scripts/check-schema.mjs",
     "pwa-assets": "node scripts/generate-pwa-assets.mjs",
     "film-graph": "node scripts/generate-film-graph.mjs",
     "audit:ci": "pnpm audit --audit-level=high"

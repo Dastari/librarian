@@ -3355,6 +3355,17 @@ changed to answer it: every area reads what the server already records.
   ffmpeg presence, stopped workers, and any resource summary the transcoder puts in its message), plus failed analyses
   in each library's newest run. *Backup*: the newest snapshot. *Restore verification*: the last restore drill, kept apart from backup: a snapshot
   existing, or its files passing `verifyBackupSnapshot`, never makes restore verification healthy.
+- **Restore verification is a sealed record** (`services::restore_verification`, shared with the drill's writer in the
+  backup/recovery work). `librarian backup check --database <RESTORED> --record-for <INSTANCE_DATABASE>` stores
+  `{"format": "librarian.restore-verification/1", "at", "ok", "detail", "seal"}` in `backup.restore_verification`; the
+  seal is HMAC-SHA256 over `[format, at, ok, detail]` with a key derived from the credential key configured outside
+  the database (`LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE`, never the legacy database key), which GraphQL cannot read. The
+  report reads it with that key: nothing stored is `UNKNOWN`; a sealed success is `HEALTHY`, or `STALE` after 90 days;
+  a sealed failure (not ready, or a copy that could not be read) is `FAILED` with the drill's counts-only detail; a
+  value that is not a sealed record (a generic `createAppSetting`/`updateAppSetting` claim such as `{"ok": true}`), a
+  seal that does not match (edited, hand-made, another installation, or a rotated key), a missing field, or a time
+  more than 5 minutes ahead is `WARNING` ("cannot be trusted") and its claims and time are not shown; a server with no
+  configured key reports `UNAVAILABLE`. `restore_verification_fixtures.json` holds the synthetic cases both sides test.
 - **States.** `HEALTHY`; `UNKNOWN` (nothing recorded yet: no import, no scan, no restore drill, a share never tested);
   `STALE` (the last reading is too old to trust: a share not confirmed for 24 h, free space not read for 40 min, no
   sweep for two intervals plus 15 min, a backup older than 7 days, a restore drill older than 90 days); `WARNING`;
@@ -3368,16 +3379,18 @@ changed to answer it: every area reads what the server already records.
   any `user:password@` in a `scheme://` address, including SMB; whitespace is folded and text is cut to 240 characters.
   Credential values are never read into the report, and the storage guard's list of downloads it paused
   (`storage_guard.paused_downloads`) is not read at all.
+- **Administrators only.** `systemHealth` calls `require_admin` before reading the cache, so a signed-in member is
+  refused (`FORBIDDEN`) whether or not a report is cached and whether or not they ask for a refresh, and their request
+  never gathers or replaces the cached report. The web screen skips the query for anyone but an administrator and
+  drops a report on screen when the role changes or the server refuses a refresh.
 - **Bounded cost.** Each area has an 8 s deadline and every query is limited (200 rows; more servers, volumes or scans
   than 12 in one area fold into one "N more" line). A report is reused for 30 s; `refresh: true` gathers again only
   when the last gathering is at least 10 s old (`refreshAfterSeconds` says when), and concurrent requests wait for one
   gathering. The screen re-reads every 60 s while it is open.
 - **Integration points still open.** Scan progress uses the run's `updatedAt` as its activity time and has no item
   counts; when `LibraryScanRun` gains `lastActivityAt`, `stageProcessed` and `stageTotal` (the scan reliability work),
-  `ScanRunFacts.last_activity_at`/`stage_progress` should read them. Restore verification reads an optional
-  `backup.restore_verification` setting, `{"at": RFC 3339, "ok": bool, "detail": string}`, which the restore drill
-  (`librarian backup restore` / `backup check` and their recovery report, the backup/recovery work) should write when it
-  runs against this installation's database; today that report is printed only, so the state is `UNKNOWN`. Missing
+  `ScanRunFacts.last_activity_at`/`stage_progress` should read them. Until the backup/recovery work that writes
+  sealed restore records (`backup check --record-for`) is merged, restore verification stays `UNKNOWN`. Missing
   required source credentials are no longer named here (that needs decryption); Settings › Downloads' readiness still
   names them. Imports cover torrents only; Usenet downloads are not counted yet. NAS reachability is the last recorded
   result, so a share that goes down between uses shows only once the next read or test fails.

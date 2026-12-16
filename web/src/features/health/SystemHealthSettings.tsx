@@ -7,6 +7,8 @@ import { Notice } from "glass-ux/notice";
 import { useState } from "react";
 
 import { SystemHealthDocument, type SystemHealthQuery } from "@/graphql/generated/graphql";
+import { useIsAdmin } from "@/lib/auth/useSession";
+import { isForbiddenError, isUnauthorizedError } from "@/lib/graphql/errors";
 
 import { SettingsLoadError } from "../settings/SettingsLoadError";
 import { SettingsPage, SettingsSection } from "../settings/SettingsSection";
@@ -51,27 +53,46 @@ function CheckRow({ check }: { check: Check }) {
 /**
  * What is wrong with the server and where to fix it: shares, free space, downloads, sources, the
  * scheduler, imports, scans, analysis, transcoding, backups and restore checks (design.md "System
- * health"). Administrators only; the server enforces it too.
+ * health"). Administrators only; the server enforces it too. A report is shown only while the
+ * signed-in person is an administrator and the server has not refused them: a cached or earlier
+ * report is dropped as soon as either stops being true.
  */
 export function SystemHealthSettings() {
+  const isAdmin = useIsAdmin();
   const { data, previousData, error, refetch } = useQuery(SystemHealthDocument, {
     variables: { refresh: false },
     fetchPolicy: "cache-and-network",
-    pollInterval: HEALTH_POLL_MS,
+    pollInterval: isAdmin ? HEALTH_POLL_MS : 0,
     notifyOnNetworkStatusChange: false,
+    skip: !isAdmin,
   });
   const [refreshing, setRefreshing] = useState<"idle" | "pending" | "success" | "error">("idle");
-  const report = (data ?? previousData)?.systemHealth;
+  const [refused, setRefused] = useState(false);
+  const denied = !isAdmin || refused || isForbiddenError(error) || isUnauthorizedError(error);
+  const report = denied ? undefined : (data ?? previousData)?.systemHealth;
 
   const refresh = async () => {
     setRefreshing("pending");
     try {
       await refetch({ refresh: true });
       setRefreshing("success");
-    } catch {
+    } catch (failure) {
+      if (isForbiddenError(failure as never) || isUnauthorizedError(failure as never)) setRefused(true);
       setRefreshing("error");
     }
   };
+
+  if (denied) {
+    return (
+      <SettingsPage>
+        <section aria-label="Overall health" className="settings-measure flex flex-col gap-2">
+          <Notice tone="warning" title="Only administrators can see system health">
+            Sign in with an administrator account to check the server.
+          </Notice>
+        </section>
+      </SettingsPage>
+    );
+  }
 
   const summary = report ? overallSummary(report.checks) : null;
   return (
