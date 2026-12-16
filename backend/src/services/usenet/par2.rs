@@ -105,14 +105,19 @@ fn mul_add(target: &mut [u8], source: &[u8], factor: u16) {
     }
     let t = tables();
     let log_factor = t.log[factor as usize] as u32;
-    for (out, input) in target.chunks_exact_mut(2).zip(source.chunks_exact(2)) {
-        let word = u16::from_le_bytes([input[0], input[1]]);
+    for (out, input) in target
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(source.as_chunks::<2>().0)
+    {
+        let word = u16::from_le_bytes(*input);
         if word == 0 {
             continue;
         }
         let product = t.antilog[((t.log[word as usize] as u32 + log_factor) % 65535) as usize];
-        let current = u16::from_le_bytes([out[0], out[1]]) ^ product;
-        out.copy_from_slice(&current.to_le_bytes());
+        let current = u16::from_le_bytes(*out) ^ product;
+        *out = current.to_le_bytes();
     }
 }
 
