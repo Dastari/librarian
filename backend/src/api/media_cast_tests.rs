@@ -1104,6 +1104,7 @@ async fn dlna_direct_stream_serves_head_range_dlna_headers_and_enforces_grants()
     f.services.stop_all().await.unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn dlna_progressive_stream_enforces_grants_headers_streaming_and_slot_limits() {
     use std::os::unix::fs::PermissionsExt;

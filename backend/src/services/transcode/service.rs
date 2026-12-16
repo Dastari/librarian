@@ -516,7 +516,7 @@ impl TranscodeService {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn set_progressive_limits_for_test(
         &mut self,
         max_concurrent: usize,
@@ -671,7 +671,7 @@ async fn reaper_loop(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
