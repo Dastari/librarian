@@ -1,0 +1,79 @@
+name: Feature request
+description: Propose a new capability or user-facing enhancement.
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before proposing a feature, check `docs/design.md`, `README.md`, and open issues to confirm scope and avoid duplicates.
+
+        **Security & privacy:** Never include credentials, secrets, tokens, or private host data.
+
+  - type: dropdown
+    id: domain
+    attributes:
+      label: Primary domain
+      description: Helps assign one owner and group related issues into a domain PR batch.
+      options:
+        - Playback, streaming and casting
+        - Acquisition, downloads and indexers
+        - Library scanning, matching and organisation
+        - Web UI and Glass UX
+        - GraphQL API and entity schema
+        - Account security, auth and privileged actions
+        - Backup, recovery, storage and system health
+        - Packaging, systemd deployment and releases
+        - CI, tooling, workflow and documentation
+        - Other / cross-domain
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or user need
+      description: Describe the workflow gap or user problem this feature solves.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behaviour and scope
+      description: Describe the intended behaviour, UI/API surface, and explicit out-of-scope boundaries.
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria and verification
+      description: How should reviewers verify the feature (unit/integration tests, E2E checks, docs, or manual validation)?
+      placeholder: |
+        - [ ] Behaviour / contract requirement 1
+        - [ ] Automated test coverage
+    validations:
+      required: true
+
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies, batching, and cross-domain impact
+      description: List related issues that belong in the same domain PR batch, upstream prerequisites, or contracts affected (GraphQL schema, migrations/entity sync, env vars, deploy scripts).
+      placeholder: |
+        - Related issues in same domain batch:
+        - Upstream blockers (`Depends on #...`):
+        - Cross-domain impact:
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: I checked existing issues and `docs/design.md` to avoid duplicates.
+          required: true
+        - label: This proposal contains no credentials, secrets, tokens, or private host details.
+          required: true

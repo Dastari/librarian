@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/Dastari/librarian/security/policy
+    about: Read SECURITY.md before reporting security issues. Never post credentials, tokens, keys, or live host data in public issues.
+  - name: Contributor & domain PR workflow
+    url: https://github.com/Dastari/librarian/blob/main/CONTRIBUTING.md
+    about: How issues are grouped into single-owner domain PR batches, tested, integrated, and released.
