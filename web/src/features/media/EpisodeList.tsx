@@ -3,7 +3,7 @@ import { useApolloClient, useMutation } from "@apollo/client/react";
 import { ActionBar, ActionContextMenu, ActionMenu, defineActions, type ActionSet } from "glass-ux/actions";
 import { Badge } from "glass-ux/badge";
 import { createDataTableColumns, filters, NumericCell, TextCell, TwoLineCell } from "glass-ux/data-table";
-import { IconBookmark, IconCheck, IconCopy, IconDownload, IconEye, IconEyeOff, IconPlay } from "glass-ux/icons";
+import { IconBookmark, IconCheck, IconCopy, IconDownload, IconEye, IconEyeOff, IconInfo, IconPlay } from "glass-ux/icons";
 import { MeterCell } from "glass-ux/meter-cell";
 import { Progress } from "glass-ux/progress";
 import { Surface } from "glass-ux/surface";
@@ -14,6 +14,7 @@ import { Artwork, ASPECT } from "@/components/ui/Artwork";
 import { MediaRow } from "@/components/ui/MediaRow";
 import { LoadedDataTable } from "@/components/ui/LoadedDataTable";
 import { TableBulkActions } from "@/components/ui/TableBulkActions";
+import { openFileDialog } from "@/features/files/fileDialog";
 import { useTitleCredits } from "@/features/people/CastAndCrew";
 import { castOf, crewLine } from "@/features/people/credits";
 import { useArtworkAction } from "@/features/artwork/useArtworkAction";
@@ -263,6 +264,11 @@ export function EpisodeList({ focusEpisodeId, episodes, statuses, progressByFile
       visible: (rows) => rows.length === 1 && Boolean(rows[0]?.mediaFileId),
       disabledReason: () => playbackUnavailable,
       run: ([episode]) => { if (episode?.mediaFileId) onPlay(episode); },
+    },
+    {
+      id: "file-details", label: "File details", icon: IconInfo, group: "open", priority: 2,
+      visible: (rows) => rows.length === 1 && Boolean(rows[0]?.mediaFileId),
+      run: ([episode]) => { if (episode?.mediaFileId) openFileDialog(episode.mediaFileId); },
     },
     ...queueActions,
     {

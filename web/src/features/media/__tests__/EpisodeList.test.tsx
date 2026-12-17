@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { useState, type ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import * as fileDialog from "@/features/files/fileDialog";
 import { ReleaseSearchDialog } from "@/features/downloads/ReleaseSearchDialog";
 import { EntityEpisodeUpdateDocument, EntityEpisodeUpdateManyDocument, EntityPlaybackProgressDeleteManyDocument, type ContentStatus, type PlaybackProgressFieldsFragment } from "@/graphql/generated/graphql";
 import { renderWithProviders } from "@/test";
@@ -167,11 +168,23 @@ describe("EpisodeList seasons", () => {
 
 /** A row's less common actions are in its menu. */
 async function chooseFromMenu(name: string, within_: HTMLElement = document.body) {
-  await userEvent.click(within(within_).getByRole("button", { name: /^More actions/ }));
+  await userEvent.click(within(within_).getByRole("button", { name: /^(More actions|Actions for )/ }));
   await userEvent.click(await screen.findByRole("menuitem", { name }));
 }
 
 describe("EpisodeList rows", () => {
+  it.each(["table", "row"] as const)("opens the linked file from the %s menu", async (view) => {
+    const open = vi.spyOn(fileDialog, "openFileDialog").mockImplementation(() => {});
+    try {
+      await mount([episode(1, 1, { mediaFileId: "file-1", title: "Pilot" })], [], vi.fn(), { view });
+      const target = view === "table" ? rowFor(1, 1) : screen.getByRole("article");
+      await chooseFromMenu("File details", target);
+      expect(open).toHaveBeenCalledWith("file-1");
+    } finally {
+      open.mockRestore();
+    }
+  });
+
   it("marks an episode wanted", async () => {
     const { called, mock } = singleMock("ep-1-1", { wanted: true });
     await mount([episode(1, 1)], [mock]);
@@ -404,6 +417,7 @@ describe("EpisodeList row view", () => {
     expect(onPlay).toHaveBeenCalledWith(playable);
     await userEvent.click(screen.getByRole("button", { name: /^S01E02 · Second/ }));
     const menu = await screen.findByRole("menu");
+    expect(within(menu).queryByRole("menuitem", { name: "File details" })).toBeNull();
     expect(within(menu).getByRole("menuitem", { name: "Find" })).toBeInTheDocument();
   });
 
