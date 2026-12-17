@@ -273,10 +273,22 @@ The existing SHA-256 manifest checksum binds the entire versioned identity, back
 references. The pinned restore preflight and adapter compare the **whole identity**, so changing
 either physical schema nor logical backup interpretation can pass, including in dry-run mode.
 Reviewed migration verifies all manifest/payload checksums, parses the supported identity version,
-and compares only its explicitly identified physical component to the current plan's physical
-source hash. The descriptor fingerprint is retained for restore compatibility; it is never treated
-as evidence of physical-schema equality. The reviewed-plan hash and ORM source recheck remain in
-force.
+and compares its attested live source physical hash to the current plan's physical source hash.
+The descriptor fingerprint is retained for restore compatibility; it is never treated as evidence of
+physical-schema equality. The reviewed-plan hash and ORM source recheck remain in force.
+
+SQLite databases created before `graphql-orm` 0.92 retain `DEFAULT (unixepoch())` on `TEXT`
+`created_at`/`updated_at` columns even after additive migrations, while fresh staging databases
+created on newer releases use `DEFAULT (strftime('%Y-%m-%dT%H:%M:%f000Z','now'))`. Both physical
+column order (already sorted by `SchemaModel::stable_hash`) and this exact ORM-retained timestamp
+default difference are normalized when computing the restore physical fingerprint so a migrated
+database can restore into a fresh staging target, while all column types, nullability, keys,
+non-timestamp defaults, constraints, and indexes remain strictly enforced. When a live database
+retains pre-0.92 timestamp defaults, backup creation seals the exact unnormalized live physical
+hash in authenticated manifest metadata (`librarian.backup/source_physical_schema_hash`) so
+`schema apply` still verifies the exact live source schema, and offline restore also accepts
+already-sealed pre-fix `librarian-schema-v1` snapshots whose physical hash matches the target's
+exact pre-0.92 equivalent.
 
 Descriptor-only snapshots created before this adapter fix have no physical-schema attestation.
 Their checksums can still be verified as full backups, but they cannot authorize a reviewed schema

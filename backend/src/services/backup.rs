@@ -46,7 +46,11 @@ use crate::services::storage::{
 
 #[path = "backup_schema.rs"]
 mod schema_identity;
-use schema_identity::{SchemaIdentity, canonical_backend};
+use schema_identity::{
+    SOURCE_PHYSICAL_SCHEMA_HASH_METADATA_KEY, SchemaIdentity, attested_source_physical_hash,
+    canonical_backend, canonical_restore_physical_schema, is_valid_schema_hash_component,
+    pre_092_physical_schema,
+};
 
 const INCREMENTAL_BACKUP_UNAVAILABLE_REASON: &str =
     "Incremental backups require the graphql-orm change-journal feature, which is not enabled";
@@ -251,7 +255,9 @@ impl BackupService {
 
     pub async fn create_full_backup(&self) -> Result<Option<BackupSnapshotSummary>> {
         let adapter =
-            LibrarianBackupDatabaseAdapter::new(self.db.clone(), self.app_version.clone());
+            LibrarianBackupDatabaseAdapter::for_backup(self.db.clone(), self.app_version.clone())
+                .await
+                .context("Failed to inspect database schema for full backup")?;
         let objects = self.object_index();
         let repository = self.repository.clone();
         let request = FullBackupRequest {
@@ -305,8 +311,8 @@ impl BackupService {
                 "Recovery target already used; discard it and start with a fresh empty target"
             );
         }
-        let adapter =
-            LibrarianBackupDatabaseAdapter::new(self.db.clone(), self.app_version.clone());
+        let db = self.db.clone();
+        let app_version = self.app_version.clone();
         let repository = self.repository.clone();
         let storage = self.storage.clone();
 
@@ -322,6 +328,8 @@ impl BackupService {
                 }
                 let manifest = load_manifest(&repository, snapshot_id).await?;
                 validate_full_restore_manifest(&manifest, snapshot_id)?;
+                let adapter =
+                    LibrarianBackupDatabaseAdapter::for_restore(db, app_version, &manifest).await?;
 
                 // Dry run checks every payload, chain and schema before either store changes.
                 run_restore_snapshot(&repository, &adapter, snapshot_id, RestoreContext::dry_run())
@@ -413,10 +421,11 @@ pub(crate) async fn verify_schema_migration_backup(
 ) -> Result<VerifiedSchemaBackup> {
     let (manifest, _) = verify_full_backup_manifest(repository_path, snapshot_id).await?;
     let identity = SchemaIdentity::parse(&manifest.graphql_orm_schema_hash)?;
-    if identity.physical_schema_hash != expected_source_schema_hash {
+    let source_physical_hash = attested_source_physical_hash(&identity, &manifest.metadata)?;
+    if source_physical_hash != expected_source_schema_hash {
         anyhow::bail!(
             "Backup physical schema hash {} does not match current source schema {}",
-            identity.physical_schema_hash,
+            source_physical_hash,
             expected_source_schema_hash
         );
     }
@@ -794,17 +803,116 @@ fn current_unix_timestamp() -> i64 {
 /// lets [`run_create_full_backup`]/[`run_restore_snapshot`] perform real full database
 /// backup/restore instead of only the stored-object backup handled by
 /// [`LibrarianBackupObjectIndex`].
+enum AdapterMode {
+    /// Default mode for direct adapter unit tests and emptiness checks.
+    #[cfg(test)]
+    Default,
+    /// Full backup creation: seals `librarian.backup/source_physical_schema_hash`
+    /// in manifest metadata whenever the live physical hash differs from the
+    /// canonical restore physical hash, and fails closed if the schema changes
+    /// before `schema_snapshot()` runs under the repository lock.
+    Backup {
+        expected_source_physical_hash: Option<String>,
+    },
+    /// Offline restore: validates manifest metadata; when restoring a verified
+    /// pre-fix `librarian-schema-v1` snapshot from a pre-0.92 migrated SQLite
+    /// database, re-verifies the exact pre-0.92 physical hash before emitting it.
+    Restore {
+        legacy_pre_092_physical_hash: Option<String>,
+    },
+}
+
 struct LibrarianBackupDatabaseAdapter {
     db: Database,
     migration_version: String,
+    mode: AdapterMode,
 }
 
 impl LibrarianBackupDatabaseAdapter {
+    #[cfg(test)]
     fn new(db: Database, migration_version: String) -> Self {
         Self {
             db,
             migration_version,
+            mode: AdapterMode::Default,
         }
+    }
+
+    async fn for_backup(db: Database, migration_version: String) -> Result<Self> {
+        let entities = entity_metadata();
+        let physical = DefaultBackend::introspect_schema(db.pool())
+            .await
+            .context("failed to inspect backup source schema")?;
+        let target = SchemaModel::from_entities(&entities);
+        let raw_physical_hash = physical.stable_hash();
+        let canonical_physical_hash =
+            canonical_restore_physical_schema(&physical, &target).stable_hash();
+        let expected_source_physical_hash =
+            (raw_physical_hash != canonical_physical_hash).then_some(raw_physical_hash);
+        Ok(Self {
+            db,
+            migration_version,
+            mode: AdapterMode::Backup {
+                expected_source_physical_hash,
+            },
+        })
+    }
+
+    async fn for_restore(
+        db: Database,
+        migration_version: String,
+        manifest: &BackupSnapshotManifest,
+    ) -> Result<Self> {
+        let mut legacy_pre_092_physical_hash = None;
+        if manifest.database_backend == "sqlite"
+            && !manifest
+                .metadata
+                .contains_key(SOURCE_PHYSICAL_SCHEMA_HASH_METADATA_KEY)
+            && let Ok(manifest_identity) = SchemaIdentity::parse(&manifest.graphql_orm_schema_hash)
+        {
+            let entities = entity_metadata();
+            let snapshot = db.schema_snapshot(migration_version.clone(), &entities);
+            if manifest_identity.descriptor_schema_hash == snapshot.schema_hash {
+                let physical = DefaultBackend::introspect_schema(db.pool())
+                    .await
+                    .context("failed to inspect restore target schema")?;
+                let target = SchemaModel::from_entities(&entities);
+                let coverage = db
+                    .schema()
+                    .plan_migration(
+                        "backup-schema-coverage",
+                        "validate backup entity coverage",
+                        &physical,
+                        &target,
+                    )
+                    .context("failed to validate restore target schema coverage")?;
+                if coverage.steps.is_empty() {
+                    let canonical_hash =
+                        canonical_restore_physical_schema(&physical, &target).stable_hash();
+                    let pre_092_hash = pre_092_physical_schema(&physical, &target).stable_hash();
+                    if manifest_identity.physical_schema_hash == pre_092_hash
+                        && pre_092_hash != canonical_hash
+                    {
+                        tracing::info!(
+                            service = "backup",
+                            snapshot_id = %manifest.snapshot_id,
+                            pre_092_physical_hash = %pre_092_hash,
+                            canonical_physical_hash = %canonical_hash,
+                            descriptor_schema_hash = %snapshot.schema_hash,
+                            "Accepted pre-0.92 SQLite text-timestamp schema identity for offline restore"
+                        );
+                        legacy_pre_092_physical_hash = Some(pre_092_hash);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            db,
+            migration_version,
+            mode: AdapterMode::Restore {
+                legacy_pre_092_physical_hash,
+            },
+        })
     }
 
     fn entities(&self) -> Vec<&'static graphql_orm::graphql::orm::EntityMetadata> {
@@ -821,13 +929,42 @@ impl LibrarianBackupDatabaseAdapter {
 #[async_trait]
 impl GraphqlOrmBackupAdapter for LibrarianBackupDatabaseAdapter {
     fn backup_metadata(&self) -> Result<BTreeMap<String, String>, BackupError> {
-        Ok(BTreeMap::new())
+        let mut metadata = BTreeMap::new();
+        if let AdapterMode::Backup {
+            expected_source_physical_hash: Some(hash),
+        } = &self.mode
+        {
+            metadata.insert(
+                SOURCE_PHYSICAL_SCHEMA_HASH_METADATA_KEY.to_string(),
+                hash.clone(),
+            );
+        }
+        Ok(metadata)
     }
 
     fn validate_restore_metadata(
         &self,
-        _metadata: &BTreeMap<String, String>,
+        metadata: &BTreeMap<String, String>,
     ) -> Result<(), BackupError> {
+        if let Some(raw) = metadata.get(SOURCE_PHYSICAL_SCHEMA_HASH_METADATA_KEY) {
+            if !is_valid_schema_hash_component(raw) {
+                return Err(BackupError::restore_metadata_rejected(
+                    SOURCE_PHYSICAL_SCHEMA_HASH_METADATA_KEY,
+                    "source physical schema hash must be 16 lowercase hexadecimal digits",
+                ));
+            }
+            if matches!(
+                self.mode,
+                AdapterMode::Restore {
+                    legacy_pre_092_physical_hash: Some(_)
+                }
+            ) {
+                return Err(BackupError::restore_metadata_rejected(
+                    SOURCE_PHYSICAL_SCHEMA_HASH_METADATA_KEY,
+                    "unexpected source physical schema hash override on legacy pre-0.92 restore",
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -867,10 +1004,43 @@ impl GraphqlOrmBackupAdapter for LibrarianBackupDatabaseAdapter {
                 operation: "Backup source schema does not match generated entity metadata; use a qualified recovery build matching that source schema".to_string(),
             });
         }
+        let raw_physical_hash = physical.stable_hash();
+        let canonical_physical_hash =
+            canonical_restore_physical_schema(&physical, &target).stable_hash();
+        let emitted_physical_hash = match &self.mode {
+            AdapterMode::Backup {
+                expected_source_physical_hash,
+            } => {
+                let actual_override =
+                    (raw_physical_hash != canonical_physical_hash).then_some(raw_physical_hash);
+                if &actual_override != expected_source_physical_hash {
+                    return Err(BackupError::UnsupportedOperation {
+                        operation: "Backup source physical schema changed before snapshot export; retry the backup".to_string(),
+                    });
+                }
+                canonical_physical_hash
+            }
+            AdapterMode::Restore {
+                legacy_pre_092_physical_hash: Some(expected_pre_092),
+            } => {
+                let actual_pre_092 = pre_092_physical_schema(&physical, &target).stable_hash();
+                if &actual_pre_092 != expected_pre_092 {
+                    return Err(BackupError::UnsupportedOperation {
+                        operation: "Restore target schema changed during preflight; discard staging and retry".to_string(),
+                    });
+                }
+                actual_pre_092
+            }
+            #[cfg(test)]
+            AdapterMode::Default => canonical_physical_hash,
+            AdapterMode::Restore {
+                legacy_pre_092_physical_hash: None,
+            } => canonical_physical_hash,
+        };
         Ok(GraphqlOrmBackupSchema {
             backend: backend.to_string(),
             migration_version: snapshot.migration_version,
-            schema_hash: SchemaIdentity::new(&physical.stable_hash(), &snapshot.schema_hash)
+            schema_hash: SchemaIdentity::new(&emitted_physical_hash, &snapshot.schema_hash)
                 .encode(),
         })
     }
