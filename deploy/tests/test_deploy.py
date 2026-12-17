@@ -65,8 +65,16 @@ def one(section: dict[str, list[str]], key: str) -> str:
 def backend_env_vars() -> set[str]:
     names: set[str] = set()
     pattern = re.compile(r'(?:env::var|env_var|env_bool)\(\s*"([A-Z][A-Z0-9_]*)"')
+    # Backup verification tries a list of key names in priority order.
+    fallback = re.compile(
+        r'for\s+(\w+)\s+in\s+\[([\s"A-Z0-9_,]+)\]\s*\{\s*'
+        r'if let Ok\(\w+\) = std::env::var\(\1\)'
+    )
     for path in BACKEND_SRC.rglob("*.rs"):
-        names.update(pattern.findall(path.read_text(errors="replace")))
+        source = path.read_text(errors="replace")
+        names.update(pattern.findall(source))
+        for _, keys in fallback.findall(source):
+            names.update(re.findall(r'"([A-Z][A-Z0-9_]*)"', keys))
     return names
 
 
@@ -156,8 +164,15 @@ class UnitHardeningTests(unittest.TestCase):
             "source-credential-key:/etc/librarian/credentials/source-credential-key",
         )
         self.assertIn(
-            "LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE=/run/credentials/%n/source-credential-key",
+            "LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE=/run/librarian-key-%n/source-credential-key",
             self.service["Environment"],
+        )
+        self.assertEqual(one(self.service, "RuntimeDirectory"), "librarian-key-%n")
+        self.assertEqual(one(self.service, "RuntimeDirectoryMode"), "0700")
+        self.assertEqual(
+            one(self.service, "ExecStartPre"),
+            "/usr/bin/install -m 0400 ${CREDENTIALS_DIRECTORY}/source-credential-key "
+            "${RUNTIME_DIRECTORY}/source-credential-key",
         )
         tmpfiles = (DEPLOY / "tmpfiles.d" / "librarian.conf").read_text()
         self.assertRegex(tmpfiles, r"(?m)^d\s+/etc/librarian/credentials\s+0700\s+root\s+root")
@@ -322,7 +337,7 @@ class EnvironmentExampleTests(unittest.TestCase):
 
 
 class HealthServer:
-    """A /healthz that reports healthy only while the fake binary marked as current is good."""
+    """A /api/healthz that reports healthy only while the fake binary marked as current is good."""
 
     def __init__(self, prefix: Path) -> None:
         self.prefix = prefix
@@ -332,10 +347,10 @@ class HealthServer:
             def do_GET(self) -> None:  # noqa: N802
                 current = prefix_ref / "current" / "librarian"
                 healthy = current.exists() and "BROKEN" not in current.read_text()
-                if self.path == "/healthz" and healthy:
+                if self.path == "/api/healthz" and healthy:
                     body = b'{"status":"healthy","version":"test"}'
                     self.send_response(200)
-                elif self.path == "/readyz":
+                elif self.path == "/api/readyz":
                     body = b'{"ready":true,"database":true}'
                     self.send_response(200)
                 else:
@@ -401,7 +416,7 @@ class ReleaseScriptTests(unittest.TestCase):
         path.write_text(f"#!/bin/sh\n# librarian {version}{' BROKEN' if broken else ''}\n")
         return path
 
-    def run_release(self, *args: str, health_url: str = "http://127.0.0.1:9/healthz", timeout: str = "4"):
+    def run_release(self, *args: str, health_url: str = "http://127.0.0.1:9/api/healthz", timeout: str = "4"):
         env = {
             **os.environ,
             "LIBRARIAN_PREFIX": str(self.prefix),
@@ -458,7 +473,7 @@ class ReleaseScriptTests(unittest.TestCase):
         self.run_release("install", str(self.binary("1.1.0")), "1.1.0")
         self.run_release("activate", "1.0.0")
         with HealthServer(self.prefix) as health:
-            result = self.run_release("upgrade", "1.1.0", health_url=f"{health.url}/healthz")
+            result = self.run_release("upgrade", "1.1.0", health_url=f"{health.url}/api/healthz")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.current(), "releases/1.1.0")
         self.assertEqual(self.previous(), "releases/1.0.0")
@@ -484,7 +499,7 @@ class ReleaseScriptTests(unittest.TestCase):
         self.run_release("install", str(self.binary("1.1.0", broken=True)), "1.1.0")
         self.run_release("activate", "1.0.0")
         with HealthServer(self.prefix) as health:
-            result = self.run_release("upgrade", "1.1.0", health_url=f"{health.url}/healthz", timeout="3")
+            result = self.run_release("upgrade", "1.1.0", health_url=f"{health.url}/api/healthz", timeout="3")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("rolled back to 1.0.0, which is healthy", result.stderr)
         self.assertEqual(self.current(), "releases/1.0.0")
@@ -497,7 +512,7 @@ class ReleaseScriptTests(unittest.TestCase):
         self.run_release("activate", "1.0.0")
         self.run_release("activate", "1.1.0")
         with HealthServer(self.prefix) as health:
-            result = self.run_release("rollback", health_url=f"{health.url}/healthz")
+            result = self.run_release("rollback", health_url=f"{health.url}/api/healthz")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.current(), "releases/1.0.0")
         self.assertEqual(self.previous(), "releases/1.1.0")
@@ -522,6 +537,9 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertIn("--property=User=librarian", args)
         self.assertIn("--property=EnvironmentFile=/etc/librarian/librarian.env", args)
         self.assertIn("--property=NoNewPrivileges=yes", args)
+        self.assertIn("--property=RuntimeDirectoryMode=0700", args)
+        self.assertIn("/usr/bin/install -m 0400", args[-4])
+        self.assertIn('LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE="$RUNTIME_DIRECTORY/source-credential-key"', args[-4])
         self.assertEqual(args[-3:], [str(self.prefix / "current" / "librarian"), "schema", "plan"])
 
 
@@ -796,7 +814,7 @@ class ManagedUpdaterTests(unittest.TestCase):
         (self.handoff_dir / "request.json").write_text(json.dumps(req))
         return req
 
-    def run_updater(self, command: str = "process", health_url: str = "http://127.0.0.1:9/healthz"):
+    def run_updater(self, command: str = "process", health_url: str = "http://127.0.0.1:9/api/healthz"):
         env = {
             **os.environ,
             "LIBRARIAN_PREFIX": str(self.prefix),
@@ -818,7 +836,7 @@ class ManagedUpdaterTests(unittest.TestCase):
     def test_verified_upgrade_backs_up_switches_checks_health_and_records_state(self) -> None:
         self.stage_upgrade("1.1.0")
         with HealthServer(self.prefix) as health:
-            result = self.run_updater(health_url=f"{health.url}/healthz")
+            result = self.run_updater(health_url=f"{health.url}/api/healthz")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(os.readlink(self.prefix / "current"), "releases/1.1.0")
         self.assertEqual(os.readlink(self.prefix / "previous"), "releases/1.0.0")
@@ -830,6 +848,28 @@ class ManagedUpdaterTests(unittest.TestCase):
         self.assertEqual(self.etc_file.read_text(), "LIBRARIAN_JWT_SECRET=preserved\n")
         calls = [c for c in self.calls.read_text().splitlines() if not c.startswith("is-active")]
         self.assertEqual(calls, ["stop librarian.service", "start librarian-backup.service", "start librarian.service"])
+
+    def test_retry_reuses_identical_verified_release(self) -> None:
+        self.stage_upgrade("1.1.0")
+        self.install_fake_release("1.1.0")
+        with HealthServer(self.prefix) as health:
+            result = self.run_updater(health_url=f"{health.url}/api/healthz")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(os.readlink(self.prefix / "current"), "releases/1.1.0")
+
+    def test_preinstalled_version_must_match_verified_archive_before_execution(self) -> None:
+        self.stage_upgrade("1.1.0")
+        self.install_fake_release("1.1.0")
+        binary = self.prefix / "releases/1.1.0/librarian"
+        marker = self.root / "unexpected-execution"
+        binary.write_text(f"#!/bin/sh\ntouch {marker}\necho librarian 1.1.0\n")
+        result = self.run_updater()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("differs from the signed archive", self.read_status()["message"])
+        self.assertFalse(marker.exists())
+        self.assertFalse((self.state_dir / "in-flight.json").exists())
+        self.assertTrue(binary.exists())
+        self.assertFalse(self.calls.exists())
 
     def test_substituted_archive_is_rejected_before_touching_service_or_releases(self) -> None:
         self.stage_upgrade("1.1.0", tamper_archive=True)
@@ -875,7 +915,7 @@ class ManagedUpdaterTests(unittest.TestCase):
     def test_unhealthy_startup_rolls_back_automatically_with_recovery_hint(self) -> None:
         self.stage_upgrade("1.1.0", broken=True)
         with HealthServer(self.prefix) as health:
-            result = self.run_updater(health_url=f"{health.url}/healthz")
+            result = self.run_updater(health_url=f"{health.url}/api/healthz")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(os.readlink(self.prefix / "current"), "releases/1.0.0")
         self.assertEqual(os.readlink(self.prefix / "previous"), "releases/1.1.0")
@@ -946,7 +986,7 @@ class ManagedUpdaterTests(unittest.TestCase):
         }
         (self.handoff_dir / "request.json").write_text(json.dumps(req))
         with HealthServer(self.prefix) as health:
-            result = self.run_updater(health_url=f"{health.url}/healthz")
+            result = self.run_updater(health_url=f"{health.url}/api/healthz")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(os.readlink(self.prefix / "current"), "releases/1.0.0")
         self.assertEqual(os.readlink(self.prefix / "previous"), "releases/1.1.0")

@@ -49,7 +49,7 @@ attacker who controls DNS, HTTP redirects, GitHub API responses, or both a relea
      anti-rollback state (`/var/lib/librarian-updater/rollback-state.json`), and exact archive
      bytes via the currently installed `/opt/librarian/current/librarian update verify-manifest`,
      preflights `--version`, takes an offline backup via `librarian-backup.service`, switches
-     releases atomically via `librarian-release`, restarts `librarian.service`, checks `/healthz`,
+     releases atomically via `librarian-release`, restarts `librarian.service`, checks `/api/healthz`,
      and rolls back automatically if startup is unhealthy.
 
 ---
@@ -218,8 +218,8 @@ Verify in **Settings › Updates**:
 - **Pre-upgrade backup failed:** `librarian-updater` never switches releases when
   `librarian-backup.service` fails and restarts the existing release. Inspect
   `journalctl -u librarian-backup -n 50`.
-- **New release failed `/healthz`:** `librarian-release upgrade` automatically reverts
-  `/opt/librarian/current` to the previous release, restarts it, checks `/healthz`, and writes a
+- **New release failed `/api/healthz`:** `librarian-release upgrade` automatically reverts
+  `/opt/librarian/current` to the previous release, restarts it, checks `/api/healthz`, and writes a
   `rolled_back` status with recovery guidance. Inspect `journalctl -u librarian -n 100`.
 - **Interrupted update (power loss / crash mid-run):** Run `librarian-updater reconcile` (also run
   automatically on the next activation) to remove leftover `.install-*` staging directories, ensure

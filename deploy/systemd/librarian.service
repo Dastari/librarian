@@ -33,8 +33,11 @@ WorkingDirectory=/var/lib/librarian
 EnvironmentFile=/etc/librarian/librarian.env
 Environment=LIBRARIAN_HEADLESS=1
 LoadCredential=source-credential-key:/etc/librarian/credentials/source-credential-key
-# $CREDENTIALS_DIRECTORY; spelled out because the %d specifier needs systemd 250 or later.
-Environment=LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE=/run/credentials/%n/source-credential-key
+# ACL-backed systemd credentials can report 0440. Keep the backend's owner-only check.
+RuntimeDirectory=librarian-key-%n
+RuntimeDirectoryMode=0700
+ExecStartPre=/usr/bin/install -m 0400 ${CREDENTIALS_DIRECTORY}/source-credential-key ${RUNTIME_DIRECTORY}/source-credential-key
+Environment=LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE=/run/librarian-key-%n/source-credential-key
 
 # Recovery: restart after a crash, a non-zero exit (75 is the server asking to be started again) or a
 # watchdog kill, but not after a clean stop.

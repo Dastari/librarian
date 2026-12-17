@@ -3,9 +3,9 @@
 # Started on demand by librarian-updater.path. Independently reverifies the signed release
 # manifest and archive against root-owned trust keys, runs librarian-backup.service, switches
 # /opt/librarian/current atomically via librarian-release, restarts librarian.service, checks
-# /healthz, and rolls back automatically on unhealthy startup.
+# /api/healthz, and rolls back automatically on unhealthy startup.
 #
-# Never makes outbound network calls (loopback /healthz only) and never writes to /etc/librarian.
+# Never makes outbound network calls (loopback /api/healthz only) and never writes to /etc/librarian.
 
 [Unit]
 Description=Librarian least-privilege managed updater
@@ -21,7 +21,7 @@ EnvironmentFile=-/etc/librarian/updater.env
 TimeoutStartSec=15min
 UMask=0027
 
-# Network: loopback only (for /healthz after restart). Never accesses the internet.
+# Network: loopback only (for /api/healthz after restart). Never accesses the internet.
 IPAddressDeny=any
 IPAddressAllow=localhost
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

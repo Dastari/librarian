@@ -16,7 +16,7 @@ Security boundary:
     state, repository, platform, exact requested version/digest, and exact archive bytes using
     the currently installed root-owned Librarian binary (`update verify-manifest`).
   - Never modifies /etc/librarian (config or credentials) and makes no outbound network calls
-    (loopback /healthz only).
+    (loopback /api/healthz only).
   - Delegates immutable install, offline backup (`librarian-backup.service`), atomic symlink
     switch, restart, health check, and automatic rollback to `librarian-release`.
   - Records progress and recovery hints atomically to LIBRARIAN_UPDATE_HANDOFF_DIR/status.json.
@@ -35,6 +35,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -46,7 +47,7 @@ MAX_SIGNATURE_BYTES = 64 * 1024
 MAX_ARCHIVE_BYTES = 400 * 1024 * 1024
 
 REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
-VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
+VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 ARCHIVE_NAME_RE = re.compile(r"^librarian-[0-9A-Za-z._-]+\.tar\.gz$")
 SAFE_USER_RE = re.compile(r"^[\x20-\x7e]{1,128}$")
@@ -294,7 +295,7 @@ class Config:
         )
         self.unit = env_str("LIBRARIAN_UNIT", "librarian.service")
         self.backup_unit = os.environ.get("LIBRARIAN_BACKUP_UNIT", "librarian-backup.service").strip()
-        self.health_url = env_str("LIBRARIAN_HEALTH_URL", "http://127.0.0.1:3000/healthz")
+        self.health_url = env_str("LIBRARIAN_HEALTH_URL", "http://127.0.0.1:3000/api/healthz")
         self.health_timeout = env_str("LIBRARIAN_HEALTH_TIMEOUT", "120")
         self.systemctl = env_str("SYSTEMCTL", "systemctl")
         self.now_override = os.environ.get("LIBRARIAN_UPDATE_NOW", "").strip() or None
@@ -638,6 +639,27 @@ def process_upgrade(cfg: Config, req: dict[str, Any], started_at: str) -> int:
             cleanup_handoff(cfg, req_id)
             return 0
 
+        target_dir = cfg.prefix / "releases" / target
+        installed_bin = target_dir / "librarian"
+        existing = target_dir.exists() or target_dir.is_symlink()
+        if existing:
+            # A prior attempt may have installed this version before its health check failed.
+            # Never execute it on version alone or overwrite an operator's existing release.
+            if (target_dir.is_symlink() or installed_bin.is_symlink()
+                    or not installed_bin.is_file()):
+                raise UpdaterError("Existing release is not a regular installed binary.")
+            with tarfile.open(private_archive, "r:gz") as archive:
+                members = [m for m in archive if m.name == "librarian"]
+                if len(members) != 1 or not members[0].isfile():
+                    raise UpdaterError("Verified archive must contain one regular librarian binary.")
+                with archive.extractfile(members[0]) as expected, installed_bin.open("rb") as actual:
+                    while True:
+                        chunk = expected.read(65536)
+                        if chunk != actual.read(65536):
+                            raise UpdaterError("Existing release differs from the signed archive.")
+                        if not chunk:
+                            break
+
         # Record in-flight journal so a crash/kill mid-switch can be reconciled cleanly.
         write_json_atomic(
             cfg.inflight_path,
@@ -655,8 +677,7 @@ def process_upgrade(cfg: Config, req: dict[str, Any], started_at: str) -> int:
         # Consume handoff inputs now that private verified copies are secured.
         cleanup_handoff(cfg, req_id)
 
-        target_dir = cfg.prefix / "releases" / target
-        if not target_dir.exists():
+        if not existing:
             publish_status(
                 cfg,
                 request_id=req_id,
@@ -682,7 +703,6 @@ def process_upgrade(cfg: Config, req: dict[str, Any], started_at: str) -> int:
                 )
 
         # Preflight the installed immutable binary with --version before stopping the live service.
-        installed_bin = target_dir / "librarian"
         preflight = subprocess.run(
             [str(installed_bin), "--version"],
             capture_output=True,
@@ -692,11 +712,12 @@ def process_upgrade(cfg: Config, req: dict[str, Any], started_at: str) -> int:
             env={**os.environ, "LIBRARIAN_HEADLESS": "1"},
         )
         if preflight.returncode != 0 or preflight.stdout.strip() != f"librarian {target}":
-            shutil.rmtree(target_dir, ignore_errors=True)
+            if not existing:
+                shutil.rmtree(target_dir, ignore_errors=True)
             cfg.inflight_path.unlink(missing_ok=True)
             raise UpdaterError(
                 f"Installed binary preflight failed (expected 'librarian {target}', got '{preflight.stdout.strip()}').",
-                f"Removed unverified directory {target_dir}; running release {running} was not switched.",
+                f"Check the installation at {target_dir}. Running release {running} was not switched.",
             )
 
         publish_status(

@@ -174,7 +174,7 @@ export function UpdatesSettings() {
         action: "ROLLBACK_SERVER",
         targetIds: [target],
         title: `Roll back to Librarian ${target}?`,
-        body: `The managed systemd updater will stop Librarian ${status.currentVersion}, switch back to the installed previous release ${target}, restart the service, and verify /healthz.`,
+        body: `The managed systemd updater will stop Librarian ${status.currentVersion}, switch back to the installed previous release ${target}, restart the service, and verify /api/healthz.`,
         recoveryNote: "Configuration and credentials are kept as they are. If a newer release changed the database schema, restore the pre-upgrade backup using the rollback runbook.",
         confirmLabel: `Roll back to ${target}`,
       });
