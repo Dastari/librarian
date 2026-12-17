@@ -389,6 +389,12 @@ describe("EpisodeList Glass DataTable integration", () => {
 describe("EpisodeList row view", () => {
   beforeEach(() => { isAdmin = true; });
 
+  it("sizes the shadow to the landscape still so it cannot extend the scroll range", async () => {
+    await mount([episode(1, 1, { title: "Pilot", mediaFileId: "file-1" })], [], vi.fn(), { view: "row" });
+    const tile = screen.getByRole("button", { name: "Play S01E01 · Pilot" }).closest("article");
+    expect(Number(tile?.style.getPropertyValue("--poster-ratio"))).toBeCloseTo(16 / 9);
+  });
+
   it("plays a tile with a file and opens actions from a missing one", async () => {
     const onPlay = vi.fn();
     const playable = episode(1, 1, { mediaFileId: "file-1", title: "Pilot" });

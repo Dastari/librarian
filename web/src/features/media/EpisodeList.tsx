@@ -8,9 +8,9 @@ import { MeterCell } from "glass-ux/meter-cell";
 import { Progress } from "glass-ux/progress";
 import { Surface } from "glass-ux/surface";
 import { toast } from "glass-ux/toast";
-import { createContext, useContext, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useContext, useCallback, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
 
-import { Artwork } from "@/components/ui/Artwork";
+import { Artwork, ASPECT } from "@/components/ui/Artwork";
 import { MediaRow } from "@/components/ui/MediaRow";
 import { LoadedDataTable } from "@/components/ui/LoadedDataTable";
 import { TableBulkActions } from "@/components/ui/TableBulkActions";
@@ -464,7 +464,7 @@ function EpisodeTile({ episode, onPlay, tint, active, nextUp, onActive }: { epis
   const targetClass = "poster-navigation absolute inset-0 z-10 rounded-tile outline-none";
   const focus = { onFocus: () => onActive(episode.id), onMouseEnter: () => onActive(episode.id) };
   return (
-    <article data-row-id={episode.id} data-active={active ? "true" : undefined} className="poster-card episode-tile relative flex w-[calc(var(--poster-min)*1.75)] shrink-0 flex-col xl:w-[calc(var(--poster-max)*1.6)]" {...focus}>
+    <article style={{ "--poster-ratio": ASPECT.backdrop } as CSSProperties} data-row-id={episode.id} data-active={active ? "true" : undefined} className="poster-card episode-tile relative flex w-[calc(var(--poster-min)*1.75)] shrink-0 flex-col xl:w-[calc(var(--poster-max)*1.6)]" {...focus}>
       {playable ? (
         // A card stays a stop when it can't play now (its summary is still worth reading), so it
         // says why rather than being disabled. The Menu key opens the ⋯ menu's actions.
