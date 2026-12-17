@@ -1,0 +1,92 @@
+name: Task or request
+description: Request engineering work, a scoped follow-up, maintenance, docs, or ops/tooling changes.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for engineering tasks, release or review follow-ups, refactors, documentation, CI/tooling work, or design questions.
+
+        **Security & privacy:** Never paste credentials, tokens, keys, or live host data. For security vulnerabilities, follow [SECURITY.md](https://github.com/Dastari/librarian/security/policy).
+
+  - type: dropdown
+    id: request_type
+    attributes:
+      label: Request type
+      options:
+        - Engineering task or refactor
+        - Follow-up from PR review or release
+        - Documentation or templates
+        - CI, tooling, or dependencies
+        - Packaging, systemd, or release operations
+        - Question or design decision
+    validations:
+      required: true
+
+  - type: dropdown
+    id: domain
+    attributes:
+      label: Primary domain
+      description: Helps group related requests into a single domain PR batch with one owner.
+      options:
+        - Playback, streaming and casting
+        - Acquisition, downloads and indexers
+        - Library scanning, matching and organisation
+        - Web UI and Glass UX
+        - GraphQL API and entity schema
+        - Account security, auth and privileged actions
+        - Backup, recovery, storage and system health
+        - Packaging, systemd deployment and releases
+        - CI, tooling, workflow and documentation
+        - Other / cross-domain
+    validations:
+      required: true
+
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal and context
+      description: Explain what needs to be done, why it matters, and any originating PR, release, or audit reference.
+    validations:
+      required: true
+
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope and deliverables
+      description: List the concrete deliverables and explicit non-goals so the work stays scoped.
+      placeholder: |
+        In scope:
+        - ...
+
+        Out of scope:
+        - ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: batching
+    attributes:
+      label: Batching, ownership, and dependencies
+      description: Identify related issues to group in the same domain PR, upstream blockers (`Depends on #...`), downstream dependents, and intended owner if known.
+      placeholder: |
+        - Domain batch / related issues:
+        - Depends on:
+        - Downstream / cross-domain consumers:
+    validations:
+      required: false
+
+  - type: textarea
+    id: verification
+    attributes:
+      label: Required verification
+      description: Specify the checks needed to close this request (tests, lints, schema/codegen sync, YAML/diff validation, or clean-host release validation).
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: This request contains no credentials, tokens, secrets, or live host data.
+          required: true

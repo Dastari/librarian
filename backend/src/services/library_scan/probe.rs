@@ -1001,15 +1001,9 @@ mod tests {
     #[tokio::test]
     async fn a_slow_share_is_retried_and_succeeds() {
         let temp = tempfile::tempdir().unwrap();
-        let marker = temp.path().join("warmed");
-        let program = fake_ffprobe(
-            temp.path(),
-            "warming-share",
-            &format!(
-                "if [ -f {m} ]; then echo '{EMPTY_PROBE}'; else touch {m}; exec sleep 30; fi",
-                m = marker.display()
-            ),
-        );
+        // The timed-out process may be killed before its shell executes a single command.
+        // Drive recovery from the test instead of depending on a marker from that process.
+        let program = fake_ffprobe(temp.path(), "slow-share", "exec sleep 30");
         let slots = Semaphore::new(1);
         let deadline = Duration::from_millis(300);
 
@@ -1030,8 +1024,19 @@ mod tests {
             }
         );
 
-        let (second, _) = run_ffprobe(program.as_os_str(), "/m/x.mkv", deadline, &slots).await;
-        assert!(second.is_ok());
+        let recovered = fake_ffprobe(
+            temp.path(),
+            "recovered-share",
+            &format!("echo '{EMPTY_PROBE}'"),
+        );
+        let (second, _) = run_ffprobe(
+            recovered.as_os_str(),
+            "/m/x.mkv",
+            Duration::from_secs(5),
+            &slots,
+        )
+        .await;
+        second.expect("the recovered share should respond");
         assert_eq!(decide(None, 2), Decision::Persist);
     }
 

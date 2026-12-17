@@ -44,20 +44,20 @@ fail() { echo "FAIL  $*"; failures=$((failures + 1)); }
 info() { echo "INFO  $*"; }
 
 # --- Service health ---------------------------------------------------------------------------
-if body=$(curl -fsS --max-time 10 "$url/healthz" 2>&1); then
+if body=$(curl -fsS --max-time 10 "$url/api/healthz" 2>&1); then
   if [[ "$body" == *'"status":"healthy"'* ]]; then
     version=$(sed -n 's/.*"version":"\([^"]*\)".*/\1/p' <<<"$body")
-    pass "health: $url/healthz is healthy (version ${version:-unknown})"
+    pass "health: $url/api/healthz is healthy (version ${version:-unknown})"
   else
-    fail "health: $url/healthz answered without status healthy: $body"
+    fail "health: $url/api/healthz answered without status healthy: $body"
   fi
 else
-  fail "health: $url/healthz is unreachable: $body"
+  fail "health: $url/api/healthz is unreachable: $body"
 fi
-if body=$(curl -fsS --max-time 10 "$url/readyz" 2>&1) && [[ "$body" == *'"ready":true'* ]]; then
-  pass "health: $url/readyz is ready"
+if body=$(curl -fsS --max-time 10 "$url/api/readyz" 2>&1) && [[ "$body" == *'"ready":true'* ]]; then
+  pass "health: $url/api/readyz is ready"
 else
-  fail "health: $url/readyz is not ready: $body"
+  fail "health: $url/api/readyz is not ready: $body"
 fi
 
 # --- systemd unit -----------------------------------------------------------------------------
