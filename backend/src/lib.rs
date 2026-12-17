@@ -74,6 +74,13 @@ pub fn run() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    // Offline release-signing and manifest-verification commands never load server secrets or DB.
+    if std::env::args().nth(1).as_deref() == Some("update") {
+        let cli = CliOptions::from_args()?;
+        if let Some(command) = cli.update_command {
+            return crate::services::updates::cli::run_update_command(command);
+        }
+    }
     // A start after a self-upgrade counts itself, or rolls back a binary that never got ready
     // (design.md Q152). Before anything else, so a new binary that can't even read its
     // configuration is still rolled back.

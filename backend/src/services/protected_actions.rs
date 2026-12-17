@@ -63,6 +63,10 @@ pub enum ProtectedAction {
     /// duplicates unattended. The affected count is the open duplicates the next scan would
     /// settle, typed back as the explicit review. Recoverable.
     EnableAutoResolveDuplicates,
+    /// `upgradeServer`: exact verified server release (`<version>@<manifestSha256>`).
+    UpgradeServer,
+    /// `rollbackServer`: exact installed previous server release (`<version>`).
+    RollbackServer,
 }
 
 impl ProtectedAction {
@@ -72,19 +76,24 @@ impl ProtectedAction {
             Self::TrashDuplicate => "trash_duplicate",
             Self::SettleDuplicates => "settle_duplicates",
             Self::EnableAutoResolveDuplicates => "enable_auto_resolve_duplicates",
+            Self::UpgradeServer => "upgrade_server",
+            Self::RollbackServer => "rollback_server",
         }
     }
 
-    /// Whether what it does can be undone (the library's `.librarian-trash`).
+    /// Whether what it does can be undone (the library's `.librarian-trash`, or managed rollback).
     pub fn recoverable(self) -> bool {
         !matches!(self, Self::DeleteMediaFileFromDisk)
     }
 
-    /// Whether it names exactly one target that stands for many (a library).
+    /// Whether it names exactly one target (a library, or one exact release version).
     pub fn single_scope(self) -> bool {
         matches!(
             self,
-            Self::SettleDuplicates | Self::EnableAutoResolveDuplicates
+            Self::SettleDuplicates
+                | Self::EnableAutoResolveDuplicates
+                | Self::UpgradeServer
+                | Self::RollbackServer
         )
     }
 }

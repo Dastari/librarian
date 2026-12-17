@@ -7959,15 +7959,35 @@ type Mutation {
 	"""
 	importPlayHistory(allUsers: Boolean! = false): ImportPlayHistoryPayload!
 	"""
-	Ask GitHub now. Pressed again within 20 seconds, it returns the last answer.
+	Ask GitHub now and verify signed release metadata against pinned trust keys.
 	"""
 	checkForServerUpdate: CheckForServerUpdateResult!
 	"""
-	Upgrade to `version`, which must be the newest release on the channel (the confirmation
-	names it). Returns once the download has started; `serverUpdateStatus.progress` follows it,
-	and the server restarts when the new binary is in place.
+	Approve and start a managed upgrade to the exact verified `version` and `manifestSha256`.
+	Requires an active administrator session and recent 2FA verification proof for
+	`UPGRADE_SERVER` targeting `<version>@<manifestSha256>`.
 	"""
-	upgradeServer(version: String!): UpgradeServerResult!
+	upgradeServer(		version: String!,		manifestSha256: String!,
+		"""
+		From `confirmProtectedAction` for `UPGRADE_SERVER` targeting `<version>@<manifestSha256>`.
+		"""
+		verification: String
+	): UpgradeServerResult!
+	"""
+	Approve and start a managed rollback to the exact installed `previous` release.
+	Requires an active administrator session and recent 2FA verification proof for
+	`ROLLBACK_SERVER` targeting `<targetVersion>`.
+	"""
+	rollbackServer(		targetVersion: String!,
+		"""
+		From `confirmProtectedAction` for `ROLLBACK_SERVER` targeting `<targetVersion>`.
+		"""
+		verification: String
+	): UpgradeServerResult!
+	"""
+	Cancel an in-progress update before the managed helper begins switching releases.
+	"""
+	cancelServerUpgrade: UpgradeServerResult!
 	"""
 	The second sign-in step: a code from the authenticator app or a recovery code, for the
 	challenge `login` returned. Signs in, or returns the next challenge (a new password).
@@ -12744,6 +12764,14 @@ enum ProtectedActionKind {
 	settle, typed back as the explicit review. Recoverable.
 	"""
 	ENABLE_AUTO_RESOLVE_DUPLICATES
+	"""
+	`upgradeServer`: exact verified server release (`<version>@<manifestSha256>`).
+	"""
+	UPGRADE_SERVER
+	"""
+	`rollbackServer`: exact installed previous server release (`<version>`).
+	"""
+	ROLLBACK_SERVER
 }
 
 type ProtectedActionProofResult {
@@ -16498,7 +16526,15 @@ type ServerRelease {
 	"""
 	assetName: String
 	assetSize: Int
+	"""
+	True only when a signed manifest and signature are present and verified.
+	"""
 	hasChecksums: Boolean!
+	verified: Boolean!
+	manifestSha256: String
+	signingKeyId: String
+	manifestExpiresAt: String
+	artifactSha256: String
 }
 
 type ServerUpdateStatus {
@@ -16524,36 +16560,57 @@ type ServerUpdateStatus {
 	"""
 	channelIsDefault: Boolean!
 	autoCheck: Boolean!
+	"""
+	True when valid, active pinned verification keys are provisioned outside the download channel.
+	"""
+	trustConfigured: Boolean!
+	trustError: String
+	trustKeyIds: [String!]!
+	"""
+	`systemd` or `unmanaged`.
+	"""
+	managedMode: String!
 	lastCheckedAt: String
 	lastError: String
 	nextCheckAt: String
 	"""
-	The newest release on the channel.
+	The newest verified release on the channel.
 	"""
 	latest: ServerRelease
 	updateAvailable: Boolean!
 	canSelfUpgrade: Boolean!
 	"""
-	Why this install can't upgrade itself (its build, platform or folder), or why the latest
-	release can't be installed (no checksums).
+	Why this install can't run an in-app update right now.
 	"""
 	selfUpgradeBlockedReason: String
 	"""
 	What to do instead.
 	"""
 	selfUpgradeInstructions: String
+	previousVersion: String
+	canRollback: Boolean!
+	canCancel: Boolean!
+	recoveryHint: String
 	progress: ServerUpgradeProgress
 	history: [ServerUpgradeRecord!]!
 	tvApp: TvAppRelease
 }
 
 type ServerUpgradeProgress {
+	requestId: String
+	"""
+	`upgrade` or `rollback`.
+	"""
+	operation: String!
 	targetVersion: String!
 	"""
-	`downloading`, `verifying`, `backing_up`, `installing`, `restarting` or `failed`.
+	`downloading`, `verifying`, `staging`, `queued`, `backing_up`, `installing`, `restarting`,
+	`rolling_back`, `completed`, `rolled_back`, `cancelled`, `interrupted`, or `failed`.
 	"""
 	stage: String!
 	message: String!
+	recoveryHint: String
+	canCancel: Boolean!
 	startedAt: String!
 	updatedAt: String!
 	failed: Boolean!
@@ -16565,11 +16622,13 @@ type ServerUpgradeRecord {
 	at: String!
 	by: String!
 	"""
-	`upgraded`, `rolled_back` or `failed`.
+	`upgraded`, `rolled_back`, `failed`, `cancelled`, or `interrupted`.
 	"""
 	outcome: String!
 	detail: String
 	backupSnapshotId: String
+	requestId: String
+	operation: String!
 }
 
 type SessionInvalidation {

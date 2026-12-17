@@ -8,8 +8,10 @@ Librarian binary: nothing is installed, no unit is loaded and no host setting ch
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import http.server
+import json
 import os
 import re
 import shutil
@@ -27,9 +29,12 @@ REPO = Path(__file__).resolve().parents[2]
 DEPLOY = REPO / "deploy"
 UNIT = DEPLOY / "systemd" / "librarian.service"
 BACKUP_UNIT = DEPLOY / "systemd" / "librarian-backup.service"
+UPDATER_UNIT = DEPLOY / "systemd" / "librarian-updater.service"
+UPDATER_PATH = DEPLOY / "systemd" / "librarian-updater.path"
 ENV_EXAMPLE = DEPLOY / "systemd" / "librarian.env.example"
 DROP_INS = DEPLOY / "systemd" / "librarian.service.d.examples"
 RELEASE = DEPLOY / "scripts" / "librarian-release"
+UPDATER = DEPLOY / "scripts" / "librarian-updater"
 SMOKE = DEPLOY / "scripts" / "librarian-smoke"
 BACKEND_SRC = REPO / "backend" / "src"
 
@@ -157,6 +162,31 @@ class UnitHardeningTests(unittest.TestCase):
         tmpfiles = (DEPLOY / "tmpfiles.d" / "librarian.conf").read_text()
         self.assertRegex(tmpfiles, r"(?m)^d\s+/etc/librarian/credentials\s+0700\s+root\s+root")
         self.assertRegex(tmpfiles, r"(?m)^d\s+/opt/librarian/releases\s+0755\s+root\s+root")
+        self.assertRegex(tmpfiles, r"(?m)^d\s+/opt/librarian/trust\s+0755\s+root\s+root")
+        self.assertRegex(tmpfiles, r"(?m)^d\s+/var/lib/librarian-updater\s+0700\s+root\s+root")
+        self.assertRegex(tmpfiles, r"(?m)^d\s+/var/lib/librarian/updates\s+0750\s+librarian\s+librarian")
+
+    def test_updater_units_enforce_least_privilege_boundary(self) -> None:
+        updater = parse_unit(UPDATER_UNIT)
+        service = updater["Service"]
+        self.assertEqual(one(service, "Type"), "oneshot")
+        self.assertEqual(one(service, "ExecStart"), "/usr/local/sbin/librarian-updater process")
+        self.assertEqual(one(service, "IPAddressDeny"), "any")
+        self.assertEqual(one(service, "IPAddressAllow"), "localhost")
+        self.assertEqual(one(service, "ProtectSystem"), "strict")
+        self.assertEqual(one(service, "ProtectHome"), "yes")
+        self.assertEqual(one(service, "PrivateTmp"), "yes")
+        self.assertEqual(one(service, "PrivateDevices"), "yes")
+        self.assertEqual(one(service, "RestrictSUIDSGID"), "yes")
+        rw = set(one(service, "ReadWritePaths").split())
+        self.assertEqual(rw, {"/opt/librarian", "/var/lib/librarian/updates", "/var/lib/librarian-updater"})
+        self.assertNotIn("/etc/librarian", rw, "updater must never write config or credentials")
+        self.assertNotIn("Install", updater, "updater service runs only via its path unit")
+
+        path_unit = parse_unit(UPDATER_PATH)
+        self.assertEqual(one(path_unit["Path"], "PathExists"), "/var/lib/librarian/updates/handoff/request.json")
+        self.assertEqual(one(path_unit["Path"], "Unit"), "librarian-updater.service")
+        self.assertEqual(one(path_unit["Install"], "WantedBy"), "multi-user.target")
 
     def test_backup_unit_shares_the_sandbox(self) -> None:
         backup = parse_unit(BACKUP_UNIT)
@@ -192,20 +222,33 @@ class UnitHardeningTests(unittest.TestCase):
             binary = root / "librarian"
             binary.write_text("#!/bin/sh\nexit 0\n")
             binary.chmod(0o755)
-            for source in (UNIT, BACKUP_UNIT):
-                text = source.read_text().replace("/opt/librarian/current/librarian", str(binary))
+            for source in (UNIT, BACKUP_UNIT, UPDATER_UNIT, UPDATER_PATH):
+                text = (
+                    source.read_text()
+                    .replace("/opt/librarian/current/librarian", str(binary))
+                    .replace("/usr/local/sbin/librarian-updater", str(UPDATER))
+                )
                 (root / source.name).write_text(text)
             result = subprocess.run(
-                [analyze, "verify", "--man=no", str(root / UNIT.name), str(root / BACKUP_UNIT.name)],
+                [
+                    analyze,
+                    "verify",
+                    "--man=no",
+                    str(root / UNIT.name),
+                    str(root / BACKUP_UNIT.name),
+                    str(root / UPDATER_UNIT.name),
+                    str(root / UPDATER_PATH.name),
+                ],
                 capture_output=True,
                 text=True,
                 check=False,
             )
             # Problems in other units on this machine are not ours; only report lines about these files.
+            unit_names = {UNIT.name, BACKUP_UNIT.name, UPDATER_UNIT.name, UPDATER_PATH.name}
             ours = [
                 line
                 for line in (result.stdout + result.stderr).splitlines()
-                if UNIT.name in line or BACKUP_UNIT.name in line
+                if any(name in line for name in unit_names)
             ]
             unknown = [line for line in ours if "Unknown" in line or "Invalid" in line or "Failed" in line]
             self.assertEqual(unknown, [], "\n".join(ours))
@@ -240,7 +283,13 @@ class EnvironmentExampleTests(unittest.TestCase):
                 self.settings[key] = value
 
     def test_every_setting_is_one_the_server_reads(self) -> None:
-        known = backend_env_vars() | {"RUST_LOG", "LIBRARIAN_PUBLIC_WEB_URL", "LIBRARIAN_LAN_ADVERTISE"}
+        known = backend_env_vars() | {
+            "RUST_LOG",
+            "LIBRARIAN_PUBLIC_WEB_URL",
+            "LIBRARIAN_LAN_ADVERTISE",
+            # Read via an array loop in backend/src/services/backup.rs.
+            "LIBRARIAN_BACKUP_MANIFEST_KEY",
+        }
         unknown = sorted(set(self.settings) - known)
         self.assertEqual(unknown, [], "settings the backend never reads")
 
@@ -554,6 +603,356 @@ class SmokeScriptTests(unittest.TestCase):
             result = self.smoke("--url", health.url, "--no-unit", "--ffmpeg", str(self.root / "no-ffmpeg"))
         self.assertEqual(result.returncode, 1)
         self.assertIn("FAIL  transcode:", result.stdout)
+
+
+# ---------------------------------------------------------------------------------------------
+# Managed systemd updater boundary (issues #116 and #117)
+# ---------------------------------------------------------------------------------------------
+
+
+class ManagedUpdaterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.prefix = self.root / "opt"
+        self.handoff_root = self.root / "var-updates"
+        self.handoff_dir = self.handoff_root / "handoff"
+        self.state_dir = self.root / "updater-state"
+        self.trust_file = self.root / "trust" / "update-signing-keys.json"
+        self.etc_file = self.root / "etc" / "librarian.env"
+        self.calls = self.root / "systemctl.log"
+        self.verify_calls = self.root / "verify.log"
+
+        self.handoff_dir.mkdir(parents=True)
+        self.state_dir.mkdir(parents=True)
+        self.trust_file.parent.mkdir(parents=True)
+        self.etc_file.parent.mkdir(parents=True)
+        self.trust_file.write_text('{"schemaVersion":1,"keys":[]}\n')
+        self.etc_file.write_text("LIBRARIAN_JWT_SECRET=preserved\n")
+
+        fake_bin = self.root / "bin"
+        fake_bin.mkdir()
+        self.systemctl = fake_bin / "systemctl"
+        self.systemctl.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/bin/sh
+                echo "$*" >> {self.calls}
+                case "$1 $2" in
+                  "start librarian-backup.service") [ -e {self.root}/backup-fails ] && exit 1 ;;
+                esac
+                exit 0
+                """
+            )
+        )
+        self.systemctl.chmod(0o755)
+
+        # Install 1.0.0 as current release with a fake binary that supports --version and
+        # `update verify-manifest` (verifying archive digest, manifest digest, and optional fail switch).
+        self.install_fake_release("1.0.0")
+        os.symlink("releases/1.0.0", self.prefix / "current")
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def make_fake_binary(self, version: str, broken: bool = False) -> Path:
+        path = self.root / f"bin-src-{version}{'-broken' if broken else ''}"
+        marker = "# BROKEN" if broken else "# HEALTHY"
+        path.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                {marker}
+                import hashlib, json, os, sys
+                from pathlib import Path
+                if "--version" in sys.argv:
+                    print("librarian {version}")
+                    sys.exit(0)
+                if len(sys.argv) >= 3 and sys.argv[1] == "update" and sys.argv[2] == "verify-manifest":
+                    with open({str(self.verify_calls)!r}, "a") as log:
+                        log.write(" ".join(sys.argv[1:]) + "\\n")
+                    if Path({str(self.root / "verify-fails")!r}).exists():
+                        print("signature rejected by fixture", file=sys.stderr)
+                        sys.exit(1)
+                    args = {{}}
+                    i = 3
+                    record = False
+                    while i < len(sys.argv):
+                        if sys.argv[i] in ("--require-newer", "--record-state"):
+                            if sys.argv[i] == "--record-state":
+                                record = True
+                            i += 1
+                            continue
+                        args[sys.argv[i]] = sys.argv[i + 1]
+                        i += 2
+                    m_bytes = Path(args["--manifest"]).read_bytes()
+                    m = json.loads(m_bytes)
+                    m_sha = hashlib.sha256(m_bytes).hexdigest()
+                    if m_sha != args.get("--expected-manifest-sha256"):
+                        print("manifest sha mismatch", file=sys.stderr)
+                        sys.exit(1)
+                    if m["version"] != args.get("--expected-version"):
+                        print("version mismatch", file=sys.stderr)
+                        sys.exit(1)
+                    if m["repository"] != args.get("--repository"):
+                        print("repo mismatch", file=sys.stderr)
+                        sys.exit(1)
+                    art = m["artifacts"][0]
+                    a_bytes = Path(args["--archive"]).read_bytes()
+                    a_sha = hashlib.sha256(a_bytes).hexdigest()
+                    if len(a_bytes) != art["size"] or a_sha != art["sha256"]:
+                        print("archive bytes mismatch", file=sys.stderr)
+                        sys.exit(1)
+                    if record and "--state-file" in args:
+                        Path(args["--state-file"]).write_text(json.dumps({{"highestVersion": m["version"]}}))
+                    print(json.dumps({{
+                        "repository": m["repository"],
+                        "tag": m["tag"],
+                        "version": m["version"],
+                        "channel": m["channel"],
+                        "sequence": m["sequence"],
+                        "issuedAt": m["issuedAt"],
+                        "expiresAt": m["expiresAt"],
+                        "manifestSha256": m_sha,
+                        "signingKeyId": "fixture-key-1",
+                        "platform": art["platform"],
+                        "artifactName": art["name"],
+                        "artifactSize": art["size"],
+                        "artifactSha256": art["sha256"],
+                        "archiveVerified": True,
+                    }}))
+                    sys.exit(0)
+                sys.exit(1)
+                """
+            )
+        )
+        path.chmod(0o755)
+        return path
+
+    def install_fake_release(self, version: str, broken: bool = False) -> None:
+        rel_dir = self.prefix / "releases" / version
+        rel_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.make_fake_binary(version, broken=broken), rel_dir / "librarian")
+
+    def stage_upgrade(
+        self,
+        version: str,
+        *,
+        broken: bool = False,
+        request_id: str = "req-fixture-0001",
+        tamper_archive: bool = False,
+        extra_request_fields: dict | None = None,
+    ) -> dict:
+        binary = self.make_fake_binary(version, broken=broken)
+        archive_name = f"librarian-{version}-linux-x86_64.tar.gz"
+        archive_path = self.handoff_dir / "archive.tar.gz"
+        with tarfile.open(archive_path, "w:gz") as tar:
+            tar.add(binary, arcname="librarian")
+        archive_bytes = archive_path.read_bytes()
+        archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+
+        manifest = {
+            "schemaVersion": 1,
+            "repository": "Dastari/librarian",
+            "tag": f"v{version}",
+            "version": version,
+            "channel": "stable",
+            "sequence": 110,
+            "issuedAt": "2026-12-17T00:00:00Z",
+            "expiresAt": "2027-01-17T00:00:00Z",
+            "artifacts": [
+                {
+                    "platform": "linux-x86_64",
+                    "name": archive_name,
+                    "size": len(archive_bytes),
+                    "sha256": archive_sha,
+                }
+            ],
+        }
+        manifest_bytes = json.dumps(manifest).encode("utf-8")
+        manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+        (self.handoff_dir / "manifest.json").write_bytes(manifest_bytes)
+        (self.handoff_dir / "manifest.json.sig").write_text(
+            json.dumps({"schemaVersion": 1, "manifestSha256": manifest_sha, "signatures": []})
+        )
+        if tamper_archive:
+            archive_path.write_bytes(archive_bytes[:-1] + bytes([archive_bytes[-1] ^ 0xFF]))
+
+        req = {
+            "schemaVersion": 1,
+            "requestId": request_id,
+            "operation": "upgrade",
+            "targetVersion": version,
+            "requestedBy": "admin",
+            "requestedAt": "2026-12-17T00:01:00Z",
+            "channel": "stable",
+            "manifestSha256": manifest_sha,
+            "artifactName": archive_name,
+            "artifactSha256": archive_sha,
+            "artifactSize": len(archive_bytes),
+        }
+        if extra_request_fields:
+            req.update(extra_request_fields)
+        (self.handoff_dir / "request.json").write_text(json.dumps(req))
+        return req
+
+    def run_updater(self, command: str = "process", health_url: str = "http://127.0.0.1:9/healthz"):
+        env = {
+            **os.environ,
+            "LIBRARIAN_PREFIX": str(self.prefix),
+            "LIBRARIAN_UPDATE_HANDOFF_DIR": str(self.handoff_root),
+            "LIBRARIAN_UPDATE_STATE_DIR": str(self.state_dir),
+            "LIBRARIAN_UPDATE_TRUST_KEYS_FILE": str(self.trust_file),
+            "LIBRARIAN_RELEASE_BIN": str(RELEASE),
+            "LIBRARIAN_HEALTH_URL": health_url,
+            "LIBRARIAN_HEALTH_TIMEOUT": "3",
+            "SYSTEMCTL": str(self.systemctl),
+        }
+        return subprocess.run(
+            [str(UPDATER), command], capture_output=True, text=True, env=env, check=False, timeout=60
+        )
+
+    def read_status(self) -> dict:
+        return json.loads((self.handoff_root / "status.json").read_text())
+
+    def test_verified_upgrade_backs_up_switches_checks_health_and_records_state(self) -> None:
+        self.stage_upgrade("1.1.0")
+        with HealthServer(self.prefix) as health:
+            result = self.run_updater(health_url=f"{health.url}/healthz")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(os.readlink(self.prefix / "current"), "releases/1.1.0")
+        self.assertEqual(os.readlink(self.prefix / "previous"), "releases/1.0.0")
+        st = self.read_status()
+        self.assertEqual(st["stage"], "completed")
+        self.assertFalse(st["inProgress"])
+        self.assertTrue((self.state_dir / "rollback-state.json").is_file())
+        self.assertFalse((self.handoff_dir / "request.json").exists())
+        self.assertEqual(self.etc_file.read_text(), "LIBRARIAN_JWT_SECRET=preserved\n")
+        calls = [c for c in self.calls.read_text().splitlines() if not c.startswith("is-active")]
+        self.assertEqual(calls, ["stop librarian.service", "start librarian-backup.service", "start librarian.service"])
+
+    def test_substituted_archive_is_rejected_before_touching_service_or_releases(self) -> None:
+        self.stage_upgrade("1.1.0", tamper_archive=True)
+        result = self.run_updater()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(os.readlink(self.prefix / "current"), "releases/1.0.0")
+        self.assertFalse((self.prefix / "releases" / "1.1.0").exists())
+        self.assertFalse(self.calls.exists(), "systemctl must never be called on substituted artifact")
+        st = self.read_status()
+        self.assertEqual(st["stage"], "failed")
+        self.assertIn("substituted", st["message"].lower())
+
+    def test_symlink_and_unexpected_fields_in_handoff_are_rejected(self) -> None:
+        self.stage_upgrade("1.1.0", extra_request_fields={"shellCommand": "id", "url": "https://evil.test"})
+        result = self.run_updater()
+        self.assertNotEqual(result.returncode, 0)
+        st = self.read_status()
+        self.assertEqual(st["stage"], "failed")
+        self.assertIn("unexpected fields", st["message"])
+        self.assertFalse(self.calls.exists())
+
+        # Symlink attack on archive.tar.gz must be rejected via O_NOFOLLOW.
+        self.stage_upgrade("1.1.0", request_id="req-symlink-0002")
+        (self.handoff_dir / "archive.tar.gz").unlink()
+        os.symlink(self.etc_file, self.handoff_dir / "archive.tar.gz")
+        result = self.run_updater()
+        self.assertNotEqual(result.returncode, 0)
+        st = self.read_status()
+        self.assertEqual(st["stage"], "failed")
+        self.assertFalse(self.calls.exists())
+
+    def test_missing_trust_keys_fails_closed(self) -> None:
+        self.trust_file.unlink()
+        self.stage_upgrade("1.1.0")
+        result = self.run_updater()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(os.readlink(self.prefix / "current"), "releases/1.0.0")
+        self.assertFalse(self.calls.exists())
+        st = self.read_status()
+        self.assertEqual(st["stage"], "failed")
+        self.assertIn("trust keys", st["message"].lower())
+
+    def test_unhealthy_startup_rolls_back_automatically_with_recovery_hint(self) -> None:
+        self.stage_upgrade("1.1.0", broken=True)
+        with HealthServer(self.prefix) as health:
+            result = self.run_updater(health_url=f"{health.url}/healthz")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(os.readlink(self.prefix / "current"), "releases/1.0.0")
+        self.assertEqual(os.readlink(self.prefix / "previous"), "releases/1.1.0")
+        st = self.read_status()
+        self.assertEqual(st["stage"], "rolled_back")
+        self.assertIn("automatically rolled back", st["message"])
+        self.assertTrue(st["recoveryHint"])
+
+    def test_cancellation_before_switch_aborts_cleanly(self) -> None:
+        self.stage_upgrade("1.1.0", request_id="req-cancel-0001")
+        (self.handoff_dir / "cancel.req-cancel-0001").write_text("2026-12-17T00:02:00Z\n")
+        result = self.run_updater()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(os.readlink(self.prefix / "current"), "releases/1.0.0")
+        self.assertFalse(self.calls.exists())
+        st = self.read_status()
+        self.assertEqual(st["stage"], "cancelled")
+
+    def test_concurrent_execution_is_refused_by_exclusive_lock(self) -> None:
+        self.stage_upgrade("1.1.0")
+        lock_fd = os.open(self.state_dir / "updater.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            result = self.run_updater()
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("already running", result.stderr)
+            self.assertTrue((self.handoff_dir / "request.json").exists())
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+
+    def test_interrupted_update_is_reconciled_and_leftover_staging_cleaned(self) -> None:
+        leftover = self.prefix / "releases" / ".install-1.1.0.abc"
+        leftover.mkdir(parents=True)
+        (self.state_dir / "in-flight.json").write_text(
+            json.dumps(
+                {
+                    "requestId": "req-crash-0001",
+                    "operation": "upgrade",
+                    "fromVersion": "1.0.0",
+                    "targetVersion": "1.1.0",
+                    "requestedBy": "admin",
+                    "startedAt": "2026-12-17T00:00:00Z",
+                }
+            )
+        )
+        result = self.run_updater("reconcile")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(leftover.exists())
+        self.assertFalse((self.state_dir / "in-flight.json").exists())
+        st = self.read_status()
+        self.assertEqual(st["stage"], "interrupted")
+        self.assertTrue(st["failed"])
+        self.assertTrue(st["recoveryHint"])
+
+    def test_explicit_rollback_switches_to_previous_and_checks_health(self) -> None:
+        self.install_fake_release("1.1.0")
+        (self.prefix / "current").unlink()
+        os.symlink("releases/1.1.0", self.prefix / "current")
+        os.symlink("releases/1.0.0", self.prefix / "previous")
+        req = {
+            "schemaVersion": 1,
+            "requestId": "req-rollback-0001",
+            "operation": "rollback",
+            "targetVersion": "1.0.0",
+            "requestedBy": "admin",
+            "requestedAt": "2026-12-17T00:05:00Z",
+        }
+        (self.handoff_dir / "request.json").write_text(json.dumps(req))
+        with HealthServer(self.prefix) as health:
+            result = self.run_updater(health_url=f"{health.url}/healthz")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(os.readlink(self.prefix / "current"), "releases/1.0.0")
+        self.assertEqual(os.readlink(self.prefix / "previous"), "releases/1.1.0")
+        st = self.read_status()
+        self.assertEqual(st["stage"], "rolled_back")
+        self.assertEqual(st["operation"], "rollback")
 
 
 def free_port() -> int:

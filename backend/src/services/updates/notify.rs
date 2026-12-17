@@ -250,6 +250,7 @@ mod tests {
             notes: None,
             prerelease: false,
             assets: Vec::new(),
+            verified: None,
         }
     }
 

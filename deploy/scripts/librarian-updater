@@ -1,0 +1,943 @@
+#!/usr/bin/env python3
+"""Least-privilege managed systemd updater for Librarian (issues #116 and #117).
+
+Triggered on demand by `librarian-updater.path` -> `librarian-updater.service`.
+Reads ONLY a fixed-schema handoff from LIBRARIAN_UPDATE_HANDOFF_DIR/handoff/:
+  - request.json (operation, targetVersion, channel, digests — NO shell commands, URLs, or paths)
+  - manifest.json
+  - manifest.json.sig
+  - archive.tar.gz
+
+Security boundary:
+  - Exclusively locked via fcntl.flock so concurrent executions are refused cleanly.
+  - Refuses symlinks on every handoff input (O_NOFOLLOW) and copies bytes into a private 0700
+    root-owned temporary directory before verification (eliminating TOCTOU races).
+  - Independently verifies the signed manifest, pinned trust keys, freshness, anti-rollback
+    state, repository, platform, exact requested version/digest, and exact archive bytes using
+    the currently installed root-owned Librarian binary (`update verify-manifest`).
+  - Never modifies /etc/librarian (config or credentials) and makes no outbound network calls
+    (loopback /healthz only).
+  - Delegates immutable install, offline backup (`librarian-backup.service`), atomic symlink
+    switch, restart, health check, and automatic rollback to `librarian-release`.
+  - Records progress and recovery hints atomically to LIBRARIAN_UPDATE_HANDOFF_DIR/status.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = 1
+MAX_REQUEST_BYTES = 16 * 1024
+MAX_MANIFEST_BYTES = 256 * 1024
+MAX_SIGNATURE_BYTES = 64 * 1024
+MAX_ARCHIVE_BYTES = 400 * 1024 * 1024
+
+REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+ARCHIVE_NAME_RE = re.compile(r"^librarian-[0-9A-Za-z._-]+\.tar\.gz$")
+SAFE_USER_RE = re.compile(r"^[\x20-\x7e]{1,128}$")
+
+UPGRADE_FIELDS = {
+    "schemaVersion",
+    "requestId",
+    "operation",
+    "targetVersion",
+    "requestedBy",
+    "requestedAt",
+    "channel",
+    "manifestSha256",
+    "artifactName",
+    "artifactSha256",
+    "artifactSize",
+}
+ROLLBACK_FIELDS = {
+    "schemaVersion",
+    "requestId",
+    "operation",
+    "targetVersion",
+    "requestedBy",
+    "requestedAt",
+}
+
+
+class UpdaterError(Exception):
+    def __init__(self, message: str, recovery_hint: str | None = None) -> None:
+        super().__init__(message)
+        self.recovery_hint = recovery_hint
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def env_path(name: str, default: str) -> Path:
+    val = os.environ.get(name, "").strip()
+    return Path(val) if val else Path(default)
+
+
+def env_str(name: str, default: str) -> str:
+    val = os.environ.get(name, "").strip()
+    return val if val else default
+
+
+def assert_not_symlink(path: Path, label: str) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise UpdaterError(
+            f"Refusing symlink at {label} ({path}).",
+            "Inspect handoff directory permissions and remove unexpected symlinks.",
+        )
+
+
+def read_regular_nofollow(path: Path, max_bytes: int, label: str) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise UpdaterError(
+            f"Could not safely open {label}: {exc.strerror or exc}",
+            "Ensure handoff files are regular files, not symlinks.",
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise UpdaterError(f"{label} is not a regular file.")
+        if st.st_size <= 0 or st.st_size > max_bytes:
+            raise UpdaterError(
+                f"{label} size ({st.st_size} bytes) is outside allowed bounds (1..{max_bytes})."
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            buf = os.read(fd, 65536)
+            if not buf:
+                break
+            total += len(buf)
+            if total > max_bytes:
+                raise UpdaterError(f"{label} exceeded maximum allowed size ({max_bytes} bytes).")
+            chunks.append(buf)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def copy_regular_nofollow(src: Path, dst: Path, max_bytes: int, label: str) -> tuple[int, str]:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(src, flags)
+    except OSError as exc:
+        raise UpdaterError(
+            f"Could not safely open {label}: {exc.strerror or exc}",
+            "Ensure handoff files are regular files, not symlinks.",
+        ) from exc
+    hasher = hashlib.sha256()
+    total = 0
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise UpdaterError(f"{label} is not a regular file.")
+        if st.st_size <= 0 or st.st_size > max_bytes:
+            raise UpdaterError(
+                f"{label} size ({st.st_size} bytes) is outside allowed bounds (1..{max_bytes})."
+            )
+        with open(dst, "wb") as out:
+            while True:
+                buf = os.read(fd, 65536)
+                if not buf:
+                    break
+                total += len(buf)
+                if total > max_bytes:
+                    raise UpdaterError(f"{label} exceeded maximum allowed size ({max_bytes} bytes).")
+                hasher.update(buf)
+                out.write(buf)
+            out.flush()
+            os.fsync(out.fileno())
+    finally:
+        os.close(fd)
+    return total, hasher.hexdigest()
+
+
+def write_json_atomic(path: Path, payload: dict[str, Any], mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    assert_not_symlink(path, str(path))
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        data = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def link_target_version(prefix: Path, name: str) -> str | None:
+    link = prefix / name
+    if not link.is_symlink():
+        return None
+    target = os.readlink(link)
+    ver = Path(target).name
+    return ver if VERSION_RE.match(ver) else None
+
+
+def read_running_version(verifier_bin: Path, prefix: Path) -> str:
+    if verifier_bin.is_file() and os.access(verifier_bin, os.X_OK):
+        res = subprocess.run(
+            [str(verifier_bin), "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+            env={**os.environ, "LIBRARIAN_HEADLESS": "1"},
+        )
+        if res.returncode == 0:
+            text = res.stdout.strip()
+            if text.startswith("librarian "):
+                ver = text.split(None, 1)[1].strip()
+                if VERSION_RE.match(ver):
+                    return ver
+    current = link_target_version(prefix, "current")
+    if current:
+        return current
+    raise UpdaterError(
+        "Could not determine the currently installed Librarian version.",
+        "Confirm /opt/librarian/current points to a valid installed release.",
+    )
+
+
+def validate_request(raw: bytes) -> dict[str, Any]:
+    try:
+        req = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise UpdaterError(f"Handoff request.json is not valid JSON: {exc}") from exc
+    if not isinstance(req, dict):
+        raise UpdaterError("Handoff request.json must be a JSON object.")
+    if req.get("schemaVersion") != SCHEMA_VERSION:
+        raise UpdaterError(f"Unsupported request schemaVersion {req.get('schemaVersion')!r}.")
+    operation = req.get("operation")
+    if operation not in ("upgrade", "rollback"):
+        raise UpdaterError(f"Unsupported operation {operation!r}.")
+    allowed = UPGRADE_FIELDS if operation == "upgrade" else ROLLBACK_FIELDS
+    extra = set(req.keys()) - allowed
+    if extra:
+        raise UpdaterError(f"Refusing request with unexpected fields: {sorted(extra)}")
+    missing = allowed - set(req.keys())
+    if missing:
+        raise UpdaterError(f"Refusing request missing required fields: {sorted(missing)}")
+
+    request_id = req["requestId"]
+    target_version = req["targetVersion"]
+    requested_by = req["requestedBy"]
+    if not isinstance(request_id, str) or not REQUEST_ID_RE.match(request_id):
+        raise UpdaterError("Invalid requestId in handoff request.")
+    if not isinstance(target_version, str) or not VERSION_RE.match(target_version):
+        raise UpdaterError("Invalid targetVersion in handoff request.")
+    if not isinstance(requested_by, str) or not SAFE_USER_RE.match(requested_by):
+        raise UpdaterError("Invalid requestedBy in handoff request.")
+    if not isinstance(req["requestedAt"], str) or not req["requestedAt"].strip():
+        raise UpdaterError("Invalid requestedAt in handoff request.")
+
+    if operation == "upgrade":
+        if req["channel"] not in ("stable", "dev"):
+            raise UpdaterError("Invalid channel in handoff request.")
+        if not isinstance(req["manifestSha256"], str) or not HEX64_RE.match(req["manifestSha256"]):
+            raise UpdaterError("Invalid manifestSha256 in handoff request.")
+        if not isinstance(req["artifactName"], str) or not ARCHIVE_NAME_RE.match(req["artifactName"]):
+            raise UpdaterError("Invalid artifactName in handoff request.")
+        if not isinstance(req["artifactSha256"], str) or not HEX64_RE.match(req["artifactSha256"]):
+            raise UpdaterError("Invalid artifactSha256 in handoff request.")
+        size = req["artifactSize"]
+        if not isinstance(size, int) or isinstance(size, bool) or size <= 0 or size > MAX_ARCHIVE_BYTES:
+            raise UpdaterError("Invalid artifactSize in handoff request.")
+    return req
+
+
+class Config:
+    def __init__(self) -> None:
+        self.prefix = env_path("LIBRARIAN_PREFIX", "/opt/librarian")
+        self.handoff_root = env_path("LIBRARIAN_UPDATE_HANDOFF_DIR", "/var/lib/librarian/updates")
+        self.state_dir = env_path("LIBRARIAN_UPDATE_STATE_DIR", "/var/lib/librarian-updater")
+        self.trust_keys_file = env_path(
+            "LIBRARIAN_UPDATE_TRUST_KEYS_FILE",
+            str(self.prefix / "trust" / "update-signing-keys.json"),
+        )
+        self.repository = env_str("LIBRARIAN_UPDATE_REPOSITORY", "Dastari/librarian")
+        self.platform = env_str("LIBRARIAN_UPDATE_PLATFORM", "linux-x86_64")
+        self.release_bin = env_path("LIBRARIAN_RELEASE_BIN", "/usr/local/sbin/librarian-release")
+        self.verifier_bin = env_path(
+            "LIBRARIAN_VERIFIER_BIN",
+            str(self.prefix / "current" / "librarian"),
+        )
+        self.unit = env_str("LIBRARIAN_UNIT", "librarian.service")
+        self.backup_unit = os.environ.get("LIBRARIAN_BACKUP_UNIT", "librarian-backup.service").strip()
+        self.health_url = env_str("LIBRARIAN_HEALTH_URL", "http://127.0.0.1:3000/healthz")
+        self.health_timeout = env_str("LIBRARIAN_HEALTH_TIMEOUT", "120")
+        self.systemctl = env_str("SYSTEMCTL", "systemctl")
+        self.now_override = os.environ.get("LIBRARIAN_UPDATE_NOW", "").strip() or None
+
+    @property
+    def handoff_dir(self) -> Path:
+        return self.handoff_root / "handoff"
+
+    @property
+    def request_path(self) -> Path:
+        return self.handoff_dir / "request.json"
+
+    @property
+    def status_path(self) -> Path:
+        return self.handoff_root / "status.json"
+
+    @property
+    def lock_path(self) -> Path:
+        return self.state_dir / "updater.lock"
+
+    @property
+    def rollback_state_path(self) -> Path:
+        return self.state_dir / "rollback-state.json"
+
+    @property
+    def inflight_path(self) -> Path:
+        return self.state_dir / "in-flight.json"
+
+
+def publish_status(
+    cfg: Config,
+    *,
+    request_id: str,
+    operation: str,
+    from_version: str | None,
+    target_version: str,
+    requested_by: str | None,
+    stage: str,
+    message: str,
+    started_at: str,
+    in_progress: bool,
+    failed: bool = False,
+    recovery_hint: str | None = None,
+    backup_snapshot_id: str | None = None,
+    finished: bool = False,
+) -> None:
+    now = utc_now()
+    payload: dict[str, Any] = {
+        "schemaVersion": SCHEMA_VERSION,
+        "requestId": request_id,
+        "operation": operation,
+        "fromVersion": from_version,
+        "targetVersion": target_version,
+        "requestedBy": requested_by,
+        "stage": stage,
+        "message": message,
+        "recoveryHint": recovery_hint,
+        "backupSnapshotId": backup_snapshot_id,
+        "startedAt": started_at,
+        "updatedAt": now,
+        "finishedAt": now if finished else None,
+        "currentRelease": link_target_version(cfg.prefix, "current"),
+        "previousRelease": link_target_version(cfg.prefix, "previous"),
+        "inProgress": in_progress,
+        "failed": failed,
+    }
+    write_json_atomic(cfg.status_path, payload, 0o644)
+
+
+def cleanup_handoff(cfg: Config, request_id: str | None = None) -> None:
+    for name in ("request.json", "manifest.json", "manifest.json.sig", "archive.tar.gz"):
+        p = cfg.handoff_dir / name
+        try:
+            if p.exists() or p.is_symlink():
+                p.unlink()
+        except OSError:
+            pass
+    if request_id:
+        cancel = cfg.handoff_dir / f"cancel.{request_id}"
+        try:
+            cancel.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def cancel_requested(cfg: Config, request_id: str) -> bool:
+    marker = cfg.handoff_dir / f"cancel.{request_id}"
+    try:
+        st = os.lstat(marker)
+        return stat.S_ISREG(st.st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def cleanup_leftover_install_dirs(prefix: Path) -> None:
+    releases_dir = prefix / "releases"
+    if not releases_dir.is_dir():
+        return
+    for entry in releases_dir.iterdir():
+        if entry.name.startswith(".install-") and entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry, ignore_errors=True)
+
+
+def reconcile_interrupted(cfg: Config) -> bool:
+    """Recover from a previous helper process that was killed mid-run."""
+    if not cfg.inflight_path.exists():
+        return False
+    cleanup_leftover_install_dirs(cfg.prefix)
+    try:
+        prior = json.loads(cfg.inflight_path.read_text(encoding="utf-8"))
+    except Exception:
+        prior = {}
+    req_id = prior.get("requestId") or "interrupted-unknown"
+    operation = prior.get("operation") or "upgrade"
+    from_ver = prior.get("fromVersion")
+    target_ver = prior.get("targetVersion") or "unknown"
+    requested_by = prior.get("requestedBy")
+    started_at = prior.get("startedAt") or utc_now()
+    current = link_target_version(cfg.prefix, "current")
+
+    # Ensure the service is started if it was stopped mid-run.
+    active = subprocess.run(
+        [cfg.systemctl, "is-active", "--quiet", cfg.unit],
+        check=False,
+        timeout=15,
+    )
+    service_note = ""
+    if active.returncode != 0 and current:
+        subprocess.run([cfg.systemctl, "start", cfg.unit], check=False, timeout=60)
+        service_note = f" Attempted to restart {cfg.unit} on {current}."
+
+    publish_status(
+        cfg,
+        request_id=req_id,
+        operation=operation,
+        from_version=from_ver,
+        target_version=target_ver,
+        requested_by=requested_by,
+        stage="interrupted",
+        message=f"Previous managed {operation} to {target_ver} was interrupted before completing.{service_note}",
+        recovery_hint=(
+            f"Current active release is {current or 'unknown'}. Verify service health with "
+            "librarian-smoke and inspect journalctl -u librarian-updater -u librarian before retrying "
+            "(see docs/release-rollback-runbook.md)."
+        ),
+        started_at=started_at,
+        in_progress=False,
+        failed=True,
+        finished=True,
+    )
+    cfg.inflight_path.unlink(missing_ok=True)
+    return True
+
+
+def run_release_cmd(cfg: Config, args: list[str]) -> subprocess.CompletedProcess[str]:
+    env = {
+        **os.environ,
+        "LIBRARIAN_PREFIX": str(cfg.prefix),
+        "LIBRARIAN_UNIT": cfg.unit,
+        "LIBRARIAN_BACKUP_UNIT": cfg.backup_unit,
+        "LIBRARIAN_HEALTH_URL": cfg.health_url,
+        "LIBRARIAN_HEALTH_TIMEOUT": cfg.health_timeout,
+        "SYSTEMCTL": cfg.systemctl,
+    }
+    return subprocess.run(
+        [str(cfg.release_bin), *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+        timeout=600,
+    )
+
+
+def verify_manifest_independently(
+    cfg: Config,
+    *,
+    manifest_path: Path,
+    sig_path: Path,
+    archive_path: Path,
+    req: dict[str, Any],
+    running_version: str,
+    record_state: bool = False,
+) -> dict[str, Any]:
+    if not cfg.trust_keys_file.is_file() or cfg.trust_keys_file.is_symlink():
+        raise UpdaterError(
+            f"Update trust keys are not provisioned at {cfg.trust_keys_file}; refusing update.",
+            "Provision a root-owned trust store at /opt/librarian/trust/update-signing-keys.json (docs/signed-updates.md).",
+        )
+    cmd = [
+        str(cfg.verifier_bin),
+        "update",
+        "verify-manifest",
+        "--trust-keys",
+        str(cfg.trust_keys_file),
+        "--manifest",
+        str(manifest_path),
+        "--signature",
+        str(sig_path),
+        "--repository",
+        cfg.repository,
+        "--platform",
+        cfg.platform,
+        "--channel",
+        req["channel"],
+        "--expected-version",
+        req["targetVersion"],
+        "--expected-manifest-sha256",
+        req["manifestSha256"],
+        "--running-version",
+        running_version,
+        "--require-newer",
+        "--state-file",
+        str(cfg.rollback_state_path),
+        "--archive",
+        str(archive_path),
+    ]
+    if record_state:
+        cmd.append("--record-state")
+    if cfg.now_override:
+        cmd.extend(["--now", cfg.now_override])
+
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+        env={**os.environ, "LIBRARIAN_HEADLESS": "1"},
+    )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or "manifest verification failed").strip()
+        raise UpdaterError(
+            f"Independent verification failed in privileged updater: {detail}",
+            "No release was installed or switched. Confirm trust keys and retry from Settings > Updates.",
+        )
+    try:
+        summary = json.loads(res.stdout)
+    except Exception as exc:
+        raise UpdaterError(f"Verifier returned unreadable output: {exc}") from exc
+    if summary.get("archiveVerified") is not True:
+        raise UpdaterError("Verifier did not confirm archive bytes.")
+    if summary.get("version") != req["targetVersion"]:
+        raise UpdaterError("Verified manifest version does not match requested targetVersion.")
+    if summary.get("manifestSha256") != req["manifestSha256"]:
+        raise UpdaterError("Verified manifest digest does not match requested manifestSha256.")
+    if summary.get("artifactName") != req["artifactName"]:
+        raise UpdaterError("Verified artifact name does not match requested artifactName.")
+    if summary.get("artifactSha256") != req["artifactSha256"]:
+        raise UpdaterError("Verified artifact SHA-256 does not match requested artifactSha256.")
+    if summary.get("artifactSize") != req["artifactSize"]:
+        raise UpdaterError("Verified artifact size does not match requested artifactSize.")
+    return summary
+
+
+def process_upgrade(cfg: Config, req: dict[str, Any], started_at: str) -> int:
+    req_id = req["requestId"]
+    target = req["targetVersion"]
+    by = req["requestedBy"]
+    running = read_running_version(cfg.verifier_bin, cfg.prefix)
+
+    publish_status(
+        cfg,
+        request_id=req_id,
+        operation="upgrade",
+        from_version=running,
+        target_version=target,
+        requested_by=by,
+        stage="verifying",
+        message=f"Independently verifying signed release metadata and archive for {target}",
+        started_at=started_at,
+        in_progress=True,
+    )
+
+    if cancel_requested(cfg, req_id):
+        publish_status(
+            cfg,
+            request_id=req_id,
+            operation="upgrade",
+            from_version=running,
+            target_version=target,
+            requested_by=by,
+            stage="cancelled",
+            message=f"Upgrade to {target} cancelled before verification completed. Nothing was changed.",
+            started_at=started_at,
+            in_progress=False,
+            finished=True,
+        )
+        cleanup_handoff(cfg, req_id)
+        return 0
+
+    # Copy all handoff files into a private 0700 root-owned temp dir with O_NOFOLLOW to defeat TOCTOU.
+    with tempfile.TemporaryDirectory(prefix="librarian-updater-") as tmp_dir:
+        os.chmod(tmp_dir, 0o700)
+        tmp = Path(tmp_dir)
+        private_manifest = tmp / "manifest.json"
+        private_sig = tmp / "manifest.json.sig"
+        private_archive = tmp / "archive.tar.gz"
+
+        copy_regular_nofollow(
+            cfg.handoff_dir / "manifest.json", private_manifest, MAX_MANIFEST_BYTES, "manifest.json"
+        )
+        copy_regular_nofollow(
+            cfg.handoff_dir / "manifest.json.sig", private_sig, MAX_SIGNATURE_BYTES, "manifest.json.sig"
+        )
+        archive_size, archive_sha = copy_regular_nofollow(
+            cfg.handoff_dir / "archive.tar.gz", private_archive, MAX_ARCHIVE_BYTES, "archive.tar.gz"
+        )
+        if archive_size != req["artifactSize"] or archive_sha != req["artifactSha256"]:
+            raise UpdaterError(
+                f"Staged archive digest/length mismatch (expected {req['artifactSize']} bytes / {req['artifactSha256']}, "
+                f"got {archive_size} bytes / {archive_sha}); refusing substituted artifact.",
+                "No release was installed or switched. Investigate why the staged archive changed.",
+            )
+
+        verified = verify_manifest_independently(
+            cfg,
+            manifest_path=private_manifest,
+            sig_path=private_sig,
+            archive_path=private_archive,
+            req=req,
+            running_version=running,
+            record_state=False,
+        )
+
+        # Last safe cancellation check before modifying /opt/librarian or stopping the service.
+        if cancel_requested(cfg, req_id):
+            publish_status(
+                cfg,
+                request_id=req_id,
+                operation="upgrade",
+                from_version=running,
+                target_version=target,
+                requested_by=by,
+                stage="cancelled",
+                message=f"Upgrade to {target} cancelled before installation. Nothing was changed.",
+                started_at=started_at,
+                in_progress=False,
+                finished=True,
+            )
+            cleanup_handoff(cfg, req_id)
+            return 0
+
+        # Record in-flight journal so a crash/kill mid-switch can be reconciled cleanly.
+        write_json_atomic(
+            cfg.inflight_path,
+            {
+                "requestId": req_id,
+                "operation": "upgrade",
+                "fromVersion": running,
+                "targetVersion": target,
+                "requestedBy": by,
+                "startedAt": started_at,
+            },
+            0o600,
+        )
+
+        # Consume handoff inputs now that private verified copies are secured.
+        cleanup_handoff(cfg, req_id)
+
+        target_dir = cfg.prefix / "releases" / target
+        if not target_dir.exists():
+            publish_status(
+                cfg,
+                request_id=req_id,
+                operation="upgrade",
+                from_version=running,
+                target_version=target,
+                requested_by=by,
+                stage="installing",
+                message=f"Installing verified release {target} into {target_dir}",
+                started_at=started_at,
+                in_progress=True,
+            )
+            install_res = run_release_cmd(
+                cfg,
+                ["install", str(private_archive), target, "--sha256", verified["artifactSha256"]],
+            )
+            if install_res.returncode != 0:
+                detail = (install_res.stderr or install_res.stdout).strip()
+                cfg.inflight_path.unlink(missing_ok=True)
+                raise UpdaterError(
+                    f"Installing release {target} failed: {detail}",
+                    f"The running release ({running}) was not stopped or switched.",
+                )
+
+        # Preflight the installed immutable binary with --version before stopping the live service.
+        installed_bin = target_dir / "librarian"
+        preflight = subprocess.run(
+            [str(installed_bin), "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+            env={**os.environ, "LIBRARIAN_HEADLESS": "1"},
+        )
+        if preflight.returncode != 0 or preflight.stdout.strip() != f"librarian {target}":
+            shutil.rmtree(target_dir, ignore_errors=True)
+            cfg.inflight_path.unlink(missing_ok=True)
+            raise UpdaterError(
+                f"Installed binary preflight failed (expected 'librarian {target}', got '{preflight.stdout.strip()}').",
+                f"Removed unverified directory {target_dir}; running release {running} was not switched.",
+            )
+
+        publish_status(
+            cfg,
+            request_id=req_id,
+            operation="upgrade",
+            from_version=running,
+            target_version=target,
+            requested_by=by,
+            stage="backing_up",
+            message=f"Taking an offline backup, switching to {target}, and verifying service health",
+            started_at=started_at,
+            in_progress=True,
+        )
+        upgrade_res = run_release_cmd(cfg, ["upgrade", target])
+        combined = (upgrade_res.stdout + "\n" + upgrade_res.stderr).strip()
+
+        if upgrade_res.returncode == 0:
+            # Advance the privileged helper's independent anti-rollback watermark after healthy startup.
+            verify_manifest_independently(
+                cfg,
+                manifest_path=private_manifest,
+                sig_path=private_sig,
+                archive_path=private_archive,
+                req=req,
+                running_version=running,
+                record_state=True,
+            )
+            cfg.inflight_path.unlink(missing_ok=True)
+            publish_status(
+                cfg,
+                request_id=req_id,
+                operation="upgrade",
+                from_version=running,
+                target_version=target,
+                requested_by=by,
+                stage="completed",
+                message=f"Upgraded {running} -> {target}; health check passed.",
+                started_at=started_at,
+                in_progress=False,
+                finished=True,
+            )
+            return 0
+
+        cfg.inflight_path.unlink(missing_ok=True)
+        if "rolled back to" in combined and "which is healthy" in combined:
+            publish_status(
+                cfg,
+                request_id=req_id,
+                operation="upgrade",
+                from_version=running,
+                target_version=target,
+                requested_by=by,
+                stage="rolled_back",
+                message=f"Librarian {target} did not become healthy; automatically rolled back to {running}, which is healthy.",
+                recovery_hint=(
+                    f"Inspect journalctl -u {cfg.unit} for why {target} failed startup. "
+                    "Configuration, credentials, and data were preserved."
+                ),
+                started_at=started_at,
+                in_progress=False,
+                failed=False,
+                finished=True,
+            )
+            return 1
+
+        if "nothing was switched" in combined:
+            # Attempt to bring the existing release back up cleanly after a failed pre-upgrade backup.
+            subprocess.run([cfg.systemctl, "start", cfg.unit], check=False, timeout=60)
+            raise UpdaterError(
+                f"Pre-upgrade offline backup failed before switching releases: {combined}",
+                f"Nothing was switched; {running} remains active. Inspect journalctl -u {cfg.backup_unit} and fix backup health before retrying.",
+            )
+
+        raise UpdaterError(
+            f"Upgrade to {target} failed and rollback requires operator attention: {combined}",
+            "If the new release changed the database schema, follow Case D in docs/release-rollback-runbook.md to restore the pre-upgrade backup.",
+        )
+
+
+def process_rollback(cfg: Config, req: dict[str, Any], started_at: str) -> int:
+    req_id = req["requestId"]
+    target = req["targetVersion"]
+    by = req["requestedBy"]
+    running = read_running_version(cfg.verifier_bin, cfg.prefix)
+    previous = link_target_version(cfg.prefix, "previous")
+    if previous != target:
+        raise UpdaterError(
+            f"Requested rollback target '{target}' does not match installed previous release '{previous or 'none'}'.",
+            "Refresh Settings > Updates to see the installed previous release.",
+        )
+
+    if cancel_requested(cfg, req_id):
+        publish_status(
+            cfg,
+            request_id=req_id,
+            operation="rollback",
+            from_version=running,
+            target_version=target,
+            requested_by=by,
+            stage="cancelled",
+            message=f"Rollback to {target} cancelled before switching. Nothing was changed.",
+            started_at=started_at,
+            in_progress=False,
+            finished=True,
+        )
+        cleanup_handoff(cfg, req_id)
+        return 0
+
+    write_json_atomic(
+        cfg.inflight_path,
+        {
+            "requestId": req_id,
+            "operation": "rollback",
+            "fromVersion": running,
+            "targetVersion": target,
+            "requestedBy": by,
+            "startedAt": started_at,
+        },
+        0o600,
+    )
+    cleanup_handoff(cfg, req_id)
+
+    publish_status(
+        cfg,
+        request_id=req_id,
+        operation="rollback",
+        from_version=running,
+        target_version=target,
+        requested_by=by,
+        stage="rolling_back",
+        message=f"Rolling back from {running} to installed previous release {target}",
+        started_at=started_at,
+        in_progress=True,
+    )
+
+    rb_res = run_release_cmd(cfg, ["rollback"])
+    combined = (rb_res.stdout + "\n" + rb_res.stderr).strip()
+    cfg.inflight_path.unlink(missing_ok=True)
+    if rb_res.returncode == 0:
+        publish_status(
+            cfg,
+            request_id=req_id,
+            operation="rollback",
+            from_version=running,
+            target_version=target,
+            requested_by=by,
+            stage="rolled_back",
+            message=f"Rolled back {running} -> {target}; health check passed.",
+            started_at=started_at,
+            in_progress=False,
+            finished=True,
+        )
+        return 0
+
+    raise UpdaterError(
+        f"Rollback to {target} did not become healthy: {combined}",
+        "If the newer release changed the database schema, restore the pre-upgrade backup using docs/release-rollback-runbook.md (Case D).",
+    )
+
+
+def cmd_process(cfg: Config) -> int:
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(cfg.state_dir, 0o700)
+    cfg.handoff_root.mkdir(parents=True, exist_ok=True)
+
+    lock_fd = os.open(cfg.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("librarian-updater: another update or rollback is already running", file=sys.stderr)
+            return 2
+
+        reconcile_interrupted(cfg)
+
+        assert_not_symlink(cfg.handoff_root, "LIBRARIAN_UPDATE_HANDOFF_DIR")
+        assert_not_symlink(cfg.handoff_dir, "handoff directory")
+        if not cfg.request_path.exists() and not cfg.request_path.is_symlink():
+            return 0
+
+        started_at = utc_now()
+        req: dict[str, Any] | None = None
+        try:
+            raw_req = read_regular_nofollow(cfg.request_path, MAX_REQUEST_BYTES, "request.json")
+            req = validate_request(raw_req)
+            if req["operation"] == "upgrade":
+                return process_upgrade(cfg, req, started_at)
+            return process_rollback(cfg, req, started_at)
+        except UpdaterError as exc:
+            req_id = req["requestId"] if req else "invalid-request"
+            op = req["operation"] if req else "upgrade"
+            target = req["targetVersion"] if req else "unknown"
+            by = req["requestedBy"] if req else None
+            publish_status(
+                cfg,
+                request_id=req_id,
+                operation=op,
+                from_version=link_target_version(cfg.prefix, "current"),
+                target_version=target,
+                requested_by=by,
+                stage="failed",
+                message=str(exc),
+                recovery_hint=exc.recovery_hint
+                or "No release was switched. Review journalctl -u librarian-updater.",
+                started_at=started_at,
+                in_progress=False,
+                failed=True,
+                finished=True,
+            )
+            cleanup_handoff(cfg, req["requestId"] if req else None)
+            print(f"librarian-updater: {exc}", file=sys.stderr)
+            return 1
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Least-privilege managed systemd updater for Librarian.")
+    parser.add_argument("command", choices=["process", "reconcile"])
+    args = parser.parse_args()
+    cfg = Config()
+    if args.command == "reconcile":
+        cfg.state_dir.mkdir(parents=True, exist_ok=True)
+        lock_fd = os.open(cfg.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("librarian-updater: active operation holds lock", file=sys.stderr)
+            return 2
+        try:
+            reconcile_interrupted(cfg)
+            return 0
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+    return cmd_process(cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

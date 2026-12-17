@@ -6,6 +6,10 @@ fragment ServerUpdateStatusFields on ServerUpdateStatus {
   channel
   channelIsDefault
   autoCheck
+  trustConfigured
+  trustError
+  trustKeyIds
+  managedMode
   lastCheckedAt
   lastError
   nextCheckAt
@@ -13,6 +17,10 @@ fragment ServerUpdateStatusFields on ServerUpdateStatus {
   canSelfUpgrade
   selfUpgradeBlockedReason
   selfUpgradeInstructions
+  previousVersion
+  canRollback
+  canCancel
+  recoveryHint
   latest {
     version
     tag
@@ -24,11 +32,20 @@ fragment ServerUpdateStatusFields on ServerUpdateStatus {
     assetName
     assetSize
     hasChecksums
+    verified
+    manifestSha256
+    signingKeyId
+    manifestExpiresAt
+    artifactSha256
   }
   progress {
+    requestId
+    operation
     targetVersion
     stage
     message
+    recoveryHint
+    canCancel
     startedAt
     updatedAt
     failed
@@ -41,6 +58,8 @@ fragment ServerUpdateStatusFields on ServerUpdateStatus {
     outcome
     detail
     backupSnapshotId
+    requestId
+    operation
   }
   tvApp {
     version
@@ -67,8 +86,22 @@ mutation CheckForServerUpdate {
   }
 }
 
-mutation UpgradeServer($version: String!) {
-  upgradeServer(version: $version) {
+mutation UpgradeServer($version: String!, $manifestSha256: String!, $verification: String) {
+  upgradeServer(version: $version, manifestSha256: $manifestSha256, verification: $verification) {
+    success
+    error
+  }
+}
+
+mutation RollbackServer($targetVersion: String!, $verification: String) {
+  rollbackServer(targetVersion: $targetVersion, verification: $verification) {
+    success
+    error
+  }
+}
+
+mutation CancelServerUpgrade {
+  cancelServerUpgrade {
     success
     error
   }

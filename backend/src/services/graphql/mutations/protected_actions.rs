@@ -148,17 +148,17 @@ async fn check_targets(
     ctx: &Context<'_>,
     action: ProtectedAction,
     targets: &[String],
-) -> Result<std::result::Result<u32, &'static str>> {
+) -> Result<std::result::Result<u32, String>> {
     let targets = match protected::normalize_targets(action, targets) {
         Ok(targets) => targets,
-        Err(message) => return Ok(Err(message)),
+        Err(message) => return Ok(Err(message.to_string())),
     };
     let db = ctx.data::<Database>()?;
     match action {
         ProtectedAction::DeleteMediaFileFromDisk => {
             for id in &targets {
                 if authorized_media_file(ctx, id).await.is_err() {
-                    return Ok(Err(TARGET_GONE));
+                    return Ok(Err(TARGET_GONE.to_string()));
                 }
             }
             Ok(Ok(targets.len() as u32))
@@ -166,7 +166,7 @@ async fn check_targets(
         ProtectedAction::TrashDuplicate => {
             for id in &targets {
                 if !open_duplicate_issue(db, id).await? {
-                    return Ok(Err(TARGET_GONE));
+                    return Ok(Err(TARGET_GONE.to_string()));
                 }
             }
             Ok(Ok(targets.len() as u32))
@@ -178,10 +178,10 @@ async fn check_targets(
                 .map_err(|error| async_graphql::Error::new(error.to_string()))?
                 .is_none()
             {
-                return Ok(Err(TARGET_GONE));
+                return Ok(Err(TARGET_GONE.to_string()));
             }
             match open_duplicate_count(db, &library_id).await? {
-                0 => Ok(Err(NOTHING_TO_SETTLE)),
+                0 => Ok(Err(NOTHING_TO_SETTLE.to_string())),
                 count => Ok(Ok(count)),
             }
         }
@@ -191,13 +191,52 @@ async fn check_targets(
                 .await
                 .map_err(|error| async_graphql::Error::new(error.to_string()))?
             else {
-                return Ok(Err(TARGET_GONE));
+                return Ok(Err(TARGET_GONE.to_string()));
             };
             if library.auto_resolve_duplicates == Some(true) {
-                return Ok(Err(ALREADY_SETTLING));
+                return Ok(Err(ALREADY_SETTLING.to_string()));
             }
             // Zero is a valid review: nothing is open now, later scans settle what they find.
             Ok(Ok(open_duplicate_count(db, &library_id).await?))
+        }
+        ProtectedAction::UpgradeServer => {
+            let target = targets.iter().next().cloned().unwrap_or_default();
+            let Some((version, manifest_sha256)) =
+                crate::services::updates::parse_upgrade_step_up_target(&target)
+            else {
+                return Ok(Err(
+                    "Upgrade verification must name an exact verified release version and manifest digest."
+                        .to_string(),
+                ));
+            };
+            let Some(updater) = ctx
+                .data_opt::<Arc<crate::services::updates::Updater>>()
+                .cloned()
+                .or_else(crate::services::updates::updater)
+            else {
+                return Ok(Err("The update service has not started.".to_string()));
+            };
+            match updater
+                .validate_upgrade_target(version, manifest_sha256)
+                .await
+            {
+                Ok(_) => Ok(Ok(1)),
+                Err(error) => Ok(Err(format!("{error:#}"))),
+            }
+        }
+        ProtectedAction::RollbackServer => {
+            let target = targets.iter().next().cloned().unwrap_or_default();
+            let Some(updater) = ctx
+                .data_opt::<Arc<crate::services::updates::Updater>>()
+                .cloned()
+                .or_else(crate::services::updates::updater)
+            else {
+                return Ok(Err("The update service has not started.".to_string()));
+            };
+            match updater.validate_rollback_target(&target).await {
+                Ok(_) => Ok(Ok(1)),
+                Err(error) => Ok(Err(format!("{error:#}"))),
+            }
         }
     }
 }
