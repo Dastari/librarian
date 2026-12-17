@@ -7,11 +7,15 @@ of any development session. Everything referred to here is in `deploy/`:
 | --- | --- | --- |
 | `deploy/systemd/librarian.service` | `/etc/systemd/system/` | the hardened service unit |
 | `deploy/systemd/librarian-backup.service` | `/etc/systemd/system/` | offline `librarian backup create`, same sandbox |
+| `deploy/systemd/librarian-updater.service` | `/etc/systemd/system/` | least-privilege managed updater (oneshot, loopback-only) |
+| `deploy/systemd/librarian-updater.path` | `/etc/systemd/system/` | activates `librarian-updater.service` on admin-approved handoff |
 | `deploy/systemd/librarian.env.example` | `/etc/librarian/librarian.env` | settings and the JWT secret |
+| `deploy/systemd/librarian-updater.env.example` | `/etc/librarian/updater.env` | optional root-owned updater overrides |
 | `deploy/systemd/librarian.service.d.examples/*.conf` | `/etc/systemd/system/librarian.service.d/` | per-host grants: media paths, NAS mounts, GPU |
 | `deploy/sysusers.d/librarian.conf` | `/etc/sysusers.d/` | the `librarian` system user |
-| `deploy/tmpfiles.d/librarian.conf` | `/etc/tmpfiles.d/` | root-owned config and release directories |
+| `deploy/tmpfiles.d/librarian.conf` | `/etc/tmpfiles.d/` | root-owned config, trust store, updater state, and release directories |
 | `deploy/scripts/librarian-release` | `/usr/local/sbin/` | install, upgrade, roll back, run maintenance commands |
+| `deploy/scripts/librarian-updater` | `/usr/local/sbin/` | privileged handoff verifier and managed update orchestrator |
 | `deploy/scripts/librarian-smoke` | `/usr/local/sbin/` | read-only health, transcode and NAS checks |
 
 The Docker image (`Dockerfile`, `docker-compose.dist.yml`) is a separate route and is not covered here.
@@ -32,9 +36,12 @@ The Docker image (`Dockerfile`, `docker-compose.dist.yml`) is a separate route a
   Each unit and offline command copies the key into its own 0700 runtime directory under
   `/run` with mode 0400. `LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE` points there. Systemd removes
   the directory when the unit stops.
-- **Binary.** `/opt/librarian/releases/<version>/librarian` is root-owned, so the server cannot
-  modify itself. Settings › Updates says it can't write beside its binary; upgrades go through
-  `librarian-release` instead, with a backup first and an automatic switch back on failure.
+- **Binary and managed updates.** `/opt/librarian/releases/<version>/librarian` and
+  `/opt/librarian/trust/update-signing-keys.json` are root-owned, so `librarian.service` can never
+  modify its own executable or trust keys. In-app updates from Settings › Updates require pinned
+  Ed25519 trust keys, explicit administrator approval with recent 2FA, and handoff to the separate
+  `librarian-updater.service` unit (see [`signed-updates.md`](signed-updates.md)). Manual CLI
+  upgrades continue to use `librarian-release`.
 
 ### Behaviour
 

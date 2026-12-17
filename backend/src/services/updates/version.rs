@@ -157,8 +157,12 @@ pub struct Blocked {
     pub instead: String,
 }
 
-/// `None` when this install may replace its own binary.
-pub fn self_upgrade_block(facts: &BuildFacts) -> Option<Blocked> {
+/// `None` when this install may execute admin-approved updates through the managed systemd
+/// installer. In-process self-replacement of a writable binary is never permitted.
+pub fn self_upgrade_block(
+    facts: &BuildFacts,
+    managed_mode: super::managed::ManagedMode,
+) -> Option<Blocked> {
     let blocked = |reason: &str, instead: &str| {
         Some(Blocked {
             reason: reason.to_string(),
@@ -175,13 +179,13 @@ pub fn self_upgrade_block(facts: &BuildFacts) -> Option<Blocked> {
         BuildKind::Debug => {
             return blocked(
                 "This is a debug build from a source checkout.",
-                "Update the checkout (git pull) and rebuild, or run a release binary instead.",
+                "Update the checkout (git pull) and rebuild, or install a managed release instead.",
             );
         }
         BuildKind::Dev => {
             return blocked(
                 "Dev mode is on (LIBRARIAN_DEV is set).",
-                "Unset LIBRARIAN_DEV and restart to let a release binary upgrade itself.",
+                "Unset LIBRARIAN_DEV and restart under the managed systemd unit to enable in-app updates.",
             );
         }
         BuildKind::Source => {
@@ -201,13 +205,28 @@ pub fn self_upgrade_block(facts: &BuildFacts) -> Option<Blocked> {
     if facts.tui {
         return blocked(
             "Librarian is running with the terminal dashboard.",
-            "Run it headless (as a service, or with LIBRARIAN_HEADLESS=1) to let it upgrade itself.",
+            "Run it headless under the managed systemd unit to approve updates from Settings › Updates.",
         );
     }
     if facts.exe_path.is_none() {
         return blocked(
             "Librarian can't tell which file it is running from.",
-            "Download the release and replace the binary by hand.",
+            "Install a signed release with librarian-release instead.",
+        );
+    }
+    if managed_mode != super::managed::ManagedMode::Systemd {
+        return blocked(
+            "In-process self-replacement is disabled; in-app updates require the least-privilege managed systemd installer.",
+            "Deploy Librarian with deploy/systemd/librarian-updater.path and set LIBRARIAN_MANAGED_UPDATER=systemd (docs/signed-updates.md), or upgrade manually with librarian-release.",
+        );
+    }
+    if facts.os != "linux" {
+        return blocked(
+            &format!(
+                "The managed systemd updater is only supported on Linux (this server is {}).",
+                facts.platform()
+            ),
+            "Verify the signed release manifest and install the archive manually.",
         );
     }
     None
@@ -300,26 +319,34 @@ mod tests {
     }
 
     #[test]
-    fn a_published_release_binary_may_upgrade_itself() {
+    fn only_a_managed_linux_release_binary_may_run_in_app_updates() {
+        use super::super::managed::ManagedMode;
         let facts = release_facts();
         assert_eq!(facts.kind(), BuildKind::Release);
-        assert_eq!(self_upgrade_block(&facts), None);
+        assert_eq!(self_upgrade_block(&facts, ManagedMode::Systemd), None);
+        assert!(
+            self_upgrade_block(&facts, ManagedMode::Unmanaged)
+                .unwrap()
+                .reason
+                .contains("managed systemd installer")
+        );
         let windows = BuildFacts {
             os: "windows",
             exe_path: Some(PathBuf::from(r"C:\Librarian\librarian.exe")),
             ..release_facts()
         };
-        assert_eq!(self_upgrade_block(&windows), None);
+        assert!(self_upgrade_block(&windows, ManagedMode::Systemd).is_some());
     }
 
     #[test]
     fn debug_dev_docker_and_source_builds_refuse_and_say_what_to_do() {
+        use super::super::managed::ManagedMode;
         let debug = BuildFacts {
             debug_assertions: true,
             ..release_facts()
         };
         assert_eq!(debug.kind(), BuildKind::Debug);
-        let blocked = self_upgrade_block(&debug).unwrap();
+        let blocked = self_upgrade_block(&debug, ManagedMode::Systemd).unwrap();
         assert!(blocked.instead.contains("git pull"), "{blocked:?}");
 
         let dev = BuildFacts {
@@ -328,7 +355,7 @@ mod tests {
         };
         assert_eq!(dev.kind(), BuildKind::Dev);
         assert!(
-            self_upgrade_block(&dev)
+            self_upgrade_block(&dev, ManagedMode::Systemd)
                 .unwrap()
                 .reason
                 .contains("LIBRARIAN_DEV")
@@ -342,7 +369,7 @@ mod tests {
         };
         assert_eq!(docker.kind(), BuildKind::Docker);
         assert!(
-            self_upgrade_block(&docker)
+            self_upgrade_block(&docker, ManagedMode::Systemd)
                 .unwrap()
                 .instead
                 .contains("docker compose pull")
@@ -360,17 +387,18 @@ mod tests {
             ..release_facts()
         };
         assert_eq!(from_target.kind(), BuildKind::Source);
-        assert!(self_upgrade_block(&from_target).is_some());
+        assert!(self_upgrade_block(&from_target, ManagedMode::Systemd).is_some());
     }
 
     #[test]
     fn unsupported_platforms_and_the_dashboard_refuse() {
+        use super::super::managed::ManagedMode;
         let arm = BuildFacts {
             arch: "aarch64",
             ..release_facts()
         };
         assert!(
-            self_upgrade_block(&arm)
+            self_upgrade_block(&arm, ManagedMode::Systemd)
                 .unwrap()
                 .reason
                 .contains("linux-aarch64")
@@ -379,13 +407,13 @@ mod tests {
             os: "macos",
             ..release_facts()
         };
-        assert!(self_upgrade_block(&mac).is_some());
+        assert!(self_upgrade_block(&mac, ManagedMode::Systemd).is_some());
         let tui = BuildFacts {
             tui: true,
             ..release_facts()
         };
         assert!(
-            self_upgrade_block(&tui)
+            self_upgrade_block(&tui, ManagedMode::Systemd)
                 .unwrap()
                 .reason
                 .contains("dashboard")

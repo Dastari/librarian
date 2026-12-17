@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
+use super::manifest::{MANIFEST_ASSET, MANIFEST_SIG_ASSET, MANIFEST_SIZE_CAP, SIGNATURE_SIZE_CAP};
 use super::version::parse_tag;
 use crate::services::http_client::{OutboundHttpProfile, outbound_client_builder};
 
@@ -99,6 +100,22 @@ pub struct ApiAsset {
     pub browser_download_url: String,
 }
 
+/// Cryptographically verified metadata attached to a [`ReleaseInfo`] after pinned-key
+/// manifest verification succeeds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedReleaseMetadata {
+    pub manifest_sha256: String,
+    pub signing_key_id: String,
+    pub manifest_sequence: u64,
+    pub manifest_issued_at: String,
+    pub manifest_expires_at: String,
+    pub signed_channel: String,
+    pub artifact_name: String,
+    pub artifact_size: u64,
+    pub artifact_sha256: String,
+}
+
 /// One release as Librarian keeps it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,6 +131,10 @@ pub struct ReleaseInfo {
     /// GitHub's pre-release flag.
     pub prerelease: bool,
     pub assets: Vec<AssetInfo>,
+    /// Present only after signature, freshness, anti-rollback, repository, channel, and platform
+    /// verification succeeded against the out-of-band pinned trust store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<VerifiedReleaseMetadata>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +217,7 @@ fn release_info(release: &ApiRelease, version: String, repo: &str) -> ReleaseInf
                 url: asset.browser_download_url.clone(),
             })
             .collect(),
+        verified: None,
     }
 }
 
@@ -281,24 +303,50 @@ pub fn platform_asset<'a>(release: &'a ReleaseInfo, os: &str, arch: &str) -> Opt
     matches.next().is_none().then_some(first)
 }
 
-/// What a self-upgrade to this release would download, or why it can't.
+/// The signed release manifest and detached signature assets, or why the release is refused.
+pub fn manifest_assets(
+    release: &ReleaseInfo,
+) -> std::result::Result<(&AssetInfo, &AssetInfo), String> {
+    let manifest = release.asset(MANIFEST_ASSET).ok_or_else(|| {
+        format!(
+            "{} was published without a signed release manifest ({MANIFEST_ASSET}), so Librarian refuses to trust or install it.",
+            release.tag
+        )
+    })?;
+    let signature = release.asset(MANIFEST_SIG_ASSET).ok_or_else(|| {
+        format!(
+            "{} was published without a release manifest signature ({MANIFEST_SIG_ASSET}), so Librarian refuses to trust or install it.",
+            release.tag
+        )
+    })?;
+    if manifest.size == 0 || manifest.size > MANIFEST_SIZE_CAP {
+        return Err(format!(
+            "{MANIFEST_ASSET} is {} bytes, outside what Librarian will verify.",
+            manifest.size
+        ));
+    }
+    if signature.size == 0 || signature.size > SIGNATURE_SIZE_CAP {
+        return Err(format!(
+            "{MANIFEST_SIG_ASSET} is {} bytes, outside what Librarian will verify.",
+            signature.size
+        ));
+    }
+    Ok((manifest, signature))
+}
+
+/// What a managed upgrade to this verified release would download, or why it can't.
 pub fn installable<'a>(
     release: &'a ReleaseInfo,
     os: &str,
     arch: &str,
-) -> std::result::Result<(&'a AssetInfo, &'a AssetInfo), String> {
+) -> std::result::Result<(&'a AssetInfo, &'a AssetInfo, &'a AssetInfo), String> {
     let archive = platform_asset(release, os, arch).ok_or_else(|| {
         format!(
             "{} has no build for {os}-{arch}. Download a build from the release page instead.",
             release.tag
         )
     })?;
-    let sums = release.asset(CHECKSUMS_ASSET).ok_or_else(|| {
-        format!(
-            "{} was published without a SHA256SUMS file, so Librarian can't verify it and won't install it. Download it from the release page and replace the binary by hand.",
-            release.tag
-        )
-    })?;
+    let (manifest, signature) = manifest_assets(release)?;
     if archive.size == 0 || archive.size > ARCHIVE_SIZE_CAP {
         return Err(format!(
             "{} is {} bytes, outside what Librarian will download (up to {} MB).",
@@ -307,7 +355,15 @@ pub fn installable<'a>(
             ARCHIVE_SIZE_CAP / 1024 / 1024
         ));
     }
-    Ok((archive, sums))
+    if let Some(verified) = &release.verified
+        && (verified.artifact_name != archive.name || verified.artifact_size != archive.size)
+    {
+        return Err(format!(
+            "{} asset metadata does not match the signed release manifest.",
+            release.tag
+        ));
+    }
+    Ok((archive, manifest, signature))
 }
 
 // ===========================================================================
@@ -517,11 +573,26 @@ pub async fn download_to_file(
     cap: u64,
     dest: &Path,
 ) -> Result<String> {
+    download_to_file_cancellable(url, repo, expected_size, cap, dest, None).await
+}
+
+/// Cancellable variant of [`download_to_file`].
+pub async fn download_to_file_cancellable(
+    url: &str,
+    repo: &str,
+    expected_size: u64,
+    cap: u64,
+    dest: &Path,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) -> Result<String> {
     if !valid_asset_url(url, repo) {
         bail!("refusing to download from outside {repo}'s releases");
     }
     if expected_size == 0 || expected_size > cap {
         bail!("the asset's size ({expected_size} bytes) is outside the {cap}-byte limit");
+    }
+    if cancel.is_some_and(|token| token.is_cancelled()) {
+        bail!("update cancelled");
     }
     let mut response = client(Duration::from_secs(30 * 60))?
         .get(url)
@@ -542,7 +613,20 @@ pub async fn download_to_file(
         .with_context(|| format!("Could not create {}", dest.display()))?;
     let mut hasher = Sha256::new();
     let mut received: u64 = 0;
-    while let Some(chunk) = response.chunk().await? {
+    loop {
+        if cancel.is_some_and(|token| token.is_cancelled()) {
+            bail!("update cancelled");
+        }
+        let next = match cancel {
+            Some(token) => tokio::select! {
+                _ = token.cancelled() => bail!("update cancelled"),
+                chunk = response.chunk() => chunk?,
+            },
+            None => response.chunk().await?,
+        };
+        let Some(chunk) = next else {
+            break;
+        };
         received += chunk.len() as u64;
         if received > expected_size {
             bail!("the download is larger than the release lists ({expected_size} bytes)");
@@ -596,14 +680,14 @@ mod tests {
     }
 
     #[test]
-    fn recorded_releases_have_no_checksums_and_say_so() {
+    fn recorded_releases_have_no_signed_manifest_and_say_so() {
         let catalogue = recorded();
         let release = catalogue.newest_any.as_ref().unwrap();
         let archive = platform_asset(release, "linux", "x86_64").unwrap();
         assert_eq!(archive.name, "librarian-0.6.0-linux-x86_64.tar.gz");
         assert_eq!(archive.size, 32_371_327);
         let reason = installable(release, "linux", "x86_64").unwrap_err();
-        assert!(reason.contains("without a SHA256SUMS"), "{reason}");
+        assert!(reason.contains(MANIFEST_ASSET), "{reason}");
     }
 
     #[test]
@@ -615,13 +699,31 @@ mod tests {
     }
 
     #[test]
-    fn the_asset_is_chosen_per_platform() {
-        let catalogue = with_sums();
-        let release = catalogue.newest_stable.as_ref().unwrap();
-        let (linux, sums) = installable(release, "linux", "x86_64").unwrap();
+    fn the_asset_is_chosen_per_platform_and_requires_signed_manifest() {
+        let mut catalogue = with_sums();
+        let release = catalogue.newest_stable.as_mut().unwrap();
+        // Without signed manifest assets, SHA256SUMS alone is not trusted.
+        let unsigned = installable(release, "linux", "x86_64").unwrap_err();
+        assert!(unsigned.contains(MANIFEST_ASSET), "{unsigned}");
+        release.assets.push(AssetInfo {
+            name: MANIFEST_ASSET.to_string(),
+            size: 512,
+            url: format!(
+                "https://github.com/{DEFAULT_REPOSITORY}/releases/download/v0.7.0/{MANIFEST_ASSET}"
+            ),
+        });
+        release.assets.push(AssetInfo {
+            name: MANIFEST_SIG_ASSET.to_string(),
+            size: 256,
+            url: format!(
+                "https://github.com/{DEFAULT_REPOSITORY}/releases/download/v0.7.0/{MANIFEST_SIG_ASSET}"
+            ),
+        });
+        let (linux, manifest, sig) = installable(release, "linux", "x86_64").unwrap();
         assert_eq!(linux.name, "librarian-0.7.0-linux-x86_64.tar.gz");
-        assert_eq!(sums.name, CHECKSUMS_ASSET);
-        let (windows, _) = installable(release, "windows", "x86_64").unwrap();
+        assert_eq!(manifest.name, MANIFEST_ASSET);
+        assert_eq!(sig.name, MANIFEST_SIG_ASSET);
+        let (windows, _, _) = installable(release, "windows", "x86_64").unwrap();
         assert_eq!(windows.name, "librarian-0.7.0-windows-server-x86_64.zip");
         assert!(installable(release, "linux", "aarch64").is_err());
         assert!(installable(release, "macos", "x86_64").is_err());

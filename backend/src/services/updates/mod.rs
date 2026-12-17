@@ -1,39 +1,58 @@
-//! Server updates: checking GitHub for new releases, telling admins, and upgrading in place
-//! (design.md Q151–Q152).
+//! Server updates: checking GitHub for signed releases, verifying them against an out-of-band
+//! pinned trust store, notifying admins only for verified updates, and handing off explicit
+//! admin+2FA-approved upgrades and rollbacks to the least-privilege managed systemd installer
+//! (issues #116 and #117).
 //!
-//! - **The check** ([`Updater::check`]) reads the release list every 6 hours (first 2 minutes after
-//!   startup) and on "Check now", with an ETag, and records the newest stable, newest overall and
-//!   newest TV app release in the `updates.state` app setting. GitHub's rate limits set a time
-//!   before which nothing is asked again.
-//! - **The channel** is the `updates.channel` app setting (`stable` or `dev`); unset, it is Dev when
-//!   the running version is a pre-release and Stable otherwise. `updates.auto_check` (default on)
-//!   turns the background check off; "Check now" still works.
-//! - **The notification** goes to every admin once per version ([`notify`]).
-//! - **The upgrade** ([`Updater::start_upgrade`]): admin only, release builds on Linux and Windows
-//!   only ([`version::self_upgrade_block`]). Download the platform archive and `SHA256SUMS` from the
-//!   configured repository, verify, unpack the one binary, run it with `--version`, take and verify
-//!   a full backup, swap it in, restart. [`install`] has the swap, the marker and the rollback.
-//! - **The record.** Every attempt ends up in `updates.history` (from, to, when, who, outcome).
+//! Security invariants:
+//! - **Fail closed without keys.** If the out-of-band trust store
+//!   (`LIBRARIAN_UPDATE_TRUST_KEYS_FILE`, default `/opt/librarian/trust/update-signing-keys.json`)
+//!   is missing, unreadable, malformed, or has no active unrevoked keys, no release is advertised,
+//!   notified, staged, or installed.
+//! - **Verify before advertising.** Every candidate release must carry a valid Ed25519 signature
+//!   over `librarian-release-manifest.json` matching the configured repository, channel, platform,
+//!   freshness window, and monotonic anti-rollback watermark before it is stored or announced.
+//! - **No writable application executables & no self-replacement.** `librarian` never overwrites
+//!   its own binary. Managed upgrades write verified bytes to a fixed handoff directory; the
+//!   separate root-owned `librarian-updater.service` independently reverifies everything, runs an
+//!   offline backup, switches releases, health-checks `/healthz`, and rolls back automatically on
+//!   failure.
+//! - **No unattended install.** Background checks only check and notify. Upgrades and rollbacks
+//!   require explicit administrator approval and recent session-bound 2FA proof for the exact
+//!   verified version and manifest digest.
 
+pub mod cli;
 pub mod github;
 pub mod install;
+pub mod managed;
+pub mod manifest;
 pub mod notify;
 pub mod version;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use graphql_orm::graphql::filters::StringFilter;
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
-use self::github::{Catalogue, FetchOutcome, ReleaseInfo};
-use self::install::{InstallPaths, Marker, MarkerState, Startup, SwapStyle};
+use self::github::{Catalogue, FetchOutcome, ReleaseInfo, VerifiedReleaseMetadata};
+use self::managed::{
+    MANAGED_SCHEMA_VERSION, ManagedConfig, ManagedMode, ManagedRequest, ManagedStatus,
+    current_installed_version, executable_is_writable, new_request_id, previous_installed_version,
+    read_status, write_cancel_marker, write_rollback_handoff, write_upgrade_handoff,
+};
+use self::manifest::{
+    MANIFEST_SIZE_CAP, RollbackState, SIGNATURE_SIZE_CAP, TrustStore, VerifyParams,
+    advance_watermark, load_trust_store, trust_keys_path, verify_archive_file,
+    verify_manifest_bytes,
+};
 use self::version::{Blocked, BuildFacts, Channel, running_version};
 use crate::db::Database;
 use crate::graphql::entities::{
@@ -44,9 +63,9 @@ use crate::services::manager::ServicesManager;
 pub const SETTING_CATEGORY: &str = "updates";
 pub const SETTING_CHANNEL: &str = "updates.channel";
 pub const SETTING_AUTO_CHECK: &str = "updates.auto_check";
-/// Written by the checker: what GitHub last said.
+/// Written by the checker: verified release catalogue and anti-rollback state.
 pub const SETTING_STATE: &str = "updates.state";
-/// Written by upgrades: what happened, newest first.
+/// Written by managed upgrades/rollbacks: what happened, newest first.
 pub const SETTING_HISTORY: &str = "updates.history";
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -54,9 +73,10 @@ const FIRST_CHECK_DELAY: Duration = Duration::from_secs(120);
 /// "Check now" pressed again within this reuses the last answer.
 const MANUAL_CHECK_GAP: chrono::Duration = chrono::Duration::seconds(20);
 const HISTORY_LIMIT: usize = 20;
+const RECORDED_REQUEST_LIMIT: usize = 40;
 
 // ===========================================================================
-// What is stored
+// Persisted state
 // ===========================================================================
 
 /// The checker's record (`updates.state`).
@@ -69,12 +89,17 @@ pub struct CheckRecord {
     pub etag: Option<String>,
     /// GitHub asked to wait until then.
     pub wait_until: Option<String>,
+    /// Only cryptographically verified server releases are stored here.
     pub catalogue: Catalogue,
+    /// Persisted anti-rollback watermarks per channel.
+    pub rollback_state: RollbackState,
     /// Versions already announced to the admins.
     pub notified: Vec<String>,
+    /// Managed helper request IDs already recorded into `updates.history`.
+    pub recorded_requests: VecDeque<String>,
 }
 
-/// One upgrade attempt (`updates.history`).
+/// One upgrade or rollback attempt (`updates.history`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpgradeRecord {
@@ -82,12 +107,20 @@ pub struct UpgradeRecord {
     pub to: String,
     pub at: String,
     pub by: String,
-    /// `upgraded`, `rolled_back` or `failed`.
+    /// `upgraded`, `rolled_back`, `failed`, `cancelled`, or `interrupted`.
     pub outcome: String,
     #[serde(default)]
     pub detail: Option<String>,
     #[serde(default)]
     pub backup_snapshot_id: Option<String>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default = "default_operation")]
+    pub operation: String,
+}
+
+fn default_operation() -> String {
+    "upgrade".to_string()
 }
 
 async fn find_setting(db: &Database, key: &str) -> Option<AppSetting> {
@@ -150,7 +183,7 @@ async fn save_record(db: &Database, record: &CheckRecord) {
         db,
         SETTING_STATE,
         serde_json::to_string(record).unwrap_or_default(),
-        "Server updates: what the last check of GitHub found",
+        "Server updates: verified releases and anti-rollback state",
     )
     .await
     {
@@ -170,7 +203,7 @@ pub async fn record_history(db: &Database, entry: UpgradeRecord) {
         db,
         SETTING_HISTORY,
         serde_json::to_string(&history).unwrap_or_default(),
-        "Server updates: upgrades done from Settings › Updates",
+        "Server updates: upgrades and rollbacks from Settings › Updates",
     )
     .await
     {
@@ -212,16 +245,23 @@ fn parse_time(value: Option<&str>) -> Option<DateTime<Utc>> {
 }
 
 // ===========================================================================
-// The upgrade's progress
+// Progress tracking
 // ===========================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     Downloading,
     Verifying,
+    Staging,
+    HandedOff,
     BackingUp,
     Installing,
     Restarting,
+    RollingBack,
+    Completed,
+    RolledBack,
+    Cancelled,
+    Interrupted,
     Failed,
 }
 
@@ -230,25 +270,122 @@ impl Stage {
         match self {
             Self::Downloading => "downloading",
             Self::Verifying => "verifying",
+            Self::Staging => "staging",
+            Self::HandedOff => "queued",
             Self::BackingUp => "backing_up",
             Self::Installing => "installing",
             Self::Restarting => "restarting",
+            Self::RollingBack => "rolling_back",
+            Self::Completed => "completed",
+            Self::RolledBack => "rolled_back",
+            Self::Cancelled => "cancelled",
+            Self::Interrupted => "interrupted",
             Self::Failed => "failed",
         }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "downloading" => Self::Downloading,
+            "verifying" => Self::Verifying,
+            "staging" => Self::Staging,
+            "queued" | "handed_off" => Self::HandedOff,
+            "backing_up" => Self::BackingUp,
+            "installing" => Self::Installing,
+            "restarting" => Self::Restarting,
+            "rolling_back" => Self::RollingBack,
+            "completed" => Self::Completed,
+            "rolled_back" => Self::RolledBack,
+            "cancelled" => Self::Cancelled,
+            "interrupted" => Self::Interrupted,
+            _ => Self::Failed,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::RolledBack | Self::Cancelled | Self::Interrupted | Self::Failed
+        )
+    }
+
+    pub fn is_failed(self) -> bool {
+        matches!(self, Self::Failed | Self::Interrupted)
+    }
+
+    pub fn can_cancel_local(self) -> bool {
+        matches!(
+            self,
+            Self::Downloading | Self::Verifying | Self::Staging | Self::HandedOff
+        )
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct Progress {
+    pub request_id: Option<String>,
+    pub operation: String,
     pub target: String,
     pub stage: Stage,
     pub message: String,
+    pub recovery_hint: Option<String>,
+    pub can_cancel: bool,
     pub started_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
 
+struct ActiveOperation {
+    progress: Progress,
+    cancel_token: Option<CancellationToken>,
+}
+
 // ===========================================================================
-// The updater
+// Trust evaluation
+// ===========================================================================
+
+#[derive(Debug, Clone)]
+pub struct TrustSummary {
+    pub configured: bool,
+    pub key_ids: Vec<String>,
+    pub error: Option<String>,
+}
+
+fn inspect_trust(path: &std::path::Path, now: DateTime<Utc>) -> (Option<TrustStore>, TrustSummary) {
+    match load_trust_store(path) {
+        Ok(store) => match store.active_keys(now) {
+            Ok(active) => {
+                let key_ids = active.iter().map(|k| k.key_id.clone()).collect();
+                (
+                    Some(store),
+                    TrustSummary {
+                        configured: true,
+                        key_ids,
+                        error: None,
+                    },
+                )
+            }
+            Err(error) => (
+                None,
+                TrustSummary {
+                    configured: false,
+                    key_ids: Vec::new(),
+                    error: Some(format!("{error:#}")),
+                },
+            ),
+        },
+        Err(error) => (
+            None,
+            TrustSummary {
+                configured: false,
+                key_ids: Vec::new(),
+                error: Some(format!("{error:#}")),
+            },
+        ),
+    }
+}
+
+// ===========================================================================
+// Status & Updater
 // ===========================================================================
 
 /// What Settings › Updates shows.
@@ -261,37 +398,67 @@ pub struct Status {
     pub channel: Channel,
     pub channel_is_default: bool,
     pub auto_check: bool,
+    pub trust: TrustSummary,
+    pub managed_mode: ManagedMode,
     pub last_checked_at: Option<String>,
     pub last_error: Option<String>,
     pub next_check_at: Option<String>,
     pub latest: Option<ReleaseInfo>,
     pub update_available: bool,
-    /// Why the latest release can't be installed by Librarian itself, when it can't.
+    /// Why the latest release can't be installed right now.
     pub not_installable: Option<String>,
     pub blocked: Option<Blocked>,
     pub progress: Option<Progress>,
+    pub previous_version: Option<String>,
+    pub can_rollback: bool,
+    pub can_cancel: bool,
+    pub recovery_hint: Option<String>,
     pub history: Vec<UpgradeRecord>,
     pub tv_app: Option<ReleaseInfo>,
 }
 
 impl Status {
     pub fn can_self_upgrade(&self) -> bool {
-        self.update_available
+        self.trust.configured
+            && self.update_available
+            && self
+                .latest
+                .as_ref()
+                .is_some_and(|release| release.verified.is_some())
             && self.blocked.is_none()
             && self.not_installable.is_none()
             && self
                 .progress
                 .as_ref()
-                .is_none_or(|progress| progress.stage == Stage::Failed)
+                .is_none_or(|progress| progress.stage.is_terminal())
     }
+}
+
+/// Bind an exact verified release version and manifest SHA-256 into a single step-up target ID.
+pub fn upgrade_step_up_target(version: &str, manifest_sha256: &str) -> String {
+    format!(
+        "{}@{}",
+        version.trim().trim_start_matches('v'),
+        manifest_sha256.trim().to_ascii_lowercase()
+    )
+}
+
+pub fn parse_upgrade_step_up_target(target: &str) -> Option<(&str, &str)> {
+    let (version, sha) = target.trim().split_once('@')?;
+    if version.is_empty() || sha.len() != 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some((version, sha))
 }
 
 pub struct Updater {
     manager: Arc<ServicesManager>,
     facts: BuildFacts,
     repository: String,
+    trust_keys_file: PathBuf,
+    managed: ManagedConfig,
     check_lock: tokio::sync::Mutex<()>,
-    progress: Mutex<Option<Progress>>,
+    active: Mutex<Option<ActiveOperation>>,
     next_check_at: Mutex<Option<DateTime<Utc>>>,
 }
 
@@ -301,26 +468,34 @@ pub fn updater() -> Option<Arc<Updater>> {
     UPDATER.get().cloned()
 }
 
-/// Create the updater and start the background check. Call once, after the services started.
+/// Create the updater and start the background release check (check & notify only; never
+/// installs unattended). Call once, after services start.
 pub fn start(manager: Arc<ServicesManager>, tui: bool) {
     let updater = Arc::new(Updater {
         manager,
         facts: BuildFacts::current(tui),
         repository: github::repository(),
+        trust_keys_file: trust_keys_path(),
+        managed: ManagedConfig::from_env(),
         check_lock: tokio::sync::Mutex::new(()),
-        progress: Mutex::new(None),
+        active: Mutex::new(None),
         next_check_at: Mutex::new(None),
     });
     if UPDATER.set(updater.clone()).is_err() {
         return;
     }
+    let (_, trust) = inspect_trust(&updater.trust_keys_file, Utc::now());
     info!(
         version = %running_version(),
         build = updater.facts.kind().as_str(),
         repository = %updater.repository,
-        "Updates: running Librarian {} ({} build); checking {} for releases",
+        managed_mode = updater.managed.mode.as_str(),
+        trust_configured = trust.configured,
+        "Updates: running Librarian {} ({} build, {} installer, trust_configured={}); checking {} for signed releases",
         running_version(),
         updater.facts.kind().as_str(),
+        updater.managed.mode.as_str(),
+        trust.configured,
         updater.repository
     );
     tokio::spawn(async move {
@@ -337,13 +512,33 @@ pub fn start(manager: Arc<ServicesManager>, tui: bool) {
                 continue;
             }
             if let Err(error) = updater.check(false).await {
-                warn!(error = %error, "Updates: the release check failed: {error:#}");
+                warn!(error = %error, "Updates: the signed release check failed: {error:#}");
             }
         }
     });
 }
 
 impl Updater {
+    #[cfg(test)]
+    pub(crate) fn new_for_tests(
+        manager: Arc<ServicesManager>,
+        facts: BuildFacts,
+        repository: String,
+        trust_keys_file: PathBuf,
+        managed: ManagedConfig,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            manager,
+            facts,
+            repository,
+            trust_keys_file,
+            managed,
+            check_lock: tokio::sync::Mutex::new(()),
+            active: Mutex::new(None),
+            next_check_at: Mutex::new(None),
+        })
+    }
+
     async fn db(&self) -> Option<Database> {
         Some(self.manager.get_database().await?.pool().clone())
     }
@@ -352,69 +547,203 @@ impl Updater {
         *self.next_check_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(at);
     }
 
-    fn progress(&self) -> Option<Progress> {
-        self.progress
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    fn set_progress(&self, target: &str, stage: Stage, message: impl Into<String>) {
-        let message = message.into();
-        info!(target_version = %target, stage = stage.as_str(), "Updates: upgrade to {target}: {message}");
-        let mut slot = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-        let started_at = slot
-            .as_ref()
-            .filter(|progress| progress.target == target && progress.stage != Stage::Failed)
-            .map(|progress| progress.started_at)
-            .unwrap_or_else(Utc::now);
-        *slot = Some(Progress {
-            target: target.to_string(),
-            stage,
-            message,
-            started_at,
-            updated_at: Utc::now(),
-        });
-    }
-
-    /// Mark an upgrade as started, unless one already is (checked and set under one lock, so two
-    /// presses can't both start).
-    fn claim(&self, target: &str) -> bool {
-        let mut slot = self.progress.lock().unwrap_or_else(|e| e.into_inner());
-        if slot
-            .as_ref()
-            .is_some_and(|progress| progress.stage != Stage::Failed)
-        {
-            return false;
-        }
-        *slot = Some(Progress {
-            target: target.to_string(),
-            stage: Stage::Downloading,
-            message: "Starting".to_string(),
-            started_at: Utc::now(),
-            updated_at: Utc::now(),
-        });
-        true
-    }
-
     pub fn facts(&self) -> &BuildFacts {
         &self.facts
     }
 
-    /// Ask GitHub, record the answer and announce a new version. `manual` is "Check now": it
-    /// reports a rate-limit wait as an error instead of skipping quietly.
+    fn effective_progress(&self) -> Option<Progress> {
+        let local = self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|op| op.progress.clone());
+        let helper = if self.managed.mode == ManagedMode::Systemd {
+            read_status(&self.managed)
+        } else {
+            None
+        };
+        match (local, helper) {
+            (Some(local), Some(helper)) => {
+                // Once handed off to the helper, prefer the helper's status for that request ID.
+                if local.request_id.as_deref() == Some(helper.request_id.as_str()) {
+                    Some(progress_from_managed(&helper))
+                } else if !local.stage.is_terminal() {
+                    Some(local)
+                } else if helper.in_progress {
+                    Some(progress_from_managed(&helper))
+                } else {
+                    Some(local)
+                }
+            }
+            (Some(local), None) => Some(local),
+            (None, Some(helper)) => {
+                // Show in-progress helper operations or recent failures/interruptions with recovery hints.
+                if helper.in_progress
+                    || matches!(
+                        helper.stage.as_str(),
+                        "failed" | "interrupted" | "rolled_back"
+                    )
+                {
+                    Some(progress_from_managed(&helper))
+                } else {
+                    None
+                }
+            }
+            (None, None) => None,
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        if self
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|op| !op.progress.stage.is_terminal())
+        {
+            return true;
+        }
+        if self.managed.mode == ManagedMode::Systemd {
+            if self.managed.request_path().exists() {
+                return true;
+            }
+            if read_status(&self.managed).is_some_and(|st| st.in_progress) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn set_progress(
+        &self,
+        request_id: Option<String>,
+        operation: &str,
+        target: &str,
+        stage: Stage,
+        message: impl Into<String>,
+        recovery_hint: Option<String>,
+    ) {
+        let message = message.into();
+        info!(
+            target_version = %target,
+            operation = %operation,
+            stage = stage.as_str(),
+            "Updates: {operation} {target}: {message}"
+        );
+        let mut slot = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let started_at = slot
+            .as_ref()
+            .filter(|op| op.progress.target == target && !op.progress.stage.is_terminal())
+            .map(|op| op.progress.started_at)
+            .unwrap_or_else(Utc::now);
+        let cancel_token = if stage.is_terminal() {
+            None
+        } else {
+            slot.as_ref().and_then(|op| op.cancel_token.clone())
+        };
+        *slot = Some(ActiveOperation {
+            progress: Progress {
+                request_id,
+                operation: operation.to_string(),
+                target: target.to_string(),
+                stage,
+                message,
+                recovery_hint,
+                can_cancel: stage.can_cancel_local(),
+                started_at,
+                updated_at: Utc::now(),
+            },
+            cancel_token,
+        });
+    }
+
+    /// Claim the single-flight update/rollback lock atomically.
+    fn claim(
+        &self,
+        request_id: String,
+        operation: &str,
+        target: &str,
+        initial_stage: Stage,
+        initial_message: &str,
+    ) -> Option<CancellationToken> {
+        let mut slot = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if slot
+            .as_ref()
+            .is_some_and(|op| !op.progress.stage.is_terminal())
+        {
+            return None;
+        }
+        if self.managed.mode == ManagedMode::Systemd
+            && (self.managed.request_path().exists()
+                || read_status(&self.managed).is_some_and(|st| st.in_progress))
+        {
+            return None;
+        }
+        let token = CancellationToken::new();
+        let now = Utc::now();
+        *slot = Some(ActiveOperation {
+            progress: Progress {
+                request_id: Some(request_id),
+                operation: operation.to_string(),
+                target: target.to_string(),
+                stage: initial_stage,
+                message: initial_message.to_string(),
+                recovery_hint: None,
+                can_cancel: initial_stage.can_cancel_local(),
+                started_at: now,
+                updated_at: now,
+            },
+            cancel_token: Some(token.clone()),
+        });
+        Some(token)
+    }
+
+    /// Reconcile a finished managed helper status file into `updates.history` once per request ID.
+    pub async fn reconcile_managed_status(&self, db: &Database) {
+        if self.managed.mode != ManagedMode::Systemd {
+            return;
+        }
+        let Some(helper) = read_status(&self.managed) else {
+            return;
+        };
+        if !helper.is_terminal() {
+            return;
+        }
+        reconcile_terminal_managed_status(db, &helper).await;
+    }
+
+    /// Ask GitHub for releases, verify signed manifests against the out-of-band pinned trust
+    /// store, persist verified releases + anti-rollback watermarks, and notify admins ONLY for
+    /// cryptographically verified releases.
     pub async fn check(&self, manual: bool) -> Result<()> {
         let _guard = self.check_lock.lock().await;
         let db = self.db().await.context("database service not available")?;
+        let now = Utc::now();
         let mut record = load_record(&db).await;
         if record.repository.as_deref() != Some(self.repository.as_str()) {
             record = CheckRecord {
                 repository: Some(self.repository.clone()),
                 notified: record.notified,
+                recorded_requests: record.recorded_requests,
                 ..Default::default()
             };
         }
-        let now = Utc::now();
+
+        // Fail closed without valid pinned verification keys before talking to GitHub or advertising.
+        let (trust_opt, trust_summary) = inspect_trust(&self.trust_keys_file, now);
+        let Some(trust) = trust_opt else {
+            let message = trust_summary.error.unwrap_or_else(|| {
+                "Update verification trust keys are not provisioned; refusing to check or advertise releases.".to_string()
+            });
+            record.last_checked_at = Some(now.to_rfc3339());
+            record.last_error = Some(message.clone());
+            record.catalogue.newest_stable = None;
+            record.catalogue.newest_any = None;
+            save_record(&db, &record).await;
+            bail!(message);
+        };
+
         if let Some(until) = parse_time(record.wait_until.as_deref()).filter(|until| *until > now) {
             if manual {
                 bail!(
@@ -436,8 +765,22 @@ impl Updater {
             .flatten();
         let outcome = github::fetch_releases(&self.repository, etag.as_deref()).await;
         record.last_checked_at = Some(now.to_rfc3339());
+        let running = running_version();
+        let (active_channel, _) = channel(&db, &running).await;
+
         let result = match outcome {
             Ok(FetchOutcome::NotModified { wait_until }) => {
+                // Re-validate cached verified releases for expiry against current clock.
+                if let Some(ref rel) = record.catalogue.newest_stable
+                    && is_cached_manifest_expired(rel, now)
+                {
+                    record.catalogue.newest_stable = None;
+                }
+                if let Some(ref rel) = record.catalogue.newest_any
+                    && is_cached_manifest_expired(rel, now)
+                {
+                    record.catalogue.newest_any = None;
+                }
                 record.last_error = None;
                 record.wait_until = wait_until.map(|at| at.to_rfc3339());
                 Ok(())
@@ -447,11 +790,89 @@ impl Updater {
                 etag,
                 wait_until,
             }) => {
-                record.catalogue = github::catalogue(&releases, &self.repository);
+                let raw_catalogue = github::catalogue(&releases, &self.repository);
+                let mut verified_catalogue = Catalogue {
+                    newest_stable: None,
+                    newest_any: None,
+                    newest_tv: raw_catalogue.newest_tv,
+                };
+                let mut active_error: Option<String> = None;
+
+                if let Some(candidate) = raw_catalogue.newest_stable {
+                    match self
+                        .verify_candidate_from_github(
+                            &trust,
+                            &candidate,
+                            Channel::Stable,
+                            &running,
+                            now,
+                            &mut record.rollback_state,
+                        )
+                        .await
+                    {
+                        Ok(verified_release) => {
+                            verified_catalogue.newest_stable = Some(verified_release);
+                        }
+                        Err(error) => {
+                            let detail = format!(
+                                "Rejected unverified stable release {}: {error:#}",
+                                candidate.tag
+                            );
+                            warn!(tag = %candidate.tag, error = %detail, "Updates: {detail}");
+                            if active_channel == Channel::Stable {
+                                active_error = Some(detail);
+                            }
+                        }
+                    }
+                }
+
+                if let Some(candidate) = raw_catalogue.newest_any {
+                    // Reuse verified stable if both channels point to the same tag.
+                    if verified_catalogue
+                        .newest_stable
+                        .as_ref()
+                        .is_some_and(|stable| stable.tag == candidate.tag)
+                    {
+                        verified_catalogue.newest_any = verified_catalogue.newest_stable.clone();
+                    } else {
+                        match self
+                            .verify_candidate_from_github(
+                                &trust,
+                                &candidate,
+                                Channel::Dev,
+                                &running,
+                                now,
+                                &mut record.rollback_state,
+                            )
+                            .await
+                        {
+                            Ok(verified_release) => {
+                                verified_catalogue.newest_any = Some(verified_release);
+                            }
+                            Err(error) => {
+                                let detail = format!(
+                                    "Rejected unverified dev release {}: {error:#}",
+                                    candidate.tag
+                                );
+                                warn!(tag = %candidate.tag, error = %detail, "Updates: {detail}");
+                                if active_channel == Channel::Dev {
+                                    active_error = Some(detail);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                record.catalogue = verified_catalogue;
                 record.etag = etag;
-                record.last_error = None;
                 record.wait_until = wait_until.map(|at| at.to_rfc3339());
-                Ok(())
+                if let Some(err) = active_error {
+                    record.last_error = Some(err.clone());
+                    Err(anyhow!(err))
+                } else {
+                    record.last_error = None;
+                    Ok(())
+                }
             }
             Ok(FetchOutcome::RateLimited { until }) => {
                 record.wait_until = Some(until.to_rfc3339());
@@ -460,22 +881,64 @@ impl Updater {
                     until.format("%H:%M UTC")
                 );
                 record.last_error = Some(message.clone());
-                Err(anyhow::anyhow!(message))
+                Err(anyhow!(message))
             }
             Err(error) => {
                 record.last_error = Some(format!("{error:#}"));
                 Err(error)
             }
         };
+
         self.announce(&db, &mut record).await;
         save_record(&db, &record).await;
         result
     }
 
+    async fn verify_candidate_from_github(
+        &self,
+        trust: &TrustStore,
+        candidate: &ReleaseInfo,
+        expected_channel: Channel,
+        running: &Version,
+        now: DateTime<Utc>,
+        rollback_state: &mut RollbackState,
+    ) -> Result<ReleaseInfo> {
+        let (archive, manifest_asset, sig_asset) =
+            github::installable(candidate, self.facts.os, self.facts.arch)
+                .map_err(anyhow::Error::msg)?;
+        let raw_manifest =
+            github::download_small(&manifest_asset.url, &self.repository, MANIFEST_SIZE_CAP)
+                .await
+                .context("Could not download release manifest")?;
+        let raw_signature =
+            github::download_small(&sig_asset.url, &self.repository, SIGNATURE_SIZE_CAP)
+                .await
+                .context("Could not download release manifest signature")?;
+
+        verify_and_attach_candidate(
+            trust,
+            candidate,
+            archive,
+            &raw_manifest,
+            &raw_signature,
+            &self.repository,
+            &self.facts.platform(),
+            expected_channel,
+            running,
+            now,
+            rollback_state,
+        )
+    }
+
     async fn announce(&self, db: &Database, record: &mut CheckRecord) {
         let running = running_version();
         let (channel, _) = channel(db, &running).await;
-        let latest = record.catalogue.newest(channel).cloned();
+        // Only advertise releases that passed cryptographic verification.
+        let latest = record
+            .catalogue
+            .newest(channel)
+            .filter(|release| release.verified.is_some())
+            .cloned();
         notify::resolve_outdated(
             db,
             &running,
@@ -492,46 +955,115 @@ impl Updater {
         }
     }
 
-    /// Why this install can't upgrade itself to `release`, in one sentence pair, or `None`.
+    /// Why this install can't execute a managed upgrade to `release`, or `None`.
     fn why_not(&self, release: &ReleaseInfo) -> Option<String> {
-        if let Some(blocked) = version::self_upgrade_block(&self.facts) {
+        if let Some(blocked) = version::self_upgrade_block(&self.facts, self.managed.mode) {
             return Some(format!("{} {}", blocked.reason, blocked.instead));
         }
-        github::installable(release, self.facts.os, self.facts.arch)
-            .err()
-            .or_else(|| self.dir_problem())
+        if let Some(reason) = self.managed_safety_problem() {
+            return Some(reason);
+        }
+        if release.verified.is_none() {
+            return Some(
+                "This release has not passed pinned-key signature verification.".to_string(),
+            );
+        }
+        if is_cached_manifest_expired(release, Utc::now()) {
+            return Some(
+                "The signed release metadata has expired; press Check now to refresh.".to_string(),
+            );
+        }
+        github::installable(release, self.facts.os, self.facts.arch).err()
     }
 
-    fn dir_problem(&self) -> Option<String> {
-        let exe = self.facts.exe_path.as_ref()?;
-        let dir = InstallPaths::new(exe).dir().to_path_buf();
-        (!install::dir_writable(&dir)).then(|| {
-            format!(
-                "Librarian can't write to {}, where its binary is. Give the service user write access there, or replace the binary by hand.",
-                dir.display()
-            )
-        })
+    fn managed_safety_problem(&self) -> Option<String> {
+        if self.managed.mode != ManagedMode::Systemd {
+            return None;
+        }
+        #[cfg(test)]
+        if self.managed.allow_writable_exe_in_tests {
+            return managed::ensure_handoff_ready(&self.managed)
+                .err()
+                .map(|e| format!("{e:#}"));
+        }
+        if let Some(exe) = self.facts.exe_path.as_ref()
+            && executable_is_writable(exe)
+        {
+            return Some(format!(
+                "Application executable {} is writable by the service user. Managed updates require a root-owned read-only install under /opt/librarian (see docs/signed-updates.md).",
+                exe.display()
+            ));
+        }
+        managed::ensure_handoff_ready(&self.managed)
+            .err()
+            .map(|e| format!("{e:#}"))
     }
 
     pub async fn status(&self) -> Result<Status> {
         let db = self.db().await.context("database service not available")?;
+        self.reconcile_managed_status(&db).await;
+        let now = Utc::now();
         let running = running_version();
         let record = load_record(&db).await;
         let (channel, channel_is_default) = channel(&db, &running).await;
-        let latest = record.catalogue.newest(channel).cloned();
+        let (_, trust) = inspect_trust(&self.trust_keys_file, now);
+
+        // Fail closed: never expose a cached release as verified/available if trust is broken or
+        // the signed manifest has expired.
+        let latest = if trust.configured {
+            record
+                .catalogue
+                .newest(channel)
+                .filter(|release| {
+                    release.verified.is_some() && !is_cached_manifest_expired(release, now)
+                })
+                .cloned()
+        } else {
+            None
+        };
+
         let update_available = latest
             .as_ref()
             .and_then(ReleaseInfo::semver)
             .is_some_and(|version| version > running);
-        let blocked = version::self_upgrade_block(&self.facts);
-        let not_installable = match (&latest, update_available, &blocked) {
-            (Some(release), true, None) => {
-                github::installable(release, self.facts.os, self.facts.arch)
-                    .err()
-                    .or_else(|| self.dir_problem())
-            }
-            _ => None,
+        let blocked = version::self_upgrade_block(&self.facts, self.managed.mode);
+        let managed_problem = if blocked.is_none() {
+            self.managed_safety_problem()
+        } else {
+            None
         };
+        let not_installable = if !trust.configured {
+            trust.error.clone()
+        } else if let Some(problem) = managed_problem.clone() {
+            Some(problem)
+        } else {
+            match (&latest, update_available, &blocked) {
+                (Some(release), true, None) => {
+                    github::installable(release, self.facts.os, self.facts.arch).err()
+                }
+                _ => None,
+            }
+        };
+
+        let progress = self.effective_progress();
+        let busy = progress.as_ref().is_some_and(|p| !p.stage.is_terminal()) || self.is_busy();
+        let previous_version = if self.managed.mode == ManagedMode::Systemd {
+            previous_installed_version(&self.managed.release_prefix).or_else(|| {
+                read_status(&self.managed)
+                    .and_then(|st| st.previous_release)
+                    .filter(|v| v != &running.to_string())
+            })
+        } else {
+            None
+        };
+        let can_rollback = self.managed.mode == ManagedMode::Systemd
+            && blocked.is_none()
+            && managed_problem.is_none()
+            && previous_version.is_some()
+            && !busy;
+        let can_cancel = progress.as_ref().is_some_and(|p| p.can_cancel);
+        let recovery_hint = progress.as_ref().and_then(|p| p.recovery_hint.clone());
+
         let next_check_at = if auto_check(&db).await {
             let scheduled = *self.next_check_at.lock().unwrap_or_else(|e| e.into_inner());
             let wait = parse_time(record.wait_until.as_deref());
@@ -541,14 +1073,24 @@ impl Updater {
         } else {
             None
         };
+        let current_version = if self.managed.mode == ManagedMode::Systemd {
+            current_installed_version(&self.managed.release_prefix)
+                .filter(|v| v == &running.to_string())
+                .unwrap_or_else(|| running.to_string())
+        } else {
+            running.to_string()
+        };
+
         Ok(Status {
-            current_version: running.to_string(),
+            current_version,
             build_kind: self.facts.kind().as_str(),
             platform: self.facts.platform(),
             repository: self.repository.clone(),
             channel,
             channel_is_default,
             auto_check: auto_check(&db).await,
+            trust,
+            managed_mode: self.managed.mode,
             last_checked_at: record.last_checked_at.clone(),
             last_error: record.last_error.clone(),
             next_check_at,
@@ -556,48 +1098,166 @@ impl Updater {
             update_available,
             not_installable,
             blocked,
-            progress: self.progress(),
+            progress,
+            previous_version,
+            can_rollback,
+            can_cancel,
+            recovery_hint,
             history: load_history(&db).await,
             tv_app: record.catalogue.newest_tv.clone(),
         })
     }
 
-    /// Start upgrading to `version`, which must be the newest release on the channel. Returns once
-    /// the work is under way; [`Status::progress`] follows it.
-    pub async fn start_upgrade(self: &Arc<Self>, version: &str, by: &str) -> Result<()> {
+    /// Validate that an upgrade step-up challenge may begin for `(version, manifest_sha256)`.
+    pub async fn validate_upgrade_target(
+        &self,
+        version: &str,
+        manifest_sha256: &str,
+    ) -> Result<(ReleaseInfo, Channel)> {
         let status = self.status().await?;
+        if !status.trust.configured {
+            bail!(
+                "{}",
+                status.trust.error.unwrap_or_else(|| {
+                    "Update verification trust keys are not provisioned.".to_string()
+                })
+            );
+        }
         if let Some(blocked) = &status.blocked {
             bail!("{} {}", blocked.reason, blocked.instead);
+        }
+        if let Some(reason) = &status.not_installable {
+            bail!("{reason}");
+        }
+        if self.is_busy() {
+            bail!("An update or rollback is already in progress");
         }
         let release = status
             .latest
             .clone()
-            .context("No release is known yet; check for updates first")?;
-        if release.version != version.trim().trim_start_matches('v') {
+            .context("No verified release is available; check for updates first")?;
+        let verified = release
+            .verified
+            .as_ref()
+            .context("The release has not passed signed manifest verification")?;
+        let normalized_version = version.trim().trim_start_matches('v');
+        if release.version != normalized_version {
             bail!(
-                "{} is not the newest release on the {} channel ({} is); check again",
-                version,
+                "{normalized_version} is not the newest verified release on the {} channel ({} is); check again",
                 status.channel.as_str(),
+                release.version
+            );
+        }
+        if !verified
+            .manifest_sha256
+            .eq_ignore_ascii_case(manifest_sha256.trim())
+        {
+            bail!(
+                "The release manifest digest for {} has changed; refresh Settings › Updates and verify again",
                 release.version
             );
         }
         if !status.update_available {
             bail!("This server already runs {}", status.current_version);
         }
-        if let Some(reason) = status.not_installable {
-            bail!(reason);
+        Ok((release, status.channel))
+    }
+
+    /// Validate that a rollback step-up challenge may begin for `target_version`.
+    pub async fn validate_rollback_target(&self, target_version: &str) -> Result<String> {
+        let status = self.status().await?;
+        if self.managed.mode != ManagedMode::Systemd {
+            bail!("Managed rollback is only available on managed systemd installations");
         }
-        if !self.claim(&release.version) {
-            bail!("An upgrade is already under way");
+        if let Some(blocked) = &status.blocked {
+            bail!("{} {}", blocked.reason, blocked.instead);
         }
+        if let Some(problem) = self.managed_safety_problem() {
+            bail!("{problem}");
+        }
+        if self.is_busy() {
+            bail!("An update or rollback is already in progress");
+        }
+        let previous = status
+            .previous_version
+            .context("No previous release is installed to roll back to")?;
+        let requested = target_version.trim().trim_start_matches('v');
+        if previous != requested {
+            bail!(
+                "Rollback target '{requested}' does not match the installed previous release '{previous}'"
+            );
+        }
+        Ok(previous)
+    }
+
+    /// Start an admin+2FA-approved managed upgrade to the exact verified release.
+    pub async fn start_upgrade(
+        self: &Arc<Self>,
+        version: &str,
+        manifest_sha256: &str,
+        by: &str,
+    ) -> Result<()> {
+        let (release, active_channel) = self
+            .validate_upgrade_target(version, manifest_sha256)
+            .await?;
+        let request_id = new_request_id();
+        let Some(cancel_token) = self.claim(
+            request_id.clone(),
+            "upgrade",
+            &release.version,
+            Stage::Downloading,
+            "Starting verified release download",
+        ) else {
+            bail!("An update or rollback is already in progress");
+        };
+
         let updater = self.clone();
         let by = by.to_string();
+        let expected_sha = manifest_sha256.trim().to_ascii_lowercase();
         tokio::spawn(async move {
             let target = release.version.clone();
-            if let Err(error) = updater.upgrade(&release, &by).await {
+            if let Err(error) = updater
+                .run_managed_upgrade(
+                    &request_id,
+                    &release,
+                    active_channel,
+                    &expected_sha,
+                    &by,
+                    &cancel_token,
+                )
+                .await
+            {
+                let cancelled = cancel_token.is_cancelled();
                 let detail = format!("{error:#}");
-                error!(target_version = %target, error = %detail, "Updates: the upgrade to {target} failed: {detail}");
-                updater.set_progress(&target, Stage::Failed, detail.clone());
+                let (stage, outcome) = if cancelled {
+                    (Stage::Cancelled, "cancelled")
+                } else {
+                    error!(
+                        target_version = %target,
+                        request_id = %request_id,
+                        error = %detail,
+                        "Updates: staging upgrade to {target} failed: {detail}"
+                    );
+                    (Stage::Failed, "failed")
+                };
+                managed::cleanup_staging(&updater.managed);
+                updater.set_progress(
+                    Some(request_id.clone()),
+                    "upgrade",
+                    &target,
+                    stage,
+                    if cancelled {
+                        "Upgrade cancelled before switching releases. Nothing was changed."
+                            .to_string()
+                    } else {
+                        detail.clone()
+                    },
+                    if cancelled {
+                        None
+                    } else {
+                        Some("No release was switched. Review the error above and check trust keys or connectivity before retrying.".to_string())
+                    },
+                );
                 if let Some(db) = updater.db().await {
                     record_history(
                         &db,
@@ -606,9 +1266,11 @@ impl Updater {
                             to: target,
                             at: Utc::now().to_rfc3339(),
                             by,
-                            outcome: "failed".to_string(),
+                            outcome: outcome.to_string(),
                             detail: Some(detail),
                             backup_snapshot_id: None,
+                            request_id: Some(request_id),
+                            operation: "upgrade".to_string(),
                         },
                     )
                     .await;
@@ -618,391 +1280,615 @@ impl Updater {
         Ok(())
     }
 
-    async fn upgrade(&self, release: &ReleaseInfo, by: &str) -> Result<()> {
-        let target = release.version.as_str();
-        let expected = release
-            .semver()
-            .context("the release tag is not a version")?;
-        let (archive, sums) = github::installable(release, self.facts.os, self.facts.arch)
-            .map_err(anyhow::Error::msg)?;
-        let exe = self
-            .facts
-            .exe_path
-            .clone()
-            .context("Librarian can't tell which file it runs from")?;
-        let paths = InstallPaths::new(exe);
-        let staging = paths.staging();
-        let _ = tokio::fs::remove_dir_all(&staging).await;
-        tokio::fs::create_dir_all(&staging)
-            .await
-            .with_context(|| format!("Could not create {}", staging.display()))?;
-        let result = self
-            .download_verify_install(release, &expected, archive, sums, &paths, &staging, by)
-            .await;
-        let _ = tokio::fs::remove_dir_all(&staging).await;
-        result?;
-
-        info!(
-            from = %running_version(),
-            to = %target,
-            by = %by,
-            "Updates: Librarian {target} is in place at {}; restarting into it",
-            paths.exe.display()
-        );
-        if let Some(db) = self.db().await {
-            notify::resolve_outdated(&db, &expected, None).await;
-        }
-        self.set_progress(
-            target,
-            Stage::Restarting,
-            format!("Restarting into {target}. This page reconnects by itself."),
-        );
-        request_restart(paths.exe.clone());
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn download_verify_install(
+    async fn run_managed_upgrade(
         &self,
+        request_id: &str,
         release: &ReleaseInfo,
-        expected: &Version,
-        archive: &github::AssetInfo,
-        sums: &github::AssetInfo,
-        paths: &InstallPaths,
-        staging: &std::path::Path,
+        active_channel: Channel,
+        expected_manifest_sha256: &str,
         by: &str,
+        cancel: &CancellationToken,
     ) -> Result<()> {
         let target = release.version.as_str();
+        let now = Utc::now();
+        let trust = load_trust_store(&self.trust_keys_file)?;
+        let (archive_asset, manifest_asset, sig_asset) =
+            github::installable(release, self.facts.os, self.facts.arch)
+                .map_err(anyhow::Error::msg)?;
+
         self.set_progress(
+            Some(request_id.to_string()),
+            "upgrade",
+            target,
+            Stage::Verifying,
+            "Downloading and verifying signed release metadata",
+            None,
+        );
+        if cancel.is_cancelled() {
+            bail!("Upgrade cancelled");
+        }
+        let raw_manifest =
+            github::download_small(&manifest_asset.url, &self.repository, MANIFEST_SIZE_CAP)
+                .await
+                .context("Could not download release manifest")?;
+        let raw_signature =
+            github::download_small(&sig_asset.url, &self.repository, SIGNATURE_SIZE_CAP)
+                .await
+                .context("Could not download release manifest signature")?;
+
+        let db = self.db().await.context("database service not available")?;
+        let record = load_record(&db).await;
+        let running = running_version();
+        let params = VerifyParams {
+            repository: &self.repository,
+            platform: &self.facts.platform(),
+            expected_channel: Some(active_channel),
+            expected_tag: Some(&release.tag),
+            expected_version: Some(target),
+            expected_manifest_sha256: Some(expected_manifest_sha256),
+            running_version: Some(&running),
+            require_newer_than_running: true,
+            now,
+        };
+        let verified = verify_manifest_bytes(
+            &trust,
+            &raw_manifest,
+            &raw_signature,
+            &params,
+            Some(&record.rollback_state),
+        )?;
+        if verified.artifact.name != archive_asset.name
+            || verified.artifact.size != archive_asset.size
+        {
+            bail!(
+                "GitHub asset metadata for {} does not match the signed manifest",
+                archive_asset.name
+            );
+        }
+
+        self.set_progress(
+            Some(request_id.to_string()),
+            "upgrade",
             target,
             Stage::Downloading,
             format!(
                 "Downloading {} ({} MB)",
-                archive.name,
-                archive.size.div_ceil(1024 * 1024)
+                verified.artifact.name,
+                verified.artifact.size.div_ceil(1024 * 1024)
             ),
+            None,
         );
-        let sums_text =
-            github::download_small(&sums.url, &self.repository, github::CHECKSUMS_SIZE_CAP)
-                .await
-                .context("Could not download SHA256SUMS")?;
-        let sums_text = String::from_utf8(sums_text).context("SHA256SUMS is not text")?;
-        let archive_path = staging.join(&archive.name);
-        let actual = github::download_to_file(
-            &archive.url,
+        let staging_dir = self.managed.staging_dir();
+        let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+        tokio::fs::create_dir_all(&staging_dir)
+            .await
+            .with_context(|| format!("Could not create {}", staging_dir.display()))?;
+        let staged_archive = staging_dir.join("archive.tar.gz");
+        let downloaded_sha = github::download_to_file_cancellable(
+            &archive_asset.url,
             &self.repository,
-            archive.size,
+            verified.artifact.size,
             github::ARCHIVE_SIZE_CAP,
-            &archive_path,
+            &staged_archive,
+            Some(cancel),
         )
         .await
-        .with_context(|| format!("Could not download {}", archive.name))?;
+        .with_context(|| format!("Could not download {}", verified.artifact.name))?;
 
-        self.set_progress(target, Stage::Verifying, "Checking the SHA-256 checksum");
-        github::verify_checksum(&sums_text, &archive.name, &actual)?;
-        let binary_name = github::binary_name(self.facts.os);
-        let unpacked = staging.join(binary_name);
-        {
-            let archive_path = archive_path.clone();
-            let unpacked = unpacked.clone();
-            tokio::task::spawn_blocking(move || {
-                install::extract_binary(&archive_path, binary_name, &unpacked)
-            })
-            .await
-            .context("unpacking panicked")??;
+        if cancel.is_cancelled() {
+            bail!("Upgrade cancelled");
         }
         self.set_progress(
+            Some(request_id.to_string()),
+            "upgrade",
             target,
             Stage::Verifying,
-            "Checking that the new binary runs",
+            "Verifying exact archive bytes against the signed release manifest",
+            None,
         );
-        install::preflight(&unpacked, expected).await?;
+        if !downloaded_sha.eq_ignore_ascii_case(&verified.artifact.sha256) {
+            bail!(
+                "Downloaded archive SHA-256 ({downloaded_sha}) does not match signed digest ({})",
+                verified.artifact.sha256
+            );
+        }
+        let staged_clone = staged_archive.clone();
+        let artifact_clone = verified.artifact.clone();
+        tokio::task::spawn_blocking(move || verify_archive_file(&staged_clone, &artifact_clone))
+            .await
+            .context("archive verification panicked")??;
 
-        self.set_progress(target, Stage::BackingUp, "Taking a full database backup");
-        let backup = self
-            .manager
-            .get_backup()
-            .await
-            .context("The backup service is not available, so Librarian won't upgrade")?;
-        let snapshot = backup
-            .create_full_backup()
-            .await
-            .context("The backup failed, so Librarian won't upgrade")?
-            .context("The backup returned no snapshot, so Librarian won't upgrade")?;
-        backup
-            .verify_snapshot(&snapshot.snapshot_id)
-            .await
-            .context("The backup did not verify, so Librarian won't upgrade")?;
-        info!(snapshot = %snapshot.snapshot_id, "Updates: backup {} taken before upgrading to {target}", snapshot.snapshot_id);
-
-        self.set_progress(target, Stage::Installing, "Swapping in the new binary");
-        tokio::fs::rename(&unpacked, paths.incoming())
-            .await
-            .with_context(|| {
-                format!(
-                    "Could not move the new binary to {}",
-                    paths.incoming().display()
-                )
-            })?;
-        let marker = Marker {
-            state: MarkerState::Pending,
-            from: running_version().to_string(),
-            to: target.to_string(),
-            by: by.to_string(),
-            at: Utc::now().to_rfc3339(),
-            attempts: 0,
-            reason: None,
-            backup_snapshot_id: Some(snapshot.snapshot_id.clone()),
+        if cancel.is_cancelled() {
+            bail!("Upgrade cancelled");
+        }
+        self.set_progress(
+            Some(request_id.to_string()),
+            "upgrade",
+            target,
+            Stage::Staging,
+            "Handing verified release off to the managed systemd updater",
+            None,
+        );
+        let request = ManagedRequest {
+            schema_version: MANAGED_SCHEMA_VERSION,
+            request_id: request_id.to_string(),
+            operation: "upgrade".to_string(),
+            target_version: verified.manifest.version.clone(),
+            requested_by: by.to_string(),
+            requested_at: Utc::now().to_rfc3339(),
+            channel: Some(verified.channel.as_str().to_string()),
+            manifest_sha256: Some(verified.manifest_sha256.clone()),
+            artifact_name: Some(verified.artifact.name.clone()),
+            artifact_sha256: Some(verified.artifact.sha256.clone()),
+            artifact_size: Some(verified.artifact.size),
         };
-        install::write_marker(paths, &marker)?;
-        if let Err(error) = install::swap_in(paths, SwapStyle::for_this_platform()) {
-            install::remove_marker(paths);
-            let _ = std::fs::remove_file(paths.incoming());
+        let managed_cfg = self.managed.clone();
+        let manifest_bytes = verified.raw_manifest.clone();
+        let sig_bytes = verified.raw_signature.clone();
+        tokio::task::spawn_blocking(move || {
+            write_upgrade_handoff(
+                &managed_cfg,
+                &request,
+                &manifest_bytes,
+                &sig_bytes,
+                &staged_archive,
+            )
+        })
+        .await
+        .context("handoff write panicked")??;
+        managed::cleanup_staging(&self.managed);
+
+        self.set_progress(
+            Some(request_id.to_string()),
+            "upgrade",
+            target,
+            Stage::HandedOff,
+            format!(
+                "Queued for managed systemd updater: independently verifying, backing up, switching to {target}, and health-checking."
+            ),
+            None,
+        );
+        Ok(())
+    }
+
+    /// Start an admin+2FA-approved managed rollback to the installed `previous` release.
+    pub async fn start_rollback(self: &Arc<Self>, target_version: &str, by: &str) -> Result<()> {
+        let previous = self.validate_rollback_target(target_version).await?;
+        let request_id = new_request_id();
+        let Some(_cancel_token) = self.claim(
+            request_id.clone(),
+            "rollback",
+            &previous,
+            Stage::HandedOff,
+            "Queued rollback for the managed systemd updater",
+        ) else {
+            bail!("An update or rollback is already in progress");
+        };
+        let request = ManagedRequest {
+            schema_version: MANAGED_SCHEMA_VERSION,
+            request_id: request_id.clone(),
+            operation: "rollback".to_string(),
+            target_version: previous.clone(),
+            requested_by: by.to_string(),
+            requested_at: Utc::now().to_rfc3339(),
+            channel: None,
+            manifest_sha256: None,
+            artifact_name: None,
+            artifact_sha256: None,
+            artifact_size: None,
+        };
+        if let Err(error) = write_rollback_handoff(&self.managed, &request) {
+            self.set_progress(
+                Some(request_id),
+                "rollback",
+                &previous,
+                Stage::Failed,
+                format!("{error:#}"),
+                Some("No release was switched.".to_string()),
+            );
             return Err(error);
         }
+        self.set_progress(
+            Some(request_id),
+            "rollback",
+            &previous,
+            Stage::HandedOff,
+            format!("Queued rollback to {previous} for the managed systemd updater."),
+            None,
+        );
         Ok(())
+    }
+
+    /// Cancel an in-progress update before the managed helper begins switching releases.
+    pub async fn cancel_upgrade(&self) -> Result<()> {
+        let (request_id, stage, token) = {
+            let slot = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(op) = slot.as_ref()
+                && !op.progress.stage.is_terminal()
+            {
+                (
+                    op.progress.request_id.clone(),
+                    op.progress.stage,
+                    op.cancel_token.clone(),
+                )
+            } else if self.managed.mode == ManagedMode::Systemd
+                && let Some(helper) = read_status(&self.managed)
+                && helper.in_progress
+            {
+                (
+                    Some(helper.request_id.clone()),
+                    Stage::parse(&helper.stage),
+                    None,
+                )
+            } else {
+                bail!("No update or rollback is currently in progress");
+            }
+        };
+
+        if matches!(
+            stage,
+            Stage::Downloading | Stage::Verifying | Stage::Staging
+        ) {
+            if let Some(token) = token {
+                token.cancel();
+            }
+            managed::cleanup_staging(&self.managed);
+            return Ok(());
+        }
+
+        if stage == Stage::HandedOff {
+            let Some(req_id) = request_id else {
+                bail!("Cannot cancel: missing managed request identifier");
+            };
+            if self.managed.mode == ManagedMode::Systemd {
+                if let Some(helper) = read_status(&self.managed)
+                    && helper.request_id == req_id
+                    && !helper.can_cancel_in_helper()
+                {
+                    bail!(
+                        "The managed updater has already reached '{}' and cannot be cancelled safely",
+                        helper.stage
+                    );
+                }
+                write_cancel_marker(&self.managed, &req_id, Utc::now())?;
+                return Ok(());
+            }
+        }
+
+        bail!(
+            "The managed updater is already in '{}' and cannot be cancelled safely",
+            stage.as_str()
+        )
     }
 }
 
+fn progress_from_managed(status: &ManagedStatus) -> Progress {
+    let stage = Stage::parse(&status.stage);
+    Progress {
+        request_id: Some(status.request_id.clone()),
+        operation: status.operation.clone(),
+        target: status.target_version.clone(),
+        stage,
+        message: status.message.clone(),
+        recovery_hint: status.recovery_hint.clone(),
+        can_cancel: status.can_cancel_in_helper(),
+        started_at: parse_time(Some(&status.started_at)).unwrap_or_else(Utc::now),
+        updated_at: parse_time(Some(&status.updated_at)).unwrap_or_else(Utc::now),
+    }
+}
+
+fn is_cached_manifest_expired(release: &ReleaseInfo, now: DateTime<Utc>) -> bool {
+    let Some(verified) = &release.verified else {
+        return true;
+    };
+    parse_time(Some(&verified.manifest_expires_at)).is_none_or(|exp| now >= exp)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_and_attach_candidate(
+    trust: &TrustStore,
+    candidate: &ReleaseInfo,
+    archive: &github::AssetInfo,
+    raw_manifest: &[u8],
+    raw_signature: &[u8],
+    repository: &str,
+    platform: &str,
+    expected_channel: Channel,
+    running: &Version,
+    now: DateTime<Utc>,
+    rollback_state: &mut RollbackState,
+) -> Result<ReleaseInfo> {
+    let params = VerifyParams {
+        repository,
+        platform,
+        expected_channel: Some(expected_channel),
+        expected_tag: Some(&candidate.tag),
+        expected_version: Some(&candidate.version),
+        expected_manifest_sha256: None,
+        running_version: Some(running),
+        require_newer_than_running: false,
+        now,
+    };
+    let verified = verify_manifest_bytes(
+        trust,
+        raw_manifest,
+        raw_signature,
+        &params,
+        Some(rollback_state),
+    )?;
+    if verified.artifact.name != archive.name || verified.artifact.size != archive.size {
+        bail!(
+            "GitHub release asset '{}' ({} bytes) does not match signed manifest artifact '{}' ({} bytes)",
+            archive.name,
+            archive.size,
+            verified.artifact.name,
+            verified.artifact.size
+        );
+    }
+    advance_watermark(rollback_state, &verified, expected_channel)?;
+    let mut accepted = candidate.clone();
+    accepted.verified = Some(VerifiedReleaseMetadata {
+        manifest_sha256: verified.manifest_sha256,
+        signing_key_id: verified.signing_key_id,
+        manifest_sequence: verified.manifest.sequence,
+        manifest_issued_at: verified.manifest.issued_at,
+        manifest_expires_at: verified.manifest.expires_at,
+        signed_channel: verified.manifest.channel,
+        artifact_name: verified.artifact.name,
+        artifact_size: verified.artifact.size,
+        artifact_sha256: verified.artifact.sha256,
+    });
+    Ok(accepted)
+}
+
 // ===========================================================================
-// Restarting
+// Lifecycle hooks (kept compatible with lib.rs)
 // ===========================================================================
 
-static RESTART: OnceLock<PathBuf> = OnceLock::new();
 static RESTART_NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+static READY: AtomicBool = AtomicBool::new(false);
 
 fn restart_notify() -> &'static tokio::sync::Notify {
     RESTART_NOTIFY.get_or_init(tokio::sync::Notify::new)
 }
 
-fn request_restart(exe: PathBuf) {
-    let _ = RESTART.set(exe);
-    restart_notify().notify_one();
-}
-
-/// Resolves when an upgrade wants the server to stop and restart. The main loop then stops the
-/// services as for a shutdown and calls [`restart_if_requested`].
+/// Resolves only if an in-process restart were ever requested (managed systemd restarts externally).
 pub async fn restart_requested() {
     restart_notify().notified().await;
 }
 
-/// After a clean shutdown: restart into the new binary if an upgrade asked for it.
-pub fn restart_if_requested() {
-    if let Some(exe) = RESTART.get() {
-        info!("Updates: restarting into {}", exe.display());
-        install::restart_into(exe);
-    }
-}
+/// Kept for lifecycle compatibility; managed installs never exec/replace themselves in process.
+pub fn restart_if_requested() {}
 
-// ===========================================================================
-// Startup: trials and rollbacks
-// ===========================================================================
-
-/// What the start of the process found, kept until the database is up to record it.
-static STARTUP: Mutex<Option<Startup>> = Mutex::new(None);
-static READY: AtomicBool = AtomicBool::new(false);
-
-/// Server invocations only: the offline commands and `--version` must not count as a start.
+/// Server invocations only: offline commands and `--version` must not count as a server start.
 pub fn is_server_invocation(args: &[String]) -> bool {
     !args.iter().any(|arg| {
         matches!(
             arg.as_str(),
-            "backup" | "schema" | "credentials" | "repair" | "--version" | "-V"
+            "backup" | "schema" | "credentials" | "repair" | "update" | "--version" | "-V"
         )
     })
 }
 
-/// Run first thing in a server start, before configuration is read, so even a new binary that
-/// cannot read its configuration is rolled back on its next start. See [`install`] for the marker.
-pub fn on_process_start() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if !is_server_invocation(&args) {
-        return;
-    }
-    let Some(exe) = version::current_exe() else {
-        return;
-    };
-    let paths = InstallPaths::new(exe);
-    let decision = install::startup_decision(install::read_marker(&paths), &running_version());
-    let keep = match decision {
-        Startup::Normal => return,
-        Startup::Trial(mut marker) => {
-            marker.attempts += 1;
-            if let Err(error) = install::write_marker(&paths, &marker) {
-                eprintln!(
-                    "Librarian upgrade: could not count this start of {}: {error:#}",
-                    marker.to
-                );
-            }
-            eprintln!(
-                "Librarian upgrade: first start of {} (from {}); it rolls back unless it is ready within {} seconds",
-                marker.to,
-                marker.from,
-                install::READY_DEADLINE.as_secs()
-            );
-            spawn_watchdog(paths.clone());
-            Startup::Trial(marker)
-        }
-        Startup::RollBack(marker) => {
-            let reason = format!(
-                "Librarian {} stopped before it was ready, so {} was put back.",
-                marker.to, marker.from
-            );
-            eprintln!("Librarian upgrade: {reason}");
-            match install::roll_back_and_restart(&paths, marker.clone(), &reason) {
-                Ok(()) => return,
-                Err(error) => {
-                    eprintln!(
-                        "Librarian upgrade: the rollback failed: {error:#}; carrying on with {}",
-                        marker.to
-                    );
-                    install::remove_marker(&paths);
-                    let mut marker = marker;
-                    marker.reason = Some(format!(
-                        "Librarian {} failed its first start and could not be rolled back: {error:#}",
-                        marker.to
-                    ));
-                    Startup::Stale(marker)
-                }
-            }
-        }
-        Startup::RolledBack(marker) => {
-            install::remove_marker(&paths);
-            Startup::RolledBack(marker)
-        }
-        Startup::Stale(marker) => {
-            install::remove_marker(&paths);
-            // Only worth reporting when the binary it started from is still the one running; a
-            // binary someone put in place by hand has nothing to say about it.
-            if marker.from != running_version().to_string() {
-                return;
-            }
-            Startup::Stale(marker)
-        }
-    };
-    *STARTUP.lock().unwrap_or_else(|e| e.into_inner()) = Some(keep);
-}
+/// Process start hook. Managed systemd installs never mutate binaries on process start.
+pub fn on_process_start() {}
 
-fn spawn_watchdog(paths: InstallPaths) {
-    let spawned = std::thread::Builder::new()
-        .name("librarian-upgrade-watchdog".to_string())
-        .spawn(move || {
-            let started = std::time::Instant::now();
-            while started.elapsed() < install::READY_DEADLINE {
-                if READY.load(Ordering::Acquire) {
-                    return;
-                }
-                std::thread::sleep(Duration::from_secs(1));
-            }
-            if READY.load(Ordering::Acquire) {
-                return;
-            }
-            let Some(marker) = install::read_marker(&paths) else {
-                return;
-            };
-            let reason = format!(
-                "Librarian {} was not ready within {} seconds, so {} was put back.",
-                marker.to,
-                install::READY_DEADLINE.as_secs(),
-                marker.from
-            );
-            eprintln!("Librarian upgrade: {reason}");
-            if let Err(error) = install::roll_back_and_restart(&paths, marker, &reason) {
-                eprintln!("Librarian upgrade: the rollback failed: {error:#}");
-            }
-        });
-    if let Err(error) = spawned {
-        eprintln!("Librarian upgrade: could not start the startup watchdog: {error}");
-    }
-}
-
-/// The server is listening: this start counts as "started ok". Records how the last upgrade
-/// ended and tells the admins about a rollback.
+/// The server is listening: reconcile any completed or rolled-back managed update status into
+/// `updates.history` and notify admins.
 pub async fn mark_ready(db: &Database) {
     READY.store(true, Ordering::Release);
-    let startup = STARTUP.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let Some(startup) = startup else {
+    let managed = ManagedConfig::from_env();
+    if managed.mode != ManagedMode::Systemd {
         return;
+    }
+    if let Some(updater) = updater() {
+        updater.reconcile_managed_status(db).await;
+    } else if let Some(helper) = read_status(&managed)
+        && helper.is_terminal()
+    {
+        // `mark_ready` is called right before `updates::start`: reconcile directly with `db`.
+        reconcile_terminal_managed_status(db, &helper).await;
+    }
+}
+
+async fn reconcile_terminal_managed_status(db: &Database, helper: &ManagedStatus) {
+    let mut record = load_record(db).await;
+    if record
+        .recorded_requests
+        .iter()
+        .any(|id| id == &helper.request_id)
+    {
+        return;
+    }
+    let outcome = match helper.stage.as_str() {
+        "completed" => "upgraded",
+        "rolled_back" => "rolled_back",
+        "cancelled" => "cancelled",
+        "interrupted" => "interrupted",
+        _ => "failed",
     };
-    match startup {
-        Startup::Trial(marker) => {
-            if let Some(exe) = version::current_exe() {
-                install::remove_marker(&InstallPaths::new(exe));
-            }
-            info!(from = %marker.from, to = %marker.to, by = %marker.by, "Updates: upgraded from {} to {}; this start is ready", marker.from, marker.to);
-            record_history(
-                db,
-                UpgradeRecord {
-                    from: marker.from.clone(),
-                    to: marker.to.clone(),
-                    at: marker.at.clone(),
-                    by: marker.by.clone(),
-                    outcome: "upgraded".to_string(),
-                    detail: None,
-                    backup_snapshot_id: marker.backup_snapshot_id.clone(),
-                },
-            )
-            .await;
-            if let Ok(running) = Version::parse(&marker.to) {
-                notify::resolve_outdated(db, &running, None).await;
-            }
+    let detail = match (&helper.message, &helper.recovery_hint) {
+        (msg, Some(hint)) if !hint.is_empty() => Some(format!("{msg} {hint}")),
+        (msg, _) if outcome != "upgraded" => Some(msg.clone()),
+        _ => None,
+    };
+    let from = helper
+        .from_version
+        .clone()
+        .unwrap_or_else(|| running_version().to_string());
+    let by = helper
+        .requested_by
+        .clone()
+        .unwrap_or_else(|| "admin".to_string());
+    let at = helper
+        .finished_at
+        .clone()
+        .unwrap_or_else(|| helper.updated_at.clone());
+    record_history(
+        db,
+        UpgradeRecord {
+            from: from.clone(),
+            to: helper.target_version.clone(),
+            at,
+            by: by.clone(),
+            outcome: outcome.to_string(),
+            detail: detail.clone(),
+            backup_snapshot_id: helper.backup_snapshot_id.clone(),
+            request_id: Some(helper.request_id.clone()),
+            operation: helper.operation.clone(),
+        },
+    )
+    .await;
+    record
+        .recorded_requests
+        .push_back(helper.request_id.clone());
+    while record.recorded_requests.len() > RECORDED_REQUEST_LIMIT {
+        record.recorded_requests.pop_front();
+    }
+    save_record(db, &record).await;
+    notify::resolve_outdated(db, &running_version(), None).await;
+    match outcome {
+        "upgraded" => {
             notify::tell_admins(
                 db,
                 "SUCCESS",
-                &format!("Librarian was upgraded to {}", marker.to),
+                &format!("Librarian was upgraded to {}", helper.target_version),
                 &format!(
-                    "{} upgraded this server from {} to {}. The previous binary is kept beside it as a .previous file.",
-                    marker.by, marker.from, marker.to
+                    "{by} upgraded this server from {from} to {} via the managed systemd installer.",
+                    helper.target_version
                 ),
             )
             .await;
         }
-        Startup::RolledBack(marker) | Startup::Stale(marker) => {
-            let reason = marker.reason.clone().unwrap_or_else(|| {
-                format!(
-                    "The upgrade to {} did not take; {} is still running.",
-                    marker.to, marker.from
-                )
-            });
-            warn!(from = %marker.from, to = %marker.to, "Updates: {reason}");
-            record_history(
+        "rolled_back" => {
+            notify::tell_admins(
                 db,
-                UpgradeRecord {
-                    from: marker.from.clone(),
-                    to: marker.to.clone(),
-                    at: marker.at.clone(),
-                    by: marker.by.clone(),
-                    outcome: if marker.state == MarkerState::RolledBack {
-                        "rolled_back".to_string()
-                    } else {
-                        "failed".to_string()
-                    },
-                    detail: Some(reason.clone()),
-                    backup_snapshot_id: marker.backup_snapshot_id.clone(),
-                },
+                "WARNING",
+                &format!("Librarian {} was rolled back", helper.target_version),
+                detail.as_deref().unwrap_or(&helper.message),
             )
             .await;
+        }
+        "failed" | "interrupted" => {
             notify::tell_admins(
                 db,
                 "ERROR",
-                &if marker.state == MarkerState::RolledBack {
-                    format!("The upgrade to Librarian {} was rolled back", marker.to)
-                } else {
-                    format!("The upgrade to Librarian {} did not complete", marker.to)
-                },
                 &format!(
-                    "{reason} The failed binary is kept as a .failed file beside the running one; the logs from its start say why."
+                    "Managed {} for Librarian {} did not complete",
+                    helper.operation, helper.target_version
                 ),
+                detail.as_deref().unwrap_or(&helper.message),
             )
             .await;
         }
-        Startup::Normal | Startup::RollBack(_) => {}
+        _ => {}
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::DatabaseServiceConfig;
+    use crate::services::updates::github::AssetInfo;
+    use crate::services::updates::manifest::{
+        MANIFEST_ASSET, MANIFEST_SIG_ASSET, ReleaseManifest, SCHEMA_VERSION, SignedArtifact,
+        generate_signing_keypair, sign_manifest_bytes,
+    };
+
+    async fn test_manager(temp: &tempfile::TempDir) -> Arc<ServicesManager> {
+        ServicesManager::builder()
+            .add_service(DatabaseServiceConfig {
+                database_url: format!("sqlite://{}", temp.path().join("updates.db").display()),
+                connect_timeout: Duration::from_secs(5),
+            })
+            .start()
+            .await
+            .unwrap()
+    }
+
+    fn release_facts(exe: PathBuf) -> BuildFacts {
+        BuildFacts {
+            debug_assertions: false,
+            dev_env: false,
+            in_docker: false,
+            embeds_web: true,
+            exe_path: Some(exe),
+            os: "linux",
+            arch: "x86_64",
+            tui: false,
+        }
+    }
+
+    fn signed_fixture(
+        version: &str,
+        channel: &str,
+        sequence: u64,
+        archive_bytes: &[u8],
+        priv_key: &manifest::SigningKeyFile,
+    ) -> (ReleaseInfo, Vec<u8>, Vec<u8>) {
+        let now = Utc::now();
+        let tag = format!("v{version}");
+        let name = format!("librarian-{version}-linux-x86_64.tar.gz");
+        let manifest = ReleaseManifest {
+            schema_version: SCHEMA_VERSION,
+            repository: github::DEFAULT_REPOSITORY.to_string(),
+            tag: tag.clone(),
+            version: version.to_string(),
+            channel: channel.to_string(),
+            sequence,
+            issued_at: (now - chrono::Duration::minutes(5)).to_rfc3339(),
+            expires_at: (now + chrono::Duration::days(30)).to_rfc3339(),
+            artifacts: vec![SignedArtifact {
+                platform: "linux-x86_64".to_string(),
+                name: name.clone(),
+                size: archive_bytes.len() as u64,
+                sha256: github::sha256_hex(archive_bytes),
+            }],
+        };
+        let raw_manifest = serde_json::to_vec_pretty(&manifest).unwrap();
+        let envelope = sign_manifest_bytes(&raw_manifest, std::slice::from_ref(priv_key)).unwrap();
+        let raw_sig = serde_json::to_vec_pretty(&envelope).unwrap();
+        let release = ReleaseInfo {
+            tag: tag.clone(),
+            version: version.to_string(),
+            name: Some(tag.clone()),
+            published_at: Some(now.to_rfc3339()),
+            url: format!(
+                "https://github.com/{}/releases/tag/{tag}",
+                github::DEFAULT_REPOSITORY
+            ),
+            notes: Some("Signed release".to_string()),
+            prerelease: channel != "stable",
+            assets: vec![
+                AssetInfo {
+                    name: name.clone(),
+                    size: archive_bytes.len() as u64,
+                    url: format!(
+                        "https://github.com/{}/releases/download/{tag}/{name}",
+                        github::DEFAULT_REPOSITORY
+                    ),
+                },
+                AssetInfo {
+                    name: MANIFEST_ASSET.to_string(),
+                    size: raw_manifest.len() as u64,
+                    url: format!(
+                        "https://github.com/{}/releases/download/{tag}/{MANIFEST_ASSET}",
+                        github::DEFAULT_REPOSITORY
+                    ),
+                },
+                AssetInfo {
+                    name: MANIFEST_SIG_ASSET.to_string(),
+                    size: raw_sig.len() as u64,
+                    url: format!(
+                        "https://github.com/{}/releases/download/{tag}/{MANIFEST_SIG_ASSET}",
+                        github::DEFAULT_REPOSITORY
+                    ),
+                },
+            ],
+            verified: None,
+        };
+        (release, raw_manifest, raw_sig)
+    }
 
     #[test]
     fn offline_commands_and_version_do_not_count_as_starts() {
@@ -1012,6 +1898,7 @@ mod tests {
         assert!(!is_server_invocation(&args(&["--version"])));
         assert!(!is_server_invocation(&args(&["backup", "create"])));
         assert!(!is_server_invocation(&args(&["schema", "plan"])));
+        assert!(!is_server_invocation(&args(&["update", "verify-manifest"])));
     }
 
     #[test]
@@ -1020,5 +1907,348 @@ mod tests {
         assert_eq!(record.last_checked_at.as_deref(), Some("x"));
         assert!(record.notified.is_empty());
         assert_eq!(record.catalogue, Catalogue::default());
+    }
+
+    #[tokio::test]
+    async fn fails_closed_without_trust_keys_and_hides_cached_releases() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = test_manager(&temp).await;
+        let exe = temp.path().join("librarian");
+        std::fs::write(&exe, b"bin").unwrap();
+        let updater = Updater::new_for_tests(
+            manager.clone(),
+            release_facts(exe),
+            github::DEFAULT_REPOSITORY.to_string(),
+            temp.path().join("missing-trust-keys.json"),
+            ManagedConfig {
+                mode: ManagedMode::Systemd,
+                handoff_dir: temp.path().join("updates"),
+                release_prefix: temp.path().join("opt"),
+                allow_writable_exe_in_tests: true,
+            },
+        );
+
+        let err = updater.check(true).await.unwrap_err();
+        assert!(err.to_string().contains("not provisioned"), "{err}");
+
+        let status = updater.status().await.unwrap();
+        assert!(!status.trust.configured);
+        assert!(status.latest.is_none());
+        assert!(!status.can_self_upgrade());
+    }
+
+    #[tokio::test]
+    async fn refuses_writable_application_executable_in_managed_mode() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = test_manager(&temp).await;
+        let exe = temp.path().join("librarian");
+        std::fs::write(&exe, b"bin").unwrap();
+
+        let (priv_key, pub_key) = generate_signing_keypair("k1", None, None).unwrap();
+        let trust_file = temp.path().join("trust.json");
+        std::fs::write(
+            &trust_file,
+            serde_json::to_vec(&TrustStore {
+                schema_version: SCHEMA_VERSION,
+                keys: vec![pub_key],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let updater = Updater::new_for_tests(
+            manager.clone(),
+            release_facts(exe),
+            github::DEFAULT_REPOSITORY.to_string(),
+            trust_file,
+            ManagedConfig {
+                mode: ManagedMode::Systemd,
+                handoff_dir: temp.path().join("updates"),
+                release_prefix: temp.path().join("opt"),
+                allow_writable_exe_in_tests: false,
+            },
+        );
+        let _ = priv_key;
+        let status = updater.status().await.unwrap();
+        assert!(status.trust.configured);
+        assert!(
+            status
+                .not_installable
+                .as_deref()
+                .is_some_and(|msg| msg.contains("writable by the service user")),
+            "{:?}",
+            status.not_installable
+        );
+        assert!(!status.can_self_upgrade());
+        assert!(!status.can_rollback);
+    }
+
+    #[tokio::test]
+    async fn verifies_candidate_rejects_replay_and_reconciles_managed_outcomes() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = test_manager(&temp).await;
+        let db = manager.get_database().await.unwrap().pool().clone();
+        let (priv_key, pub_key) = generate_signing_keypair("key-1", None, None).unwrap();
+        let trust = TrustStore {
+            schema_version: SCHEMA_VERSION,
+            keys: vec![pub_key],
+        };
+        let trust_file = temp.path().join("trust.json");
+        std::fs::write(&trust_file, serde_json::to_vec(&trust).unwrap()).unwrap();
+
+        let (rel, raw_manifest, raw_sig) =
+            signed_fixture("9.0.0", "stable", 900, b"archive-bytes", &priv_key);
+        let archive_asset = github::platform_asset(&rel, "linux", "x86_64").unwrap();
+        let mut rollback = RollbackState::default();
+        let verified = verify_and_attach_candidate(
+            &trust,
+            &rel,
+            archive_asset,
+            &raw_manifest,
+            &raw_sig,
+            github::DEFAULT_REPOSITORY,
+            "linux-x86_64",
+            Channel::Stable,
+            &Version::new(0, 6, 0),
+            Utc::now(),
+            &mut rollback,
+        )
+        .unwrap();
+        assert!(verified.verified.is_some());
+
+        // Replay of an older release (8.0.0, seq 800) fails after watermark advanced to 9.0.0.
+        let (older, older_manifest, older_sig) =
+            signed_fixture("8.0.0", "stable", 800, b"older-bytes", &priv_key);
+        let older_asset = github::platform_asset(&older, "linux", "x86_64").unwrap();
+        assert!(
+            verify_and_attach_candidate(
+                &trust,
+                &older,
+                older_asset,
+                &older_manifest,
+                &older_sig,
+                github::DEFAULT_REPOSITORY,
+                "linux-x86_64",
+                Channel::Stable,
+                &Version::new(0, 6, 0),
+                Utc::now(),
+                &mut rollback,
+            )
+            .is_err()
+        );
+
+        // Reconcile a managed helper rolled_back status once into updates.history.
+        let handoff_dir = temp.path().join("updates");
+        std::fs::create_dir_all(&handoff_dir).unwrap();
+        let helper_status = ManagedStatus {
+            schema_version: MANAGED_SCHEMA_VERSION,
+            request_id: "req-test-rollback-1".into(),
+            operation: "upgrade".into(),
+            from_version: Some("0.6.0".into()),
+            target_version: "9.0.0".into(),
+            requested_by: Some("admin".into()),
+            stage: "rolled_back".into(),
+            message: "9.0.0 failed /healthz; rolled back to 0.6.0".into(),
+            recovery_hint: Some("Inspect journalctl -u librarian".into()),
+            backup_snapshot_id: Some("snap-123".into()),
+            started_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+            finished_at: Some(Utc::now().to_rfc3339()),
+            current_release: Some("0.6.0".into()),
+            previous_release: Some("9.0.0".into()),
+            in_progress: false,
+            failed: false,
+        };
+        std::fs::write(
+            handoff_dir.join("status.json"),
+            serde_json::to_vec(&helper_status).unwrap(),
+        )
+        .unwrap();
+
+        let exe = temp.path().join("librarian");
+        std::fs::write(&exe, b"bin").unwrap();
+        let updater = Updater::new_for_tests(
+            manager.clone(),
+            release_facts(exe),
+            github::DEFAULT_REPOSITORY.to_string(),
+            trust_file,
+            ManagedConfig {
+                mode: ManagedMode::Systemd,
+                handoff_dir,
+                release_prefix: temp.path().join("opt"),
+                allow_writable_exe_in_tests: true,
+            },
+        );
+        updater.reconcile_managed_status(&db).await;
+        // Calling twice must not duplicate the history entry.
+        updater.reconcile_managed_status(&db).await;
+        let history = load_history(&db).await;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].outcome, "rolled_back");
+        assert_eq!(history[0].backup_snapshot_id.as_deref(), Some("snap-123"));
+        assert_eq!(
+            history[0].request_id.as_deref(),
+            Some("req-test-rollback-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_rollback_is_refused_and_pre_switch_cancel_writes_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = test_manager(&temp).await;
+        let opt = temp.path().join("opt");
+        std::fs::create_dir_all(opt.join("releases/0.5.0")).unwrap();
+        std::fs::create_dir_all(opt.join("releases/0.6.0")).unwrap();
+        std::fs::write(opt.join("releases/0.5.0/librarian"), b"v5").unwrap();
+        std::fs::write(opt.join("releases/0.6.0/librarian"), b"v6").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("releases/0.6.0", opt.join("current")).unwrap();
+            std::os::unix::fs::symlink("releases/0.5.0", opt.join("previous")).unwrap();
+        }
+        let (_, pub_key) = generate_signing_keypair("key-1", None, None).unwrap();
+        let trust_file = temp.path().join("trust.json");
+        std::fs::write(
+            &trust_file,
+            serde_json::to_vec(&TrustStore {
+                schema_version: SCHEMA_VERSION,
+                keys: vec![pub_key],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let exe = temp.path().join("librarian");
+        std::fs::write(&exe, b"bin").unwrap();
+        let updater = Updater::new_for_tests(
+            manager.clone(),
+            release_facts(exe),
+            github::DEFAULT_REPOSITORY.to_string(),
+            trust_file,
+            ManagedConfig {
+                mode: ManagedMode::Systemd,
+                handoff_dir: temp.path().join("updates"),
+                release_prefix: opt,
+                allow_writable_exe_in_tests: true,
+            },
+        );
+
+        #[cfg(unix)]
+        {
+            updater.start_rollback("0.5.0", "admin").await.unwrap();
+            // Second concurrent rollback must fail.
+            let err = updater.start_rollback("0.5.0", "admin").await.unwrap_err();
+            assert!(err.to_string().contains("already in progress"), "{err}");
+
+            // Pre-switch cancel writes cancel.<requestId>.
+            updater.cancel_upgrade().await.unwrap();
+            let req_id = updater.effective_progress().unwrap().request_id.unwrap();
+            assert!(updater.managed.cancel_marker_path(&req_id).is_file());
+        }
+    }
+
+    #[tokio::test]
+    async fn unverified_releases_never_notify_admins_while_verified_releases_do() {
+        use crate::graphql::entities::{
+            CreateUserInput, Notification, NotificationWhereInput, User,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let manager = test_manager(&temp).await;
+        let db = manager.get_database().await.unwrap().pool().clone();
+        User::insert(
+            &db,
+            CreateUserInput {
+                username: "admin".into(),
+                email: None,
+                password_hash: "hash".into(),
+                role: "admin".into(),
+                display_name: None,
+                avatar_url: None,
+                is_active: true,
+                last_login_at: None,
+                phone: None,
+                genre_interests: None,
+                must_change_password: false,
+                two_factor_enabled_at: None,
+                recovery_codes_remaining: 0,
+                password_changed_at: None,
+                totp_secret: None,
+                totp_pending_secret: None,
+                recovery_codes: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        let (priv_key, pub_key) = generate_signing_keypair("key-notify", None, None).unwrap();
+        let trust = TrustStore {
+            schema_version: SCHEMA_VERSION,
+            keys: vec![pub_key],
+        };
+        let trust_file = temp.path().join("trust.json");
+        std::fs::write(&trust_file, serde_json::to_vec(&trust).unwrap()).unwrap();
+        let exe = temp.path().join("librarian");
+        std::fs::write(&exe, b"bin").unwrap();
+        let updater = Updater::new_for_tests(
+            manager.clone(),
+            release_facts(exe),
+            github::DEFAULT_REPOSITORY.to_string(),
+            trust_file,
+            ManagedConfig {
+                mode: ManagedMode::Systemd,
+                handoff_dir: temp.path().join("updates"),
+                release_prefix: temp.path().join("opt"),
+                allow_writable_exe_in_tests: true,
+            },
+        );
+
+        let (unverified, raw_manifest, raw_sig) =
+            signed_fixture("9.1.0", "stable", 910, b"archive-bytes", &priv_key);
+        let mut record = CheckRecord {
+            repository: Some(github::DEFAULT_REPOSITORY.into()),
+            catalogue: Catalogue {
+                newest_stable: Some(unverified.clone()),
+                newest_any: Some(unverified.clone()),
+                newest_tv: None,
+            },
+            ..Default::default()
+        };
+        // Without `verified` metadata attached, announce MUST NOT notify admins.
+        updater.announce(&db, &mut record).await;
+        let rows = Notification::query(db.pool())
+            .filter(NotificationWhereInput::default())
+            .fetch_all()
+            .await
+            .unwrap();
+        assert!(
+            rows.is_empty(),
+            "unverified release must never notify admins"
+        );
+
+        // After full signature verification, announce notifies admins once.
+        let archive_asset = github::platform_asset(&unverified, "linux", "x86_64").unwrap();
+        let verified = verify_and_attach_candidate(
+            &trust,
+            &unverified,
+            archive_asset,
+            &raw_manifest,
+            &raw_sig,
+            github::DEFAULT_REPOSITORY,
+            "linux-x86_64",
+            Channel::Stable,
+            &Version::new(0, 6, 0),
+            Utc::now(),
+            &mut record.rollback_state,
+        )
+        .unwrap();
+        record.catalogue.newest_stable = Some(verified.clone());
+        record.catalogue.newest_any = Some(verified);
+        updater.announce(&db, &mut record).await;
+        let rows = Notification::query(db.pool())
+            .filter(NotificationWhereInput::default())
+            .fetch_all()
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].title.contains("9.1.0"));
     }
 }

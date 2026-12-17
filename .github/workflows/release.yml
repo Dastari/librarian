@@ -203,9 +203,67 @@ jobs:
         with:
           path: dist
 
-      # Servers verify a self-upgrade against this list and refuse a release without it
-      # (backend/src/services/updates). One line per uploaded file, `sha256sum` format, named by
-      # the file's base name as the release shows it.
+      - name: Sign release manifest
+        env:
+          SIGNING_KEY_JSON: ${{ secrets.LIBRARIAN_RELEASE_SIGNING_KEY }}
+          SIGNING_KEY_PREVIOUS_JSON: ${{ secrets.LIBRARIAN_RELEASE_SIGNING_KEY_PREVIOUS }}
+          MANIFEST_EXPIRES_DAYS: ${{ vars.LIBRARIAN_MANIFEST_EXPIRES_DAYS || '30' }}
+        run: |
+          set -euo pipefail
+          if [ -z "${SIGNING_KEY_JSON}" ]; then
+            echo "LIBRARIAN_RELEASE_SIGNING_KEY secret is not configured; refusing to publish an unsigned release." >&2
+            echo "Generate a keypair offline with 'librarian update keygen' (see docs/signed-updates.md)." >&2
+            exit 1
+          fi
+
+          LINUX_ARCHIVE=$(find dist -type f -name 'librarian-*-linux-x86_64.tar.gz' | head -n1)
+          WINDOWS_ARCHIVE=$(find dist -type f -name 'librarian-*-windows-server-x86_64.zip' | head -n1)
+          if [ -z "${LINUX_ARCHIVE}" ] || [ -z "${WINDOWS_ARCHIVE}" ]; then
+            echo "Expected Linux and Windows release archives were not found under dist/" >&2
+            exit 1
+          fi
+
+          SIGN_DIR=$(mktemp -d "${RUNNER_TEMP}/librarian-sign.XXXXXX")
+          chmod 0700 "${SIGN_DIR}"
+          trap 'rm -rf "${SIGN_DIR}"' EXIT
+
+          tar -xzf "${LINUX_ARCHIVE}" -C "${SIGN_DIR}" librarian
+          chmod 0755 "${SIGN_DIR}/librarian"
+
+          (
+            umask 077
+            printf '%s' "${SIGNING_KEY_JSON}" > "${SIGN_DIR}/primary.key.json"
+            if [ -n "${SIGNING_KEY_PREVIOUS_JSON}" ]; then
+              printf '%s' "${SIGNING_KEY_PREVIOUS_JSON}" > "${SIGN_DIR}/previous.key.json"
+            fi
+          )
+
+          CHANNEL="stable"
+          if [ "${PRERELEASE}" = "true" ]; then
+            CHANNEL="dev"
+          fi
+
+          SIGN_ARGS=(
+            update sign-manifest
+            --repository "${GITHUB_REPOSITORY}"
+            --tag "${GITHUB_REF_NAME}"
+            --channel "${CHANNEL}"
+            --artifact "linux-x86_64=${LINUX_ARCHIVE}"
+            --artifact "windows-x86_64=${WINDOWS_ARCHIVE}"
+            --signing-key-file "${SIGN_DIR}/primary.key.json"
+            --manifest-out "dist/librarian-release-manifest.json"
+            --signature-out "dist/librarian-release-manifest.json.sig"
+            --expires-in-days "${MANIFEST_EXPIRES_DAYS}"
+          )
+          if [ -f "${SIGN_DIR}/previous.key.json" ]; then
+            SIGN_ARGS+=(--signing-key-file "${SIGN_DIR}/previous.key.json")
+          fi
+
+          "${SIGN_DIR}/librarian" "${SIGN_ARGS[@]}"
+
+      # Published alongside the signed release manifest for manual human verification.
+      # Librarian servers NEVER trust SHA256SUMS as a root of trust; they require a valid
+      # Ed25519 signature over librarian-release-manifest.json verified with out-of-band keys.
       - name: Write SHA256SUMS
         run: |
           files=$(find dist -type f ! -name SHA256SUMS | sort)
@@ -256,11 +314,11 @@ jobs:
           EOF
           fi
           cat >> release-notes.md <<'EOF'
-          ## Portable builds
+          ## Portable builds and signed release metadata
 
           `librarian-<version>-linux-x86_64.tar.gz` and `librarian-<version>-windows-server-x86_64.zip` contain a single binary with the web app embedded; run it in server mode and open http://localhost:3000.
 
-          `SHA256SUMS` lists the checksum of every file here (`sha256sum -c SHA256SUMS --ignore-missing`). A running server installs a release from Settings › Updates only after checking it against this list.
+          `librarian-release-manifest.json` and `librarian-release-manifest.json.sig` carry the Ed25519-signed release metadata (version, repository, channel, expiry, and exact platform archive sizes and SHA-256 digests). Running servers verify this signature against pinned public keys provisioned outside GitHub (`docs/signed-updates.md`) before advertising or installing a release.
           EOF
 
       - name: Create Release

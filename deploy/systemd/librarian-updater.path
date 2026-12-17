@@ -1,0 +1,19 @@
+# Watch for administrator-approved managed update or rollback requests written by
+# librarian.service inside its state directory. Triggers librarian-updater.service on demand.
+#
+# Install to /etc/systemd/system/ and enable with:
+#   systemctl enable --now librarian-updater.path
+#
+# Never triggers unattended updates: librarian.service only writes request.json after an
+# authenticated administrator approves an exact verified release (or rollback) with recent 2FA.
+
+[Unit]
+Description=Watch for administrator-approved Librarian update requests
+Documentation=https://github.com/Dastari/librarian/blob/main/docs/signed-updates.md
+
+[Path]
+PathExists=/var/lib/librarian/updates/handoff/request.json
+Unit=librarian-updater.service
+
+[Install]
+WantedBy=multi-user.target

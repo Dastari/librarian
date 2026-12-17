@@ -3386,6 +3386,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "dotenvy",
+ "ed25519-dalek",
  "encoding_rs",
  "flate2",
  "flume 0.12.0",
