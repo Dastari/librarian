@@ -1,0 +1,108 @@
+name: Bug report
+description: Report a reproducible defect or regression in Librarian.
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check existing issues first to avoid duplicates.
+
+        **Security & privacy:** Never paste passwords, API keys, cookies, JWTs, `LIBRARIAN_JWT_SECRET`, `LIBRARIAN_SOURCE_CREDENTIAL_KEY`, `v2:` ciphertext envelopes, passkeys, or private host/library credentials into public issues. For security vulnerabilities, follow [SECURITY.md](https://github.com/Dastari/librarian/security/policy).
+
+  - type: dropdown
+    id: domain
+    attributes:
+      label: Primary domain
+      description: Helps group related issues into a single domain PR batch.
+      options:
+        - Playback, streaming and casting
+        - Acquisition, downloads and indexers
+        - Library scanning, matching and organisation
+        - Web UI and Glass UX
+        - GraphQL API and entity schema
+        - Account security, auth and privileged actions
+        - Backup, recovery, storage and system health
+        - Packaging, systemd deployment and releases
+        - CI, tooling, workflow and documentation
+        - Other / cross-domain
+    validations:
+      required: true
+
+  - type: dropdown
+    id: priority
+    attributes:
+      label: Suggested severity
+      description: Maintainers may adjust priority labels (`P0` / `P1`) during triage.
+      default: 0
+      options:
+        - Needs triage
+        - P0 — Release blocker, data integrity risk, or broken core flow
+        - P1 — Significant defect with a workaround
+        - Normal — Minor defect or polish issue
+    validations:
+      required: false
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened vs. what you expected
+      description: Give a clear, concise summary of the bug and the expected behaviour.
+      placeholder: |
+        Actual behaviour: ...
+        Expected behaviour: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps to reproduce using synthetic or redacted paths.
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include version or commit SHA, OS/runtime (Linux systemd, Docker, Windows server), and browser/cast device if relevant. Redact hostnames and private paths.
+      placeholder: |
+        - Librarian version / commit:
+        - Runtime (systemd / Docker / Windows server / dev):
+        - OS & architecture:
+        - Browser / device (if UI or playback):
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs or error output
+      description: Optional relevant log lines or stack trace with all secrets, tokens, cookies, and private URLs removed.
+      render: text
+    validations:
+      required: false
+
+  - type: input
+    id: related
+    attributes:
+      label: Related issues, PR batch, or dependencies
+      description: Optional links to related issues, blocking issues, or an active domain PR (e.g. `Refs #...`, `Blocked by #...`).
+      placeholder: "None"
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: safety_checks
+    attributes:
+      label: Pre-submission checks
+      options:
+        - label: I removed all credentials, tokens, cookies, encryption keys, `v2:` ciphertexts, and private host details from this report.
+          required: true
+        - label: This is a regression from a previously working release or commit.
+          required: false
