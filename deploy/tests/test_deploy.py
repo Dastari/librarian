@@ -288,7 +288,7 @@ class EnvironmentExampleTests(unittest.TestCase):
 
 
 class HealthServer:
-    """A /healthz that reports healthy only while the fake binary marked as current is good."""
+    """A /api/healthz that reports healthy only while the fake binary marked as current is good."""
 
     def __init__(self, prefix: Path) -> None:
         self.prefix = prefix
@@ -298,10 +298,10 @@ class HealthServer:
             def do_GET(self) -> None:  # noqa: N802
                 current = prefix_ref / "current" / "librarian"
                 healthy = current.exists() and "BROKEN" not in current.read_text()
-                if self.path == "/healthz" and healthy:
+                if self.path == "/api/healthz" and healthy:
                     body = b'{"status":"healthy","version":"test"}'
                     self.send_response(200)
-                elif self.path == "/readyz":
+                elif self.path == "/api/readyz":
                     body = b'{"ready":true,"database":true}'
                     self.send_response(200)
                 else:
@@ -367,7 +367,7 @@ class ReleaseScriptTests(unittest.TestCase):
         path.write_text(f"#!/bin/sh\n# librarian {version}{' BROKEN' if broken else ''}\n")
         return path
 
-    def run_release(self, *args: str, health_url: str = "http://127.0.0.1:9/healthz", timeout: str = "4"):
+    def run_release(self, *args: str, health_url: str = "http://127.0.0.1:9/api/healthz", timeout: str = "4"):
         env = {
             **os.environ,
             "LIBRARIAN_PREFIX": str(self.prefix),
@@ -424,7 +424,7 @@ class ReleaseScriptTests(unittest.TestCase):
         self.run_release("install", str(self.binary("1.1.0")), "1.1.0")
         self.run_release("activate", "1.0.0")
         with HealthServer(self.prefix) as health:
-            result = self.run_release("upgrade", "1.1.0", health_url=f"{health.url}/healthz")
+            result = self.run_release("upgrade", "1.1.0", health_url=f"{health.url}/api/healthz")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.current(), "releases/1.1.0")
         self.assertEqual(self.previous(), "releases/1.0.0")
@@ -450,7 +450,7 @@ class ReleaseScriptTests(unittest.TestCase):
         self.run_release("install", str(self.binary("1.1.0", broken=True)), "1.1.0")
         self.run_release("activate", "1.0.0")
         with HealthServer(self.prefix) as health:
-            result = self.run_release("upgrade", "1.1.0", health_url=f"{health.url}/healthz", timeout="3")
+            result = self.run_release("upgrade", "1.1.0", health_url=f"{health.url}/api/healthz", timeout="3")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("rolled back to 1.0.0, which is healthy", result.stderr)
         self.assertEqual(self.current(), "releases/1.0.0")
@@ -463,7 +463,7 @@ class ReleaseScriptTests(unittest.TestCase):
         self.run_release("activate", "1.0.0")
         self.run_release("activate", "1.1.0")
         with HealthServer(self.prefix) as health:
-            result = self.run_release("rollback", health_url=f"{health.url}/healthz")
+            result = self.run_release("rollback", health_url=f"{health.url}/api/healthz")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.current(), "releases/1.0.0")
         self.assertEqual(self.previous(), "releases/1.1.0")

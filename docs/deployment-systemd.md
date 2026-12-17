@@ -124,7 +124,7 @@ librarian-release upgrade X.Y.Z
    nothing is switched;
 2. points `current` at the new release (`previous` at the old one) with an atomic rename;
 3. starts the service and waits up to `LIBRARIAN_HEALTH_TIMEOUT` seconds (default 120) for the unit
-   to be active and `/healthz` to report healthy;
+   to be active and `/api/healthz` to report healthy;
 4. if it does not become healthy, switches back to the old release, restarts it and exits non-zero.
 
 Additive schema changes apply automatically on the first start. A non-additive change stops the new
@@ -174,7 +174,7 @@ sudo -u librarian librarian-smoke --nas /mnt/nas/media --require-mount --nas-wri
 
 | check | passes when |
 | --- | --- |
-| health | `/healthz` reports `healthy` and `/readyz` reports `ready` |
+| health | `/api/healthz` reports `healthy` and `/api/readyz` reports `ready` |
 | unit | enabled at boot, active, not running as root, `Restart=` on-failure or always; prints the restart count |
 | transcode | `ffmpeg` encodes two seconds of generated video and audio to H.264/AAC HLS and `ffprobe` reads it back |
 | nas | each path is a directory on its own mount (`--require-mount`), can be listed, and (with `--nas-write-probe`) a file can be created and removed |

@@ -222,7 +222,7 @@ def git_head_sha() -> str:
 
 
 class FixtureHealthServer:
-    """Loopback /healthz + /readyz server reflecting the active fixture release binary."""
+    """Loopback /api/healthz + /api/readyz server reflecting the active fixture release binary."""
 
     def __init__(self, prefix: Path) -> None:
         self.prefix = prefix
@@ -235,12 +235,12 @@ class FixtureHealthServer:
                 healthy = bool(content) and "BROKEN" not in content and "SCHEMA_INCOMPATIBLE" not in content
                 match = re.search(r"LIBRARIAN_FIXTURE_VERSION=(\S+)", content)
                 version = match.group(1) if match else "fixture"
-                if self.path == "/healthz" and healthy:
+                if self.path == "/api/healthz" and healthy:
                     body = json.dumps(
                         {"status": "healthy", "version": version}, separators=(",", ":")
                     ).encode("utf-8")
                     self.send_response(200)
-                elif self.path == "/readyz" and healthy:
+                elif self.path == "/api/readyz" and healthy:
                     body = b'{"ready":true,"database":true}'
                     self.send_response(200)
                 else:
@@ -797,10 +797,10 @@ def run_fixture_suite(
             t1 = time.monotonic()
             sums = parse_sha256sums(sha_file)
             r_inst1 = run_release(
-                "install", str(tar_v1), v1, "--sha256", sums[tar_v1.name], health_url=f"{health.url}/healthz"
+                "install", str(tar_v1), v1, "--sha256", sums[tar_v1.name], health_url=f"{health.url}/api/healthz"
             )
-            r_dup = run_release("install", str(tar_v1), v1, health_url=f"{health.url}/healthz")
-            r_act1 = run_release("activate", v1, health_url=f"{health.url}/healthz")
+            r_dup = run_release("install", str(tar_v1), v1, health_url=f"{health.url}/api/healthz")
+            r_act1 = run_release("activate", v1, health_url=f"{health.url}/api/healthz")
 
             smoke_args = [
                 str(SMOKE_SCRIPT),
@@ -853,7 +853,7 @@ def run_fixture_suite(
             # Stage 2: Failed backup abort + healthy upgrade + unhealthy upgrade auto-rollback
             t2 = time.monotonic()
             r_inst2 = run_release(
-                "install", str(tar_v2), v2, "--sha256", sums[tar_v2.name], health_url=f"{health.url}/healthz"
+                "install", str(tar_v2), v2, "--sha256", sums[tar_v2.name], health_url=f"{health.url}/api/healthz"
             )
             r_inst_bad = run_release(
                 "install",
@@ -861,24 +861,24 @@ def run_fixture_suite(
                 v_broken,
                 "--sha256",
                 sums[tar_broken.name],
-                health_url=f"{health.url}/healthz",
+                health_url=f"{health.url}/api/healthz",
             )
             # Backup failure must abort before switching
             (root / "backup-fails").touch()
-            r_upg_abort = run_release("upgrade", v2, health_url=f"{health.url}/healthz")
+            r_upg_abort = run_release("upgrade", v2, health_url=f"{health.url}/api/healthz")
             (root / "backup-fails").unlink()
             still_v1 = os.readlink(prefix / "current") == f"releases/{v1}"
 
             # Healthy upgrade v1 -> v2 (backup taken with v1, env file preserved)
             env_before = env_file.read_text(encoding="utf-8")
-            r_upg_ok = run_release("upgrade", v2, health_url=f"{health.url}/healthz")
+            r_upg_ok = run_release("upgrade", v2, health_url=f"{health.url}/api/healthz")
             on_v2 = os.readlink(prefix / "current") == f"releases/{v2}"
             prev_v1 = os.readlink(prefix / "previous") == f"releases/{v1}"
             backup_created = (backup_dir / "snapshots" / f"snap-fixture-{v1}" / "manifest.json").is_file()
             env_preserved = env_file.read_text(encoding="utf-8") == env_before
 
             # Unhealthy upgrade v2 -> v_broken must auto-rollback to v2
-            r_upg_bad = run_release("upgrade", v_broken, health_url=f"{health.url}/healthz", timeout="3")
+            r_upg_bad = run_release("upgrade", v_broken, health_url=f"{health.url}/api/healthz", timeout="3")
             auto_rolled_back = (
                 r_upg_bad.returncode != 0
                 and f"rolled back to {v2}, which is healthy" in r_upg_bad.stderr
@@ -926,9 +926,9 @@ def run_fixture_suite(
             # Stage 3: Explicit manual rollback (activate v1 as previous via clean v1->v2 then rollback)
             t3 = time.monotonic()
             # Ensure previous points to v1 (auto-rollback left previous=v_broken)
-            r_act_v1 = run_release("activate", v1, health_url=f"{health.url}/healthz")
-            r_act_v2 = run_release("activate", v2, health_url=f"{health.url}/healthz")
-            r_rb = run_release("rollback", health_url=f"{health.url}/healthz")
+            r_act_v1 = run_release("activate", v1, health_url=f"{health.url}/api/healthz")
+            r_act_v2 = run_release("activate", v2, health_url=f"{health.url}/api/healthz")
+            r_rb = run_release("rollback", health_url=f"{health.url}/api/healthz")
             rb_ok = (
                 r_act_v1.returncode == 0
                 and r_act_v2.returncode == 0
@@ -941,10 +941,10 @@ def run_fixture_suite(
                 CheckResult(
                     check_id="lifecycle.manual_rollback",
                     area="Rollback drill (#89)",
-                    title="Explicit rollback swaps current/previous, restarts and verifies /healthz",
+                    title="Explicit rollback swaps current/previous, restarts and verifies /api/healthz",
                     status=STATUS_PASS if rb_ok else STATUS_FAIL,
                     summary=(
-                        f"Manual rollback returned current -> {v1} (previous -> {v2}) and verified /healthz."
+                        f"Manual rollback returned current -> {v1} (previous -> {v2}) and verified /api/healthz."
                         if rb_ok
                         else f"Manual rollback failed: {r_rb.stderr.strip()}"
                     ),
@@ -969,7 +969,7 @@ def run_fixture_suite(
                 str(restore_db),
                 "--objects",
                 str(restore_obj),
-                health_url=f"{health.url}/healthz",
+                health_url=f"{health.url}/api/healthz",
             )
             # Refusal on existing staging target
             r_restore_again = run_release(
@@ -983,7 +983,7 @@ def run_fixture_suite(
                 str(restore_db),
                 "--objects",
                 str(restore_obj),
-                health_url=f"{health.url}/healthz",
+                health_url=f"{health.url}/api/healthz",
             )
             # #100 backup check with missing key -> must exit non-zero (NOT READY)
             r_check_nokey = run_release(
@@ -993,7 +993,7 @@ def run_fixture_suite(
                 "check",
                 "--database",
                 str(restore_db),
-                health_url=f"{health.url}/healthz",
+                health_url=f"{health.url}/api/healthz",
                 extra_env={"FIXTURE_KEY_FILE_OVERRIDE": ""},
             )
             # #100 backup check with right key + --record-for live_db -> must exit 0 and seal record
@@ -1006,7 +1006,7 @@ def run_fixture_suite(
                 str(restore_db),
                 "--record-for",
                 str(live_db),
-                health_url=f"{health.url}/healthz",
+                health_url=f"{health.url}/api/healthz",
             )
             # #100 safety: --record-for pointing at the restored DB itself must fail
             r_check_same = run_release(
@@ -1018,7 +1018,7 @@ def run_fixture_suite(
                 str(restore_db),
                 "--record-for",
                 str(restore_db),
-                health_url=f"{health.url}/healthz",
+                health_url=f"{health.url}/api/healthz",
             )
             sealed_record_file = live_db.with_suffix(".restore-verification.json")
             captured_logs.extend(

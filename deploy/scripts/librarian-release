@@ -20,13 +20,13 @@
 #
 # Environment: LIBRARIAN_PREFIX, LIBRARIAN_UNIT (librarian.service), LIBRARIAN_BACKUP_UNIT
 # (librarian-backup.service; empty skips the backup), LIBRARIAN_HEALTH_URL
-# (http://127.0.0.1:3000/healthz), LIBRARIAN_HEALTH_TIMEOUT (seconds, 120), SYSTEMCTL, SYSTEMD_RUN.
+# (http://127.0.0.1:3000/api/healthz), LIBRARIAN_HEALTH_TIMEOUT (seconds, 120), SYSTEMCTL, SYSTEMD_RUN.
 set -euo pipefail
 
 prefix=${LIBRARIAN_PREFIX:-/opt/librarian}
 unit=${LIBRARIAN_UNIT:-librarian.service}
 backup_unit=${LIBRARIAN_BACKUP_UNIT-librarian-backup.service}
-health_url=${LIBRARIAN_HEALTH_URL:-http://127.0.0.1:3000/healthz}
+health_url=${LIBRARIAN_HEALTH_URL:-http://127.0.0.1:3000/api/healthz}
 health_timeout=${LIBRARIAN_HEALTH_TIMEOUT:-120}
 systemctl_cmd=${SYSTEMCTL:-systemctl}
 systemd_run_cmd=${SYSTEMD_RUN:-systemd-run}
