@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use async_graphql::{Request, Variables};
 use async_trait::async_trait;
+use graphql_orm::graphql::auth::AuthSubject;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use time::OffsetDateTime;
@@ -452,6 +453,27 @@ fn retention_cutoff_iso(now: OffsetDateTime, retention_days: u32) -> String {
         .unwrap_or_default()
 }
 
+const DELETE_OLD_APP_LOGS_MUTATION: &str = r#"mutation DeleteOldAppLogs($where: AppLogWhereInput!) {
+    deleteAppLogs(where: $where) { success error deletedCount }
+}"#;
+
+/// Build a trusted internal GraphQL request carrying the system admin identity and the typed
+/// `AuthSubject` required by generated `graphql-orm` entity authorization.
+fn system_admin_graphql_request(document: &str, variables: serde_json::Value) -> Request {
+    let auth_user = AuthUser::system_admin();
+    let subject = AuthSubject::from_parts(
+        auth_user.user_id.clone(),
+        auth_user.role.iter().cloned().collect(),
+        Vec::new(),
+        None,
+    );
+    Request::new(document)
+        .variables(Variables::from_json(variables))
+        .data(auth_user.clone())
+        .data(subject)
+        .data(auth_user.user_id)
+}
+
 /// Delete `app_log` rows older than `retention_days` via the generated `deleteAppLogs`
 /// mutation (never raw SQL, per the entity single-source-of-truth rule), logging the
 /// deleted count on success.
@@ -470,17 +492,12 @@ async fn run_log_retention_sweep(
         .await
         .ok_or_else(|| anyhow::anyhow!("graphql schema not available"))?;
 
-    let auth_user = AuthUser::system_admin();
-    let request = Request::new(
-        r#"mutation DeleteOldAppLogs($where: AppLogWhereInput!) {
-            deleteAppLogs(where: $where) { success error deletedCount }
-        }"#,
-    )
-    .variables(Variables::from_json(serde_json::json!({
-        "where": { "timestamp": { "lt": cutoff } }
-    })))
-    .data(auth_user.clone())
-    .data(auth_user.user_id.clone());
+    let request = system_admin_graphql_request(
+        DELETE_OLD_APP_LOGS_MUTATION,
+        serde_json::json!({
+            "where": { "timestamp": { "lt": cutoff } }
+        }),
+    );
 
     let response = schema.execute(request).await;
     if !response.errors.is_empty() {
@@ -716,6 +733,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::{
+        AuthConfig, DatabaseServiceConfig, GraphqlServiceConfig, ServicesManager,
+    };
     use time::{Date, Month, Time};
 
     fn utc_datetime(year: i32, month: Month, day: u8, hour: u8, minute: u8) -> OffsetDateTime {
@@ -723,6 +743,78 @@ mod tests {
             .expect("valid test date")
             .with_time(Time::from_hms(hour, minute, 0).expect("valid test time"))
             .assume_utc()
+    }
+
+    fn run_with_large_stack<F>(name: &str, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        std::thread::Builder::new()
+            .name(name.to_string())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("test tokio runtime should build");
+                runtime.block_on(fut);
+            })
+            .expect("test thread should spawn")
+            .join()
+            .expect("test thread should not panic");
+    }
+
+    fn synthetic_app_log(timestamp: OffsetDateTime, level: &str, message: &str) -> AppLog {
+        let timestamp_str = timestamp
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("synthetic timestamp should format as RFC3339");
+        AppLog {
+            id: Uuid::new_v4().to_string(),
+            timestamp: timestamp_str.clone(),
+            level: level.to_string(),
+            target: "librarian::services::logging::tests".to_string(),
+            message: message.to_string(),
+            fields: Some(r#"{"fixture":true}"#.to_string()),
+            span_name: Some("retention_test".to_string()),
+            span_id: Some("span-1".to_string()),
+            created_at: timestamp_str,
+        }
+    }
+
+    async fn start_real_schema_services(
+        db_filename: &str,
+    ) -> (tempfile::TempDir, Arc<ServicesManager>) {
+        let temp_dir = tempfile::tempdir().expect("temp dir should create");
+        let database_url = format!("sqlite://{}", temp_dir.path().join(db_filename).display());
+        let services = ServicesManager::builder()
+            .add_service(DatabaseServiceConfig {
+                database_url,
+                connect_timeout: Duration::from_secs(5),
+            })
+            .add_service(AuthConfig::for_tests())
+            .add_service(GraphqlServiceConfig { server_port: 0 })
+            .start()
+            .await
+            .expect("logging retention test services should start");
+        (temp_dir, services)
+    }
+
+    fn authenticated_request_for(
+        document: &str,
+        variables: serde_json::Value,
+        user: &AuthUser,
+    ) -> Request {
+        let subject = AuthSubject::from_parts(
+            user.user_id.clone(),
+            user.role.iter().cloned().collect(),
+            Vec::new(),
+            None,
+        );
+        Request::new(document)
+            .variables(Variables::from_json(variables))
+            .data(user.clone())
+            .data(subject)
+            .data(user.user_id.clone())
     }
 
     #[test]
@@ -744,5 +836,277 @@ mod tests {
         let now = utc_datetime(2026, Month::January, 10, 0, 0);
         let cutoff = retention_cutoff_iso(now, 15);
         assert_eq!(cutoff, "2025-12-26T00:00:00Z");
+    }
+
+    #[test]
+    fn retention_sweep_expires_old_logs_and_keeps_recent_logs() {
+        run_with_large_stack("logging-retention-sweep", async {
+            let (_temp_dir, services) = start_real_schema_services("logging_retention.db").await;
+            let db = services
+                .get_database()
+                .await
+                .expect("database service should exist")
+                .pool()
+                .clone();
+            let schema = services
+                .get_graphql()
+                .await
+                .expect("graphql service should exist")
+                .schema()
+                .await
+                .expect("graphql schema should exist");
+
+            let now = OffsetDateTime::now_utc();
+            let fixtures = vec![
+                synthetic_app_log(now - time::Duration::days(45), "INFO", "expired-45d"),
+                synthetic_app_log(now - time::Duration::days(31), "WARN", "expired-31d"),
+                synthetic_app_log(now - time::Duration::days(5), "INFO", "recent-5d"),
+                synthetic_app_log(now - time::Duration::hours(1), "ERROR", "recent-1h"),
+            ];
+            insert_app_logs_batch(&db, &fixtures)
+                .await
+                .expect("synthetic log batch should ingest");
+
+            let before = AppLog::query(db.pool())
+                .fetch_all()
+                .await
+                .expect("ingested logs should query");
+            assert_eq!(before.len(), 4);
+
+            run_log_retention_sweep(&services, 30)
+                .await
+                .expect("scheduled retention sweep should succeed with internal system context");
+
+            let remaining = AppLog::query(db.pool())
+                .fetch_all()
+                .await
+                .expect("remaining logs should query");
+            let mut remaining_messages: Vec<&str> =
+                remaining.iter().map(|log| log.message.as_str()).collect();
+            remaining_messages.sort_unstable();
+            assert_eq!(remaining_messages, vec!["recent-1h", "recent-5d"]);
+
+            // Verify GraphQL admin read sees the exact same surviving rows.
+            let list_response = schema
+                .execute(system_admin_graphql_request(
+                    "query { appLogs(page: { limit: 50 }) { edges { node { message } } } }",
+                    serde_json::json!({}),
+                ))
+                .await;
+            assert!(
+                list_response.errors.is_empty(),
+                "admin appLogs query should succeed: {:?}",
+                list_response.errors
+            );
+            let list_data =
+                serde_json::to_value(&list_response.data).expect("list data should serialize");
+            let mut graphql_messages: Vec<&str> = list_data["appLogs"]["edges"]
+                .as_array()
+                .expect("edges should be an array")
+                .iter()
+                .map(|edge| edge["node"]["message"].as_str().expect("message string"))
+                .collect();
+            graphql_messages.sort_unstable();
+            assert_eq!(graphql_messages, vec!["recent-1h", "recent-5d"]);
+
+            // Re-running with nothing left to expire should remain idempotent.
+            run_log_retention_sweep(&services, 30)
+                .await
+                .expect("idempotent retention sweep should succeed");
+            assert_eq!(
+                AppLog::query(db.pool())
+                    .fetch_all()
+                    .await
+                    .expect("remaining logs should still query")
+                    .len(),
+                2
+            );
+
+            services
+                .stop_all()
+                .await
+                .expect("services should stop cleanly");
+        });
+    }
+
+    #[test]
+    fn delete_app_logs_mutation_rejects_anonymous_and_non_admin_callers() {
+        run_with_large_stack("logging-retention-auth", async {
+            let (_temp_dir, services) =
+                start_real_schema_services("logging_retention_auth.db").await;
+            let db = services
+                .get_database()
+                .await
+                .expect("database service should exist")
+                .pool()
+                .clone();
+            let schema = services
+                .get_graphql()
+                .await
+                .expect("graphql service should exist")
+                .schema()
+                .await
+                .expect("graphql schema should exist");
+
+            let now = OffsetDateTime::now_utc();
+            let fixtures = vec![
+                synthetic_app_log(now - time::Duration::days(60), "INFO", "old-protected-log"),
+                synthetic_app_log(
+                    now - time::Duration::hours(2),
+                    "INFO",
+                    "recent-protected-log",
+                ),
+            ];
+            insert_app_logs_batch(&db, &fixtures)
+                .await
+                .expect("synthetic log batch should ingest");
+
+            let cutoff = retention_cutoff_iso(now, 30);
+            let delete_vars = serde_json::json!({
+                "where": { "timestamp": { "lt": cutoff } }
+            });
+
+            // 1. Anonymous caller (no AuthUser, no AuthSubject) must be rejected.
+            let anonymous_response = schema
+                .execute(
+                    Request::new(DELETE_OLD_APP_LOGS_MUTATION)
+                        .variables(Variables::from_json(delete_vars.clone())),
+                )
+                .await;
+            assert!(
+                !anonymous_response.errors.is_empty(),
+                "anonymous deleteAppLogs must be rejected"
+            );
+
+            // 2. Request carrying AuthUser without AuthSubject must still fail as unauthenticated.
+            let missing_subject_user = AuthUser::system_admin();
+            let missing_subject_response = schema
+                .execute(
+                    Request::new(DELETE_OLD_APP_LOGS_MUTATION)
+                        .variables(Variables::from_json(delete_vars.clone()))
+                        .data(missing_subject_user.clone())
+                        .data(missing_subject_user.user_id),
+                )
+                .await;
+            assert!(
+                missing_subject_response
+                    .errors
+                    .iter()
+                    .any(|err| err.message.to_ascii_lowercase().contains("unauthenticated")),
+                "deleteAppLogs without AuthSubject must still fail unauthenticated: {:?}",
+                missing_subject_response.errors
+            );
+
+            // 3. Authenticated non-admin member must be rejected for both delete and read.
+            let member = AuthUser {
+                user_id: Uuid::new_v4().to_string(),
+                email: Some("member@example.test".to_string()),
+                role: Some("member".to_string()),
+            };
+            let member_delete = schema
+                .execute(authenticated_request_for(
+                    DELETE_OLD_APP_LOGS_MUTATION,
+                    delete_vars,
+                    &member,
+                ))
+                .await;
+            let member_delete_data = serde_json::to_value(&member_delete.data)
+                .expect("member delete data should serialize");
+            let member_delete_rejected = !member_delete.errors.is_empty()
+                || (member_delete_data["deleteAppLogs"]["success"].as_bool() == Some(false)
+                    && member_delete_data["deleteAppLogs"]["deletedCount"].as_i64() == Some(0));
+            assert!(
+                member_delete_rejected,
+                "non-admin deleteAppLogs must be rejected; errors={:?}, data={}",
+                member_delete.errors, member_delete_data
+            );
+
+            let member_read = schema
+                .execute(authenticated_request_for(
+                    "query { appLogs(page: { limit: 50 }) { edges { node { id } } } }",
+                    serde_json::json!({}),
+                    &member,
+                ))
+                .await;
+            assert!(
+                !member_read.errors.is_empty(),
+                "non-admin appLogs query must be rejected"
+            );
+
+            // Confirm none of the rejected requests deleted any rows.
+            let surviving = AppLog::query(db.pool())
+                .fetch_all()
+                .await
+                .expect("protected logs should query");
+            assert_eq!(surviving.len(), 2);
+
+            services
+                .stop_all()
+                .await
+                .expect("services should stop cleanly");
+        });
+    }
+
+    #[test]
+    fn database_writer_task_flushes_ingested_logs_to_database() {
+        run_with_large_stack("logging-writer-ingestion", async {
+            let (_temp_dir, services) = start_real_schema_services("logging_ingestion.db").await;
+            let db = services
+                .get_database()
+                .await
+                .expect("database service should exist")
+                .pool()
+                .clone();
+
+            let (tx, rx) = mpsc::channel::<AppLog>(8);
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let writer = tokio::spawn(database_writer_task(rx, db.clone(), 2, 60_000, shutdown_rx));
+
+            let now = OffsetDateTime::now_utc();
+            tx.send(synthetic_app_log(
+                now - time::Duration::minutes(2),
+                "INFO",
+                "ingested-first",
+            ))
+            .await
+            .expect("first log should send");
+            tx.send(synthetic_app_log(
+                now - time::Duration::minutes(1),
+                "WARN",
+                "ingested-second",
+            ))
+            .await
+            .expect("second log should send");
+
+            let mut persisted = Vec::new();
+            for _ in 0..100 {
+                persisted = AppLog::query(db.pool())
+                    .fetch_all()
+                    .await
+                    .expect("ingested logs should query");
+                if persisted.len() == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            let _ = shutdown_tx.send(());
+            writer.await.expect("writer task should shut down cleanly");
+
+            let mut messages: Vec<&str> =
+                persisted.iter().map(|log| log.message.as_str()).collect();
+            messages.sort_unstable();
+            assert_eq!(messages, vec!["ingested-first", "ingested-second"]);
+            assert!(
+                persisted
+                    .iter()
+                    .all(|log| log.span_name.as_deref() == Some("retention_test"))
+            );
+
+            services
+                .stop_all()
+                .await
+                .expect("services should stop cleanly");
+        });
     }
 }
