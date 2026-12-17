@@ -1512,17 +1512,19 @@ mod tests {
         let available = crate::services::library_storage::local_capacity(&staging)
             .unwrap()
             .available_bytes;
-        let half = available.saturating_sub(FREE_SPACE_MARGIN_BYTES) / 2 + 1;
-        let first = reserve_staging_space(&ledger, "one.rar", &staging, half).unwrap();
+        // Each reservation rechecks the live filesystem. Leave room for concurrent tests
+        // to create or remove files without crossing either side of the admission boundary.
+        let request = available.saturating_sub(FREE_SPACE_MARGIN_BYTES) / 3 * 2;
+        let first = reserve_staging_space(&ledger, "one.rar", &staging, request).unwrap();
         // The second fits on its own but not beside the first: it waits, it is not refused.
-        match reserve_staging_space(&ledger, "two.rar", &staging, half) {
+        match reserve_staging_space(&ledger, "two.rar", &staging, request) {
             Err(ExtractError::WaitingForSpace { reason, .. }) => {
                 assert!(reason.contains("waiting for disk space"), "{reason}")
             }
             other => panic!("expected to wait, got {other:?}"),
         }
         drop(first);
-        let _second = reserve_staging_space(&ledger, "two.rar", &staging, half).unwrap();
+        let _second = reserve_staging_space(&ledger, "two.rar", &staging, request).unwrap();
         // More than the volume holds is refused outright, with the sizes.
         assert!(matches!(
             reserve_staging_space(&ledger, "huge.rar", &staging, u64::MAX / 2),
