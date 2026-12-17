@@ -111,9 +111,9 @@ export function ScanIssueDetail({ row, actions, onChanged }: { row: IssueRow; ac
   const file = row.mediaFile ? mediaFileRef(row.mediaFile) : null;
   return (
     <div className="flex min-w-0 flex-col">
-      <div className="flex items-start gap-2">
-        <EntityIdentity className="min-w-0 flex-1" tier="compact" heading="h2" kind={ENTITY_KINDS.scanIssue.noun} name={issueLabel(row.issueCode)} icon={<IssueGlyph />} facts={[severity.label, scanStage(row.stage), formatRelative(row.updatedAt)]} />
-        <ActionBar set={headerActions} targets={[row]} label={issueLabel(row.issueCode)} maxButtons={3} />
+      <div className="flex flex-wrap items-start gap-3">
+        <EntityIdentity className="min-w-0 grow basis-64" tier="compact" heading="h2" kind={ENTITY_KINDS.scanIssue.noun} name={issueLabel(row.issueCode)} icon={<IssueGlyph />} facts={[severity.label, scanStage(row.stage), formatRelative(row.updatedAt)]} />
+        <ActionBar className="ml-auto min-w-0 max-w-full" set={headerActions} targets={[row]} label={issueLabel(row.issueCode)} maxButtons={3} />
       </div>
       <div className="mt-3 flex flex-wrap items-center gap-2">
         <Badge size="sm" marker="dot" tone={severity.tone}>{severity.label}</Badge>
