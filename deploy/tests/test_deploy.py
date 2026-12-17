@@ -60,8 +60,16 @@ def one(section: dict[str, list[str]], key: str) -> str:
 def backend_env_vars() -> set[str]:
     names: set[str] = set()
     pattern = re.compile(r'(?:env::var|env_var|env_bool)\(\s*"([A-Z][A-Z0-9_]*)"')
+    # Backup verification tries a list of key names in priority order.
+    fallback = re.compile(
+        r'for\s+(\w+)\s+in\s+\[([\s"A-Z0-9_,]+)\]\s*\{\s*'
+        r'if let Ok\(\w+\) = std::env::var\(\1\)'
+    )
     for path in BACKEND_SRC.rglob("*.rs"):
-        names.update(pattern.findall(path.read_text(errors="replace")))
+        source = path.read_text(errors="replace")
+        names.update(pattern.findall(source))
+        for _, keys in fallback.findall(source):
+            names.update(re.findall(r'"([A-Z][A-Z0-9_]*)"', keys))
     return names
 
 
@@ -151,8 +159,15 @@ class UnitHardeningTests(unittest.TestCase):
             "source-credential-key:/etc/librarian/credentials/source-credential-key",
         )
         self.assertIn(
-            "LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE=/run/credentials/%n/source-credential-key",
+            "LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE=/run/librarian-key-%n/source-credential-key",
             self.service["Environment"],
+        )
+        self.assertEqual(one(self.service, "RuntimeDirectory"), "librarian-key-%n")
+        self.assertEqual(one(self.service, "RuntimeDirectoryMode"), "0700")
+        self.assertEqual(
+            one(self.service, "ExecStartPre"),
+            "/usr/bin/install -m 0400 ${CREDENTIALS_DIRECTORY}/source-credential-key "
+            "${RUNTIME_DIRECTORY}/source-credential-key",
         )
         tmpfiles = (DEPLOY / "tmpfiles.d" / "librarian.conf").read_text()
         self.assertRegex(tmpfiles, r"(?m)^d\s+/etc/librarian/credentials\s+0700\s+root\s+root")
@@ -473,6 +488,9 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertIn("--property=User=librarian", args)
         self.assertIn("--property=EnvironmentFile=/etc/librarian/librarian.env", args)
         self.assertIn("--property=NoNewPrivileges=yes", args)
+        self.assertIn("--property=RuntimeDirectoryMode=0700", args)
+        self.assertIn("/usr/bin/install -m 0400", args[-4])
+        self.assertIn('LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE="$RUNTIME_DIRECTORY/source-credential-key"', args[-4])
         self.assertEqual(args[-3:], [str(self.prefix / "current" / "librarian"), "schema", "plan"])
 
 

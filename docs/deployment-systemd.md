@@ -28,8 +28,10 @@ The Docker image (`Dockerfile`, `docker-compose.dist.yml`) is a separate route a
   protected; system calls are limited to `@system-service`; sockets to IPv4, IPv6, Unix and netlink.
 - **Secrets.** `/etc/librarian/librarian.env` and `/etc/librarian/credentials/` are `root:root`
   and read by systemd, never by the service user directly. The source credential key reaches the
-  process through `LoadCredential` (a private, per-service copy) and
-  `LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE`.
+  process through `LoadCredential`. Some hosts report mode 0440 for ACL-backed credentials.
+  Each unit and offline command copies the key into its own 0700 runtime directory under
+  `/run` with mode 0400. `LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE` points there. Systemd removes
+  the directory when the unit stops.
 - **Binary.** `/opt/librarian/releases/<version>/librarian` is root-owned, so the server cannot
   modify itself. Settings › Updates says it can't write beside its binary; upgrades go through
   `librarian-release` instead, with a backup first and an automatic switch back on failure.
