@@ -63,11 +63,13 @@ All agents must consult `.cursor/rules/` before making changes. At minimum, revi
 
 ## Commit & Pull Request Guidelines
 
+- Follow `CONTRIBUTING.md` for GitHub issue intake, domain-based PR batches (one clear owner per domain PR, explicit cross-batch dependencies), isolated branches/worktrees, merge verification, release follow-ups, and keeping deployments separate from development.
 - Recent history uses short, sentence-case summaries (no strict Conventional Commits).
 - Keep commits small and scoped; call out migrations or schema changes in the message.
-- PRs should include a clear description, testing notes, and screenshots for UI changes.
+- PRs should use `.github/PULL_REQUEST_TEMPLATE.md` and include a clear description, testing notes, and screenshots for UI changes.
 - If you add migrations or env vars, mention them in the PR body and update `.env.example` when needed.
 
 ## Configuration & Security Notes
 
-- For encryption or indexer changes, note key handling (see `README.md`).
+- For encryption or indexer changes, note key handling (see `README.md` and `docs/source-credential-rotation.md`).
+- Never include credentials, tokens, encryption keys, or live host data in issues, PRs, commits, or logs; see `SECURITY.md`.
