@@ -359,7 +359,7 @@ class FixtureHarnessEndToEndTests(unittest.TestCase):
         )
 
         with MOD.FixtureHealthServer(prefix) as health:
-            env["LIBRARIAN_HEALTH_URL"] = f"{health.url}/healthz"
+            env["LIBRARIAN_HEALTH_URL"] = f"{health.url}/api/healthz"
             res = subprocess.run(
                 [str(RELEASE_SCRIPT), "upgrade", "1.1.0"],
                 capture_output=True,

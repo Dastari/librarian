@@ -20,13 +20,13 @@
 #
 # Environment: LIBRARIAN_PREFIX, LIBRARIAN_UNIT (librarian.service), LIBRARIAN_BACKUP_UNIT
 # (librarian-backup.service; empty skips the backup), LIBRARIAN_HEALTH_URL
-# (http://127.0.0.1:3000/healthz), LIBRARIAN_HEALTH_TIMEOUT (seconds, 120), SYSTEMCTL, SYSTEMD_RUN.
+# (http://127.0.0.1:3000/api/healthz), LIBRARIAN_HEALTH_TIMEOUT (seconds, 120), SYSTEMCTL, SYSTEMD_RUN.
 set -euo pipefail
 
 prefix=${LIBRARIAN_PREFIX:-/opt/librarian}
 unit=${LIBRARIAN_UNIT:-librarian.service}
 backup_unit=${LIBRARIAN_BACKUP_UNIT-librarian-backup.service}
-health_url=${LIBRARIAN_HEALTH_URL:-http://127.0.0.1:3000/healthz}
+health_url=${LIBRARIAN_HEALTH_URL:-http://127.0.0.1:3000/api/healthz}
 health_timeout=${LIBRARIAN_HEALTH_TIMEOUT:-120}
 systemctl_cmd=${SYSTEMCTL:-systemctl}
 systemd_run_cmd=${SYSTEMD_RUN:-systemd-run}
@@ -238,11 +238,12 @@ cmd_run() {
     --property=WorkingDirectory=/var/lib/librarian \
     --property=EnvironmentFile=/etc/librarian/librarian.env \
     --property=LoadCredential=source-credential-key:/etc/librarian/credentials/source-credential-key \
+    --property=RuntimeDirectory=librarian-key-cli-$$ --property=RuntimeDirectoryMode=0700 \
     --setenv=LIBRARIAN_HEADLESS=1 \
     --property=NoNewPrivileges=yes --property=ProtectSystem=strict --property=ProtectHome=yes \
     --property=PrivateTmp=yes --property=PrivateDevices=yes \
     --property=ReadWritePaths=/var/lib/librarian --property=ReadWritePaths=/var/cache/librarian \
-    /bin/sh -c 'LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE="$CREDENTIALS_DIRECTORY/source-credential-key" exec "$0" "$@"' \
+    /bin/sh -c '/usr/bin/install -m 0400 "$CREDENTIALS_DIRECTORY/source-credential-key" "$RUNTIME_DIRECTORY/source-credential-key" && LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE="$RUNTIME_DIRECTORY/source-credential-key" exec "$0" "$@"' \
     "$prefix/current/librarian" "$@"
 }
 
