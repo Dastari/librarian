@@ -1016,6 +1016,9 @@ fn an_rss_feed_grabs_exactly_what_is_wanted() {
             .create_episode(&mut admin, &show, 1, 1, "Pilot", false)
             .await;
 
+        // A catalogue-only poll would defer the first grab for 30 minutes.
+        // Enable grabbing before the scheduler can see this feed.
+        common::enable_auto_download(&mut admin).await;
         let feed = admin
             .query(
                 r#"mutation C($input: CreateRssFeedInput!) {
@@ -1056,8 +1059,6 @@ fn an_rss_feed_grabs_exactly_what_is_wanted() {
             "{:?}",
             bad.errors()
         );
-
-        common::enable_auto_download(&mut admin).await;
 
         let data = admin
             .wait_until(
