@@ -272,7 +272,10 @@ async fn stream_media(
                 })?;
 
                 let limited_file = file.take(length);
-                let stream = ReaderStream::new(limited_file);
+                let stream = crate::services::http_server::shutdown_aware_stream(
+                    ReaderStream::new(limited_file),
+                    &state.services,
+                );
                 let body = Body::from_stream(stream);
                 let content_range = format!("bytes {}-{}/{}", start, end, file_size);
 
@@ -297,7 +300,10 @@ async fn stream_media(
                     file_size
                 );
 
-                let stream = ReaderStream::new(file);
+                let stream = crate::services::http_server::shutdown_aware_stream(
+                    ReaderStream::new(file),
+                    &state.services,
+                );
                 let body = Body::from_stream(stream);
 
                 let mut builder = Response::builder()
@@ -469,7 +475,9 @@ async fn dlna_progressive_stream(
         time_seek_header.as_deref(),
     );
     Ok(builder
-        .body(Body::from_stream(stream))
+        .body(Body::from_stream(
+            crate::services::http_server::shutdown_aware_stream(stream, &state.services),
+        ))
         .expect("valid progressive DLNA stream response"))
 }
 

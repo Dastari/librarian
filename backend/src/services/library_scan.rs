@@ -3695,13 +3695,17 @@ impl LibraryScanService {
         &self,
         media_file_ids: &[String],
         deadline: Duration,
-    ) -> bool {
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
         if media_file_ids.is_empty() {
-            return true;
+            return Ok(true);
         }
         let expected = media_file_ids.iter().collect::<HashSet<_>>();
         let started = tokio::time::Instant::now();
         loop {
+            if cancel.is_cancelled() {
+                anyhow::bail!("SCAN_CANCELLED");
+            }
             // A file waiting out a retry delay is not holding the scan: its outcome arrives
             // later, and its retry state is on its issue.
             let pending = {
@@ -3711,12 +3715,15 @@ impl LibraryScanService {
                     .any(|id| expected.contains(id) && !self.analysis_retries.is_waiting(id))
             };
             if !pending {
-                return true;
+                return Ok(true);
             }
             if started.elapsed() >= deadline {
-                return false;
+                return Ok(false);
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::select! {
+                _ = cancel.cancelled() => anyhow::bail!("SCAN_CANCELLED"),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
         }
     }
 
@@ -5752,11 +5759,16 @@ impl LibraryScanService {
             handle.await.context("Library discovery worker failed")?;
         }
         // Only a complete walk says a sidecar is gone.
+        if cancel.is_cancelled() {
+            anyhow::bail!("SCAN_CANCELLED");
+        }
         if wants_sidecars && !storage_unavailable && discovery_errors == 0 {
             let input = progress.enter("SIDECARS", Some(sidecar_paths.len()));
             self.persist_scan_progress(scan_run_id, input).await;
-            self.sync_scan_sidecars(&library, &scanned_videos, &sidecar_paths)
-                .await;
+            tokio::select! {
+                _ = cancel.cancelled() => anyhow::bail!("SCAN_CANCELLED"),
+                _ = self.sync_scan_sidecars(&library, &scanned_videos, &sidecar_paths) => {}
+            }
         }
         let duplicate_count = self
             .detect_duplicate_files(
@@ -5768,6 +5780,9 @@ impl LibraryScanService {
             )
             .await?;
 
+        if cancel.is_cancelled() {
+            anyhow::bail!("SCAN_CANCELLED");
+        }
         self.update_scan_run(
             scan_run_id,
             UpdateLibraryScanRunInput {
@@ -5781,9 +5796,14 @@ impl LibraryScanService {
         )
         .await?;
 
-        let mut provider_summary = self
-            .process_provider_fallback_batch(&library, &auth_user, pending_provider_fallback)
-            .await;
+        let mut provider_summary = tokio::select! {
+            _ = cancel.cancelled() => anyhow::bail!("SCAN_CANCELLED"),
+            summary = self.process_provider_fallback_batch(
+                &library,
+                &auth_user,
+                pending_provider_fallback,
+            ) => summary,
+        };
         matched_count = matched_count.saturating_add(provider_summary.matched_files);
         // Held files are unmatched too: the run's counters describe what is linked.
         provider_summary.unmatched_files += held_for_review_count;
@@ -5920,11 +5940,19 @@ impl LibraryScanService {
             summary.removed()
         };
 
+        if cancel.is_cancelled() {
+            anyhow::bail!("SCAN_CANCELLED");
+        }
         let input = progress.enter("ORGANIZATION", None);
         self.persist_scan_progress(scan_run_id, input).await;
         let organized_misplaced_count = if library.auto_organize {
-            self.organize_unchanged_matched_files(&library, &auth_user, organize_candidates)
-                .await
+            self.organize_unchanged_matched_files(
+                &library,
+                &auth_user,
+                organize_candidates,
+                &cancel,
+            )
+            .await?
         } else {
             0
         };
@@ -5932,15 +5960,24 @@ impl LibraryScanService {
         // Library-wide tidying is left to whole-library scans; a scan of changes stays as small
         // as the change.
         if scope.is_full() {
-            self.reconcile_movie_collections_for_library(&library).await;
+            tokio::select! {
+                _ = cancel.cancelled() => anyhow::bail!("SCAN_CANCELLED"),
+                _ = self.reconcile_movie_collections_for_library(&library) => {}
+            }
 
             // Folders are made when a file goes into them, never ahead of one, and the empty ones
             // a move or an earlier layout left behind go here (Q145).
             if library.auto_organize {
-                self.cleanup_empty_folders(&library).await?;
+                tokio::select! {
+                    _ = cancel.cancelled() => anyhow::bail!("SCAN_CANCELLED"),
+                    res = self.cleanup_empty_folders(&library) => res?,
+                }
             }
         }
 
+        if cancel.is_cancelled() {
+            anyhow::bail!("SCAN_CANCELLED");
+        }
         self.update_scan_run(
             scan_run_id,
             UpdateLibraryScanRunInput {
@@ -5950,8 +5987,8 @@ impl LibraryScanService {
         )
         .await?;
         let analysis_settled = self
-            .wait_for_analysis_settlement(&run_analysis_ids, Duration::from_secs(120))
-            .await;
+            .wait_for_analysis_settlement(&run_analysis_ids, Duration::from_secs(120), &cancel)
+            .await?;
         if !analysis_settled {
             self.record_scan_issue(
                 scan_run_id,
@@ -6149,17 +6186,17 @@ impl LibraryScanService {
                 break;
             }
 
-            let job = tokio::time::timeout(Duration::from_secs(1), async {
-                let mut rx = self.scan_rx.lock().await;
-                rx.recv().await
-            })
-            .await
-            .ok()
-            .flatten();
+            let job = tokio::select! {
+                _ = cancel.cancelled() => break,
+                job = async {
+                    let mut rx = self.scan_rx.lock().await;
+                    rx.recv().await
+                } => job,
+            };
 
             let Some(job) = job else {
-                // No job available right now (or timed out waiting); keep worker alive.
-                continue;
+                // Channel closed; exit cleanly.
+                break;
             };
 
             info!(
@@ -6209,48 +6246,65 @@ impl LibraryScanService {
                 )
                 .await
             {
-                error!(
-                    library_id = %job.library_id,
-                    scan_run_id = %job.scan_run_id,
-                    error = %format!("{e:#}"),
-                    "Library scan failed: library_id={}, error={:#}",
-                    job.library_id,
-                    e
-                );
-                if let Ok(auth_user) = self.system_auth_user(None).await {
-                    let _ = self
-                        .set_library_scanning(&auth_user, &job.library_id, false, false)
-                        .await;
-                }
                 let cancelled = cancel.is_cancelled() || e.to_string() == "SCAN_CANCELLED";
-                let _ = self
-                    .update_scan_run(
-                        &job.scan_run_id,
-                        UpdateLibraryScanRunInput {
-                            status: Some(
-                                if cancelled { "CANCELLED" } else { "FAILED" }.to_string(),
-                            ),
-                            finished_at: Some(Some(Utc::now().to_rfc3339())),
-                            error_code: Some(Some(
-                                if cancelled {
-                                    "SCAN_CANCELLED"
-                                } else {
-                                    "SCAN_FAILED"
-                                }
-                                .to_string(),
-                            )),
-                            summary: Some(Some(
-                                if cancelled {
-                                    "The scan was cancelled during shutdown."
-                                } else {
-                                    "The scan could not complete. Review its issues and retry."
-                                }
-                                .to_string(),
-                            )),
-                            ..Default::default()
-                        },
-                    )
-                    .await;
+                if cancelled {
+                    info!(
+                        library_id = %job.library_id,
+                        scan_run_id = %job.scan_run_id,
+                        "Library scan cancelled during shutdown: library_id={}, scan_run_id={}",
+                        job.library_id,
+                        job.scan_run_id
+                    );
+                } else {
+                    error!(
+                        library_id = %job.library_id,
+                        scan_run_id = %job.scan_run_id,
+                        error = %format!("{e:#}"),
+                        "Library scan failed: library_id={}, error={:#}",
+                        job.library_id,
+                        e
+                    );
+                }
+                let cleanup = async {
+                    if let Ok(auth_user) = self.system_auth_user(None).await {
+                        let _ = self
+                            .set_library_scanning(&auth_user, &job.library_id, false, false)
+                            .await;
+                    }
+                    let _ = self
+                        .update_scan_run(
+                            &job.scan_run_id,
+                            UpdateLibraryScanRunInput {
+                                status: Some(
+                                    if cancelled { "CANCELLED" } else { "FAILED" }.to_string(),
+                                ),
+                                finished_at: Some(Some(Utc::now().to_rfc3339())),
+                                error_code: Some(Some(
+                                    if cancelled {
+                                        "SCAN_CANCELLED"
+                                    } else {
+                                        "SCAN_FAILED"
+                                    }
+                                    .to_string(),
+                                )),
+                                summary: Some(Some(
+                                    if cancelled {
+                                        "The scan was cancelled during shutdown."
+                                    } else {
+                                        "The scan could not complete. Review its issues and retry."
+                                    }
+                                    .to_string(),
+                                )),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                };
+                if cancelled {
+                    let _ = tokio::time::timeout(Duration::from_secs(3), cleanup).await;
+                } else {
+                    cleanup.await;
+                }
             }
             self.clear_candidate_caches_for_library(&job.library_id)
                 .await;
@@ -6268,25 +6322,34 @@ impl LibraryScanService {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = interval.tick() => {
-                    match self.get_due_autoscan_libraries().await {
-                        Ok(ids) => {
-                            for id in ids {
-                                if let Err(e) = self.queue_scan(&id).await {
-                                    warn!(
-                                        library_id = %id,
-                                        error = %e,
-                                        "Failed to queue autoscan job: library_id={}, error={}",
-                                        id,
-                                        e
-                                    );
+                    let tick_work = async {
+                        match self.get_due_autoscan_libraries().await {
+                            Ok(ids) => {
+                                for id in ids {
+                                    if cancel.is_cancelled() {
+                                        break;
+                                    }
+                                    if let Err(e) = self.queue_scan(&id).await {
+                                        warn!(
+                                            library_id = %id,
+                                            error = %e,
+                                            "Failed to queue autoscan job: library_id={}, error={}",
+                                            id,
+                                            e
+                                        );
+                                    }
                                 }
                             }
+                            Err(e) => warn!(
+                                error = %e,
+                                "Failed to evaluate autoscan schedule: error={}",
+                                e
+                            ),
                         }
-                        Err(e) => warn!(
-                            error = %e,
-                            "Failed to evaluate autoscan schedule: error={}",
-                            e
-                        ),
+                    };
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tick_work => {}
                     }
                 }
             }
@@ -6399,17 +6462,17 @@ impl LibraryScanService {
                 break;
             }
 
-            let job = tokio::time::timeout(Duration::from_secs(1), async {
-                let mut rx = self.analyze_rx.lock().await;
-                rx.recv().await
-            })
-            .await
-            .ok()
-            .flatten();
+            let job = tokio::select! {
+                _ = cancel.cancelled() => break,
+                job = async {
+                    let mut rx = self.analyze_rx.lock().await;
+                    rx.recv().await
+                } => job,
+            };
 
             let Some(job) = job else {
-                // No analyze job currently queued; keep worker alive.
-                continue;
+                // Channel closed; exit cleanly.
+                break;
             };
 
             self.process_analyze_job(job, worker_idx, &cancel).await;
@@ -16390,9 +16453,10 @@ impl LibraryScanService {
         library: &LibraryRow,
         auth_user: &AuthUser,
         files: Vec<MatchedFile>,
-    ) -> usize {
+        cancel: &CancellationToken,
+    ) -> Result<usize> {
         if files.is_empty() {
-            return 0;
+            return Ok(0);
         }
         let naming_pattern = match self.resolve_library_naming_pattern(library).await {
             Ok(pattern) => pattern,
@@ -16405,7 +16469,7 @@ impl LibraryScanService {
                     library.name,
                     error
                 );
-                return 0;
+                return Ok(0);
             }
         };
         let facts = match self.load_target_facts(library, auth_user).await {
@@ -16419,12 +16483,15 @@ impl LibraryScanService {
                     library.name,
                     error
                 );
-                return 0;
+                return Ok(0);
             }
         };
         let root = PathBuf::from(&library.path);
         let mut moved = 0;
         for file in files {
+            if cancel.is_cancelled() {
+                anyhow::bail!("SCAN_CANCELLED");
+            }
             let Some(facts) = facts.get(&file.target_id) else {
                 continue;
             };
@@ -16543,7 +16610,7 @@ impl LibraryScanService {
                 }
             }
         }
-        moved
+        Ok(moved)
     }
 
     async fn cleanup_empty_folders(&self, library: &LibraryRow) -> Result<()> {
@@ -17065,7 +17132,13 @@ impl Service for LibraryScanService {
 
         if !catch_up.is_empty() {
             let catch_up_scanner = this.clone();
-            tokio::spawn(async move { catch_up_scanner.queue_catch_up_scans(catch_up).await });
+            let catch_up_cancel = self.manager.shutdown_token();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = catch_up_cancel.cancelled() => {}
+                    _ = catch_up_scanner.queue_catch_up_scans(catch_up) => {}
+                }
+            });
         }
 
         info!(
@@ -17078,21 +17151,50 @@ impl Service for LibraryScanService {
     }
 
     async fn stop(&self) -> Result<()> {
+        const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(6);
+        let started = Instant::now();
         info!(
             service = "library_scan",
-            "Stopping library scan service: canceling scheduler, scan worker, and analyze workers"
+            "Stopping library scan service: canceling scheduler, scan worker, folder watches, and analyze workers"
         );
 
         if let Some(runtime) = self.runtime.write().await.take() {
             runtime.cancel.cancel();
-            let _ = runtime.scheduler_handle.await;
-            let _ = runtime.scan_worker_handle.await;
-            let _ = runtime.watch_handle.await;
-            for h in runtime.analyze_worker_handles {
-                let _ = h.await;
+
+            let mut workers: Vec<(String, JoinHandle<()>)> = Vec::new();
+            workers.push(("scheduler".to_string(), runtime.scheduler_handle));
+            workers.push(("scan_worker".to_string(), runtime.scan_worker_handle));
+            workers.push(("watch_supervisor".to_string(), runtime.watch_handle));
+            for (idx, handle) in runtime.analyze_worker_handles.into_iter().enumerate() {
+                workers.push((format!("analyze_worker_{idx}"), handle));
             }
+
+            let join_futs = workers.into_iter().map(|(worker_name, handle)| async move {
+                let abort_handle = handle.abort_handle();
+                if tokio::time::timeout(WORKER_STOP_TIMEOUT, handle)
+                    .await
+                    .is_err()
+                {
+                    abort_handle.abort();
+                    warn!(
+                        service = "library_scan",
+                        worker = %worker_name,
+                        timeout_secs = WORKER_STOP_TIMEOUT.as_secs(),
+                        "Library scan worker '{}' did not exit within {}s; aborted",
+                        worker_name,
+                        WORKER_STOP_TIMEOUT.as_secs()
+                    );
+                }
+            });
+            futures::future::join_all(join_futs).await;
         }
 
+        info!(
+            service = "library_scan",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Library scan service stopped in {}ms",
+            started.elapsed().as_millis()
+        );
         Ok(())
     }
 
@@ -22284,5 +22386,37 @@ mod remote_library_tests {
             }
         }
         outcome.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_for_analysis_settlement_aborts_promptly_on_shutdown_cancel() {
+        let manager = Arc::new(ServicesManager::new());
+        let scanner = LibraryScanService::new(manager, LibraryScanServiceConfig::default());
+        let pending_id = "synthetic-pending-media-file".to_string();
+        scanner
+            .queued_analysis
+            .lock()
+            .await
+            .insert(pending_id.clone());
+
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel_trigger.cancel();
+        });
+
+        let started = Instant::now();
+        let outcome = scanner
+            .wait_for_analysis_settlement(&[pending_id], Duration::from_secs(120), &cancel)
+            .await;
+        let elapsed = started.elapsed();
+
+        let err = outcome.expect_err("settlement must abort with SCAN_CANCELLED on shutdown");
+        assert_eq!(err.to_string(), "SCAN_CANCELLED");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "analysis settlement should cancel immediately rather than wait 120s (took {elapsed:?})"
+        );
     }
 }

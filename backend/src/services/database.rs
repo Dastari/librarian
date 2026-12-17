@@ -4760,11 +4760,52 @@ impl Service for DatabaseService {
     }
 
     async fn stop(&self) -> Result<()> {
-        self.pool.pool().close().await;
-        info!(
-            service = "database",
-            "Database service stopped: connection pool closed"
-        );
+        const DATABASE_CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+        let pool = self.pool.pool();
+        let started = std::time::Instant::now();
+        let size_before = pool.size();
+        let idle_before = pool.num_idle();
+        let active_before = size_before.saturating_sub(idle_before as u32);
+        if active_before > 0 {
+            tracing::warn!(
+                service = "database",
+                pool_size = size_before,
+                idle_connections = idle_before,
+                active_connections = active_before,
+                timeout_secs = DATABASE_CLOSE_TIMEOUT.as_secs(),
+                "Database stopping with {} checked-out connection(s); waiting up to {}s for release",
+                active_before,
+                DATABASE_CLOSE_TIMEOUT.as_secs()
+            );
+        }
+        match tokio::time::timeout(DATABASE_CLOSE_TIMEOUT, pool.close()).await {
+            Ok(()) => {
+                info!(
+                    service = "database",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    pool_size_before = size_before,
+                    active_connections_before = active_before,
+                    "Database service stopped: connection pool closed cleanly in {}ms",
+                    started.elapsed().as_millis()
+                );
+            }
+            Err(_) => {
+                let size_after = pool.size();
+                let idle_after = pool.num_idle();
+                let active_after = size_after.saturating_sub(idle_after as u32);
+                tracing::warn!(
+                    service = "database",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    timeout_secs = DATABASE_CLOSE_TIMEOUT.as_secs(),
+                    pool_size = size_after,
+                    idle_connections = idle_after,
+                    active_connections = active_after,
+                    "Database pool close timed out after {}s with {} checked-out connection(s) still held",
+                    DATABASE_CLOSE_TIMEOUT.as_secs(),
+                    active_after
+                );
+            }
+        }
         Ok(())
     }
 

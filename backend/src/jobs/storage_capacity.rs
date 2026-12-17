@@ -449,31 +449,37 @@ pub async fn run_loop(
         _ = tokio::time::sleep(startup_delay) => {}
     }
     loop {
-        if let Some(service) = manager.get_database().await {
-            SpaceLedger::global().set_thresholds(thresholds(service.pool()).await);
-        }
-        match manager.get_database().await {
-            Some(service) => match run_pass(service.pool()).await {
-                Ok(summary) => debug!(
-                    volumes = summary.volumes,
-                    written = summary.written,
-                    unavailable = summary.unavailable,
-                    low = summary.low,
-                    "Storage capacity: read {} volume(s), {} changed, {} unavailable, {} low on space",
-                    summary.volumes,
-                    summary.written,
-                    summary.unavailable,
-                    summary.low
-                ),
-                Err(error) => warn!(error = %error, "Storage capacity: the pass failed"),
-            },
-            None => debug!("Storage capacity: no database yet; skipping a pass"),
-        }
-        if let (Some(service), Some(torrents)) =
-            (manager.get_database().await, manager.get_torrent().await)
-            && let Err(error) = guard_downloads(service.pool(), torrents.as_ref()).await
-        {
-            warn!(error = %error, "Storage guard: the pass failed");
+        let pass = async {
+            if let Some(service) = manager.get_database().await {
+                SpaceLedger::global().set_thresholds(thresholds(service.pool()).await);
+            }
+            match manager.get_database().await {
+                Some(service) => match run_pass(service.pool()).await {
+                    Ok(summary) => debug!(
+                        volumes = summary.volumes,
+                        written = summary.written,
+                        unavailable = summary.unavailable,
+                        low = summary.low,
+                        "Storage capacity: read {} volume(s), {} changed, {} unavailable, {} low on space",
+                        summary.volumes,
+                        summary.written,
+                        summary.unavailable,
+                        summary.low
+                    ),
+                    Err(error) => warn!(error = %error, "Storage capacity: the pass failed"),
+                },
+                None => debug!("Storage capacity: no database yet; skipping a pass"),
+            }
+            if let (Some(service), Some(torrents)) =
+                (manager.get_database().await, manager.get_torrent().await)
+                && let Err(error) = guard_downloads(service.pool(), torrents.as_ref()).await
+            {
+                warn!(error = %error, "Storage guard: the pass failed");
+            }
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = pass => {}
         }
         tokio::select! {
             _ = cancel.cancelled() => break,

@@ -27,7 +27,11 @@ impl LibraryScanService {
     pub fn start_chapter_check(self: &Arc<Self>, audiobook_id: &str) {
         let this = self.clone();
         let id = audiobook_id.to_string();
+        let shutdown = self.manager.shutdown_token();
         tokio::spawn(async move {
+            if shutdown.is_cancelled() {
+                return;
+            }
             let write = |state: &'static str, text: Option<String>| {
                 let this = this.clone();
                 let id = id.clone();
@@ -45,18 +49,24 @@ impl LibraryScanService {
                 }
             };
             write("listening", None).await;
-            let Ok(_turn) = this.listen_slot.clone().acquire_owned().await else {
-                return;
+            let _turn = tokio::select! {
+                _ = shutdown.cancelled() => return,
+                turn = this.listen_slot.clone().acquire_owned() => match turn {
+                    Ok(turn) => turn,
+                    Err(_) => return,
+                },
             };
-            let outcome = async {
-                let whisper = Whisper::from_env();
-                whisper
-                    .check()
-                    .await
-                    .map_err(|reason| anyhow::anyhow!(reason))?;
-                this.check_book_chapters(&id, &whisper).await
-            }
-            .await;
+            let outcome = tokio::select! {
+                _ = shutdown.cancelled() => return,
+                outcome = async {
+                    let whisper = Whisper::from_env();
+                    whisper
+                        .check()
+                        .await
+                        .map_err(|reason| anyhow::anyhow!(reason))?;
+                    this.check_book_chapters(&id, &whisper).await
+                } => outcome,
+            };
             match outcome {
                 Ok(report) => write("done", Some(report)).await,
                 Err(error) => write("failed", Some(error.to_string())).await,

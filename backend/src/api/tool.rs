@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Path as AxumPath};
+use axum::extract::{ConnectInfo, Path as AxumPath, State};
 use axum::http::header::{
     ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE,
 };
@@ -19,22 +19,35 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use tracing::{debug, warn};
 
+use crate::AppState;
 use crate::api::media::parse_range_header;
+use crate::services::ServicesManager;
+use crate::services::http_server::shutdown_aware_stream;
 use crate::services::library_storage::{OpenedRead, StorageErrorKind, library_storage};
 use crate::services::tool_url::{ToolUrlService, tool_urls};
 
 /// The route, to merge into the root router.
-pub fn router<S: Clone + Send + Sync + 'static>() -> Router<S> {
+pub fn router() -> Router<AppState> {
     Router::new().route("/internal/tool/{token}/{name}", get(serve))
 }
 
 async fn serve(
+    State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     method: Method,
     AxumPath((token, name)): AxumPath<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    respond(tool_urls(), peer, &method, &token, &name, &headers).await
+    respond(
+        tool_urls(),
+        peer,
+        &method,
+        &token,
+        &name,
+        &headers,
+        Some(&state.services),
+    )
+    .await
 }
 
 /// Answer one request. Separate from the extractors so it can be tested against a service of
@@ -46,6 +59,7 @@ async fn respond(
     token: &str,
     name: &str,
     headers: &HeaderMap,
+    services: Option<&ServicesManager>,
 ) -> Result<Response, StatusCode> {
     if !service.peer_allowed(peer.ip()) {
         warn!(peer = %peer, "Refused a tool URL request from a peer that is not this machine");
@@ -101,7 +115,11 @@ async fn respond(
                 file.seek(std::io::SeekFrom::Start(start))
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-                Body::from_stream(ReaderStream::new(file.take(length)))
+                let stream = ReaderStream::new(file.take(length));
+                match services {
+                    Some(manager) => Body::from_stream(shutdown_aware_stream(stream, manager)),
+                    None => Body::from_stream(stream),
+                }
             };
             builder
                 .status(StatusCode::PARTIAL_CONTENT)
@@ -113,7 +131,11 @@ async fn respond(
             let body = if head {
                 Body::empty()
             } else {
-                Body::from_stream(ReaderStream::new(file))
+                let stream = ReaderStream::new(file);
+                match services {
+                    Some(manager) => Body::from_stream(shutdown_aware_stream(stream, manager)),
+                    None => Body::from_stream(stream),
+                }
             };
             builder
                 .status(StatusCode::OK)
@@ -140,7 +162,7 @@ mod tests {
             AxumPath((token, name)): AxumPath<(String, String)>,
             headers: HeaderMap,
         ) -> Result<Response, StatusCode> {
-            respond(service, peer, &method, &token, &name, &headers).await
+            respond(service, peer, &method, &token, &name, &headers, None).await
         }
         let app = Router::new()
             .route("/internal/tool/{token}/{name}", get(handler))
@@ -293,16 +315,25 @@ mod tests {
                 &Method::GET,
                 &token,
                 "here.mkv",
-                &headers
+                &headers,
+                None,
             )
             .await
             .unwrap_err(),
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            respond(service, foreign, &Method::GET, &token, "here.mkv", &headers)
-                .await
-                .unwrap_err(),
+            respond(
+                service,
+                foreign,
+                &Method::GET,
+                &token,
+                "here.mkv",
+                &headers,
+                None,
+            )
+            .await
+            .unwrap_err(),
             StatusCode::FORBIDDEN
         );
     }

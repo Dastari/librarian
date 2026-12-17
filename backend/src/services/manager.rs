@@ -17,6 +17,8 @@ use crate::jobs::credit_fill::{CreditFillConfig, CreditFillService};
 use crate::jobs::schedule_sync::{ScheduleSyncConfig, ScheduleSyncService};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -471,6 +473,87 @@ impl Default for ServicesManagerBuilder {
     }
 }
 
+/// Policy governing bounded graceful shutdown in [`ServicesManager::stop_all_with_policy`].
+#[derive(Debug, Clone, Copy)]
+pub struct ShutdownPolicy {
+    /// Total graceful shutdown budget across all services (must stay comfortably under systemd's 90s).
+    pub total_budget: Duration,
+    /// Maximum wait for any individual non-database service to stop.
+    pub per_service_timeout: Duration,
+    /// Reserved shutdown window for the `database` service so SQLite always gets a chance to close cleanly.
+    pub database_timeout: Duration,
+    /// Maximum wait for the background service supervisor task to exit.
+    pub supervisor_timeout: Duration,
+    /// Emit a single diagnostic warning when an individual service takes longer than this to stop.
+    pub slow_service_warn_after: Duration,
+}
+
+impl Default for ShutdownPolicy {
+    fn default() -> Self {
+        Self {
+            total_budget: Duration::from_secs(60),
+            per_service_timeout: Duration::from_secs(12),
+            database_timeout: Duration::from_secs(15),
+            supervisor_timeout: Duration::from_secs(5),
+            slow_service_warn_after: Duration::from_secs(3),
+        }
+    }
+}
+
+/// Outcome of stopping a single service during graceful shutdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServiceStopOutcome {
+    Stopped,
+    Failed(String),
+    TimedOut,
+}
+
+/// Per-service diagnostic record returned by [`ServicesManager::stop_all_with_policy`].
+#[derive(Debug, Clone)]
+pub struct ServiceStopReport {
+    pub name: String,
+    pub elapsed: Duration,
+    pub outcome: ServiceStopOutcome,
+}
+
+/// Bounded diagnostic summary of a [`ServicesManager`] shutdown run.
+#[derive(Debug, Clone)]
+pub struct ShutdownReport {
+    pub total_elapsed: Duration,
+    pub supervisor_timed_out: bool,
+    pub services: Vec<ServiceStopReport>,
+}
+
+impl ShutdownReport {
+    pub fn timed_out_services(&self) -> Vec<&str> {
+        self.services
+            .iter()
+            .filter(|entry| entry.outcome == ServiceStopOutcome::TimedOut)
+            .map(|entry| entry.name.as_str())
+            .collect()
+    }
+
+    pub fn all_stopped_cleanly(&self) -> bool {
+        !self.supervisor_timed_out
+            && self
+                .services
+                .iter()
+                .all(|entry| entry.outcome == ServiceStopOutcome::Stopped)
+    }
+}
+
+/// RAII guard tracking an active long-lived connection (WebSocket subscription or media stream)
+/// for shutdown diagnostics.
+pub struct LongLivedConnectionGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for LongLivedConnectionGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Global registry and lifecycle controller for services.
 pub struct ServicesManager {
     services: RwLock<HashMap<String, Arc<dyn Service>>>,
@@ -490,6 +573,12 @@ pub struct ServicesManager {
     /// Route builders for /api/*; used by [build_api_router]. ParkingRwLock so registration and build are sync.
     api_route_builders: ParkingRwLock<Vec<ApiRouteRegistration>>,
     supervisor: ParkingRwLock<Option<ServiceSupervisor>>,
+    /// Manager-wide shutdown token cancelled at the start of [`stop_all`].
+    shutdown_token: ParkingRwLock<CancellationToken>,
+    /// Token cancelled when the HTTP server stops (and on manager shutdown) to close WebSockets and streams.
+    http_shutdown_token: ParkingRwLock<CancellationToken>,
+    /// Count of active long-lived HTTP connections (WebSockets, media streams) for shutdown diagnostics.
+    active_long_lived_connections: Arc<AtomicUsize>,
 }
 
 struct ServiceSupervisor {
@@ -516,6 +605,8 @@ impl Default for ServicesManager {
 
 impl ServicesManager {
     pub fn new() -> Self {
+        let shutdown_token = CancellationToken::new();
+        let http_shutdown_token = shutdown_token.child_token();
         Self {
             services: RwLock::new(HashMap::new()),
             started: RwLock::new(HashSet::new()),
@@ -533,6 +624,58 @@ impl ServicesManager {
             transcode: RwLock::new(None),
             api_route_builders: ParkingRwLock::new(Vec::new()),
             supervisor: ParkingRwLock::new(None),
+            shutdown_token: ParkingRwLock::new(shutdown_token),
+            http_shutdown_token: ParkingRwLock::new(http_shutdown_token),
+            active_long_lived_connections: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Returns a clone of the manager-wide shutdown cancellation token.
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown_token.read().clone()
+    }
+
+    /// Cancels both the manager-wide shutdown token and the HTTP connection shutdown token.
+    pub fn signal_shutdown(&self) {
+        self.http_shutdown_token.read().cancel();
+        self.shutdown_token.read().cancel();
+    }
+
+    /// Returns a clone of the token cancelled when HTTP long-lived connections should close.
+    pub fn http_shutdown_token(&self) -> CancellationToken {
+        self.http_shutdown_token.read().clone()
+    }
+
+    /// Replaces the HTTP connection shutdown token with a fresh child of the current manager token.
+    pub fn reset_http_shutdown_token(&self) {
+        let parent = self.shutdown_token.read().clone();
+        *self.http_shutdown_token.write() = parent.child_token();
+    }
+
+    /// Cancels only the HTTP connection shutdown token (used by `HttpServerService::stop`).
+    pub fn cancel_http_shutdown(&self) {
+        self.http_shutdown_token.read().cancel();
+    }
+
+    /// Registers an active long-lived HTTP connection (WebSocket or streaming body) until dropped.
+    pub fn track_long_lived_connection(&self) -> LongLivedConnectionGuard {
+        self.active_long_lived_connections
+            .fetch_add(1, Ordering::Relaxed);
+        LongLivedConnectionGuard {
+            counter: Arc::clone(&self.active_long_lived_connections),
+        }
+    }
+
+    /// Current number of tracked active long-lived HTTP connections.
+    pub fn active_long_lived_connections(&self) -> usize {
+        self.active_long_lived_connections.load(Ordering::Relaxed)
+    }
+
+    fn reset_shutdown_tokens_if_cancelled(&self) {
+        let mut root = self.shutdown_token.write();
+        if root.is_cancelled() {
+            *root = CancellationToken::new();
+            *self.http_shutdown_token.write() = root.child_token();
         }
     }
 
@@ -637,12 +780,32 @@ impl ServicesManager {
         );
     }
 
-    async fn stop_supervisor(&self) {
+    async fn stop_supervisor_bounded(&self, timeout: Duration) -> bool {
         let supervisor = self.supervisor.write().take();
         if let Some(supervisor) = supervisor {
+            let started = Instant::now();
             supervisor.cancel.cancel();
-            let _ = supervisor.handle.await;
-            info!("Background service supervisor stopped");
+            let abort_handle = supervisor.handle.abort_handle();
+            match tokio::time::timeout(timeout, supervisor.handle).await {
+                Ok(_) => {
+                    info!(
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "Background service supervisor stopped"
+                    );
+                    false
+                }
+                Err(_) => {
+                    abort_handle.abort();
+                    warn!(
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        timeout_ms = timeout.as_millis() as u64,
+                        "Background service supervisor did not stop before timeout; aborted"
+                    );
+                    true
+                }
+            }
+        } else {
+            false
         }
     }
 
@@ -714,7 +877,11 @@ impl ServicesManager {
             .map(|(n, _)| n.clone())
             .collect();
         let mut order = Vec::with_capacity(names.len());
-        while let Some(n) = queue.pop() {
+        while !queue.is_empty() {
+            // Deterministic topological order: start `database` first (so it stops last) and
+            // start `http` last among ready services (so it stops first before background workers).
+            queue.sort_by(|a, b| service_start_sort_key(b).cmp(&service_start_sort_key(a)));
+            let n = queue.pop().expect("non-empty ready queue");
             order.push(n.clone());
             for s in dependent_on.get(&n).unwrap_or(&vec![]) {
                 let deg = in_degree
@@ -1078,6 +1245,7 @@ impl ServicesManager {
     /// A service is only started after all of its [dependencies](Service::dependencies) are started.
     /// Returns an error on unknown dependency, cycle, or if any start fails.
     pub async fn start_all(&self) -> Result<()> {
+        self.reset_shutdown_tokens_if_cancelled();
         let order = self.start_order().await?;
         for name in &order {
             let svc = {
@@ -1096,25 +1264,119 @@ impl ServicesManager {
         Ok(())
     }
 
-    /// Stop all registered services in reverse dependency order (dependents first).
+    /// Stop all registered services in reverse dependency order (dependents first),
+    /// using the default bounded [`ShutdownPolicy`] and emitting bounded diagnostics.
     pub async fn stop_all(&self) -> Result<()> {
-        self.stop_supervisor().await;
-        let order = self.start_order().await?;
-        for name in order.into_iter().rev() {
+        self.stop_all_with_policy(ShutdownPolicy::default())
+            .await
+            .map(|_| ())
+    }
+
+    /// Stop all registered services in reverse dependency order with explicit timeouts
+    /// and a structured [`ShutdownReport`] for diagnostics and testing.
+    pub async fn stop_all_with_policy(&self, policy: ShutdownPolicy) -> Result<ShutdownReport> {
+        let shutdown_started = Instant::now();
+        self.signal_shutdown();
+        let active_connections_before = self.active_long_lived_connections();
+        let supervisor_timed_out = self
+            .stop_supervisor_bounded(policy.supervisor_timeout)
+            .await;
+        let stop_order: Vec<String> = self.start_order().await?.into_iter().rev().collect();
+        let total_services = stop_order.len();
+        let non_db_budget = policy.total_budget.saturating_sub(policy.database_timeout);
+
+        info!(
+            service_count = total_services,
+            stop_order = ?stop_order,
+            active_long_lived_connections = active_connections_before,
+            total_budget_ms = policy.total_budget.as_millis() as u64,
+            per_service_timeout_ms = policy.per_service_timeout.as_millis() as u64,
+            database_timeout_ms = policy.database_timeout.as_millis() as u64,
+            "Graceful shutdown started: stopping {} service(s) in reverse dependency order",
+            total_services
+        );
+
+        let mut reports = Vec::with_capacity(total_services);
+        for (idx, name) in stop_order.into_iter().enumerate() {
             let svc = {
                 let g = self.services.read().await;
                 g.get(&name).cloned()
             };
-            if let Some(s) = svc {
-                if let Err(e) = s.stop().await {
-                    warn!(service = %name, error = %e, "Service '{}' stop failed", name);
-                } else {
-                    info!(service = %name, "Service '{}' stopped", name);
-                }
-                self.started.write().await.remove(&name);
-            }
+            let Some(s) = svc else {
+                continue;
+            };
+            let service_timeout = if name == "database" {
+                policy.database_timeout
+            } else {
+                let remaining = non_db_budget.saturating_sub(shutdown_started.elapsed());
+                let floor = policy.per_service_timeout.min(Duration::from_millis(500));
+                remaining.max(floor).min(policy.per_service_timeout)
+            };
+            info!(
+                service = %name,
+                step = idx + 1,
+                total = total_services,
+                timeout_ms = service_timeout.as_millis() as u64,
+                "Stopping service '{}' ({}/{})",
+                name,
+                idx + 1,
+                total_services
+            );
+            let report = stop_service_bounded(
+                &name,
+                s.as_ref(),
+                service_timeout,
+                policy.slow_service_warn_after,
+            )
+            .await;
+            self.started.write().await.remove(&name);
+            reports.push(report);
         }
-        Ok(())
+
+        let total_elapsed = shutdown_started.elapsed();
+        let report = ShutdownReport {
+            total_elapsed,
+            supervisor_timed_out,
+            services: reports,
+        };
+        let timed_out = report.timed_out_services();
+        let failed_count = report
+            .services
+            .iter()
+            .filter(|entry| matches!(entry.outcome, ServiceStopOutcome::Failed(_)))
+            .count();
+        let stopped_count = report
+            .services
+            .iter()
+            .filter(|entry| entry.outcome == ServiceStopOutcome::Stopped)
+            .count();
+        let active_connections_after = self.active_long_lived_connections();
+        if report.all_stopped_cleanly() {
+            info!(
+                total_elapsed_ms = total_elapsed.as_millis() as u64,
+                stopped_count,
+                active_long_lived_connections_remaining = active_connections_after,
+                "Graceful shutdown completed cleanly in {}ms ({} service(s) stopped)",
+                total_elapsed.as_millis(),
+                stopped_count
+            );
+        } else {
+            warn!(
+                total_elapsed_ms = total_elapsed.as_millis() as u64,
+                stopped_count,
+                failed_count,
+                timed_out_count = timed_out.len(),
+                timed_out_services = ?timed_out,
+                supervisor_timed_out,
+                active_long_lived_connections_remaining = active_connections_after,
+                "Graceful shutdown finished with warnings in {}ms (stopped={}, failed={}, timed_out={:?})",
+                total_elapsed.as_millis(),
+                stopped_count,
+                failed_count,
+                timed_out
+            );
+        }
+        Ok(report)
     }
 
     /// Restart a single service by name. Returns an error if the service is not
@@ -1262,6 +1524,96 @@ impl ServicesManager {
     }
 }
 
+async fn stop_service_bounded(
+    name: &str,
+    service: &dyn Service,
+    timeout: Duration,
+    slow_warn_after: Duration,
+) -> ServiceStopReport {
+    let started = Instant::now();
+    let stop_fut = service.stop();
+    tokio::pin!(stop_fut);
+
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+
+    let warn_enabled = !slow_warn_after.is_zero() && slow_warn_after < timeout;
+    let slow_warn = tokio::time::sleep(if warn_enabled {
+        slow_warn_after
+    } else {
+        timeout
+    });
+    tokio::pin!(slow_warn);
+    let mut warned_slow = false;
+
+    let outcome = loop {
+        tokio::select! {
+            result = &mut stop_fut => {
+                let elapsed = started.elapsed();
+                match result {
+                    Ok(()) => {
+                        info!(
+                            service = %name,
+                            elapsed_ms = elapsed.as_millis() as u64,
+                            "Service '{}' stopped in {}ms",
+                            name,
+                            elapsed.as_millis()
+                        );
+                        break ServiceStopOutcome::Stopped;
+                    }
+                    Err(error) => {
+                        warn!(
+                            service = %name,
+                            elapsed_ms = elapsed.as_millis() as u64,
+                            error = %error,
+                            "Service '{}' stop failed after {}ms: {}",
+                            name,
+                            elapsed.as_millis(),
+                            error
+                        );
+                        break ServiceStopOutcome::Failed(error.to_string());
+                    }
+                }
+            }
+            _ = &mut slow_warn, if warn_enabled && !warned_slow => {
+                warned_slow = true;
+                let elapsed = started.elapsed();
+                warn!(
+                    service = %name,
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    timeout_ms = timeout.as_millis() as u64,
+                    "Service '{}' is still stopping after {}ms (timeout {}ms)",
+                    name,
+                    elapsed.as_millis(),
+                    timeout.as_millis()
+                );
+            }
+            _ = &mut deadline => {
+                let elapsed = started.elapsed();
+                warn!(
+                    service = %name,
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    timeout_ms = timeout.as_millis() as u64,
+                    "Service '{}' stop timed out after {}ms; continuing shutdown so remaining services and database can close cleanly",
+                    name,
+                    elapsed.as_millis()
+                );
+                break ServiceStopOutcome::TimedOut;
+            }
+        }
+    };
+
+    ServiceStopReport {
+        name: name.to_string(),
+        elapsed: started.elapsed(),
+        outcome,
+    }
+}
+
+fn service_start_sort_key(name: &str) -> (bool, bool, &str) {
+    (name == "http", name != "database", name)
+}
+
 fn health_requires_restart(health: &ServiceHealth) -> bool {
     health.message.as_deref().is_some_and(|message| {
         message.contains("exited unexpectedly") || message.contains("exhausting restarts")
@@ -1284,5 +1636,114 @@ mod supervisor_tests {
             "ffmpeg is unavailable"
         )));
         assert!(!health_requires_restart(&ServiceHealth::healthy()));
+    }
+
+    struct StubService {
+        name: &'static str,
+        deps: Vec<&'static str>,
+        hang_on_stop: bool,
+        stopped_log: Arc<parking_lot::Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl Service for StubService {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn dependencies(&self) -> Vec<String> {
+            self.deps.iter().map(|dep| (*dep).to_string()).collect()
+        }
+
+        async fn start(&self) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stop(&self) -> Result<()> {
+            if self.hang_on_stop {
+                std::future::pending::<()>().await;
+            }
+            self.stopped_log.lock().push(self.name.to_string());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_all_with_policy_stops_http_first_and_database_last() {
+        let stopped_log = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let manager = ServicesManager::new();
+        for (name, deps) in [
+            ("database", vec![]),
+            ("graphql", vec!["database"]),
+            ("library_scan", vec!["database", "graphql"]),
+            ("http", vec!["graphql"]),
+        ] {
+            manager
+                .register(Arc::new(StubService {
+                    name,
+                    deps,
+                    hang_on_stop: false,
+                    stopped_log: Arc::clone(&stopped_log),
+                }))
+                .await;
+        }
+        manager.start_all().await.unwrap();
+
+        let report = manager
+            .stop_all_with_policy(ShutdownPolicy::default())
+            .await
+            .unwrap();
+        assert!(report.all_stopped_cleanly());
+        let order: Vec<&str> = report.services.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(order.first(), Some(&"http"));
+        assert_eq!(order.last(), Some(&"database"));
+        assert_eq!(
+            stopped_log.lock().as_slice(),
+            &["http", "library_scan", "graphql", "database"]
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_all_with_policy_bounds_hung_service_and_still_stops_database() {
+        let stopped_log = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let manager = ServicesManager::new();
+        manager
+            .register(Arc::new(StubService {
+                name: "database",
+                deps: vec![],
+                hang_on_stop: false,
+                stopped_log: Arc::clone(&stopped_log),
+            }))
+            .await;
+        manager
+            .register(Arc::new(StubService {
+                name: "hung_worker",
+                deps: vec!["database"],
+                hang_on_stop: true,
+                stopped_log: Arc::clone(&stopped_log),
+            }))
+            .await;
+        manager.start_all().await.unwrap();
+
+        let started = Instant::now();
+        let report = manager
+            .stop_all_with_policy(ShutdownPolicy {
+                total_budget: Duration::from_secs(2),
+                per_service_timeout: Duration::from_millis(120),
+                database_timeout: Duration::from_millis(500),
+                supervisor_timeout: Duration::from_millis(120),
+                slow_service_warn_after: Duration::from_millis(40),
+            })
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(report.timed_out_services(), vec!["hung_worker"]);
+        assert_eq!(stopped_log.lock().as_slice(), &["database"]);
+        let db = report
+            .services
+            .iter()
+            .find(|s| s.name == "database")
+            .unwrap();
+        assert_eq!(db.outcome, ServiceStopOutcome::Stopped);
     }
 }

@@ -366,6 +366,9 @@ async fn graphql_ws_handler(
     if !cookie_request_origin_allowed(&headers, &state.config.cors_origins, request_is_secure) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if state.services.http_shutdown_token().is_cancelled() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let auth = state.services.get_auth().await;
     let auth_user = match (extract_token(&headers), auth.as_ref()) {
         (Some(token), Some(auth)) => auth.authenticate_access_token(&token).await.ok(),
@@ -374,9 +377,15 @@ async fn graphql_ws_handler(
     let auth_for_init = auth.clone();
     let client_info = request_client_info(&headers, peer.ip(), &state.config.trusted_proxies);
     let client_info_for_init = client_info.clone();
+    let services_for_ws = state.services.clone();
 
     ws.protocols(["graphql-transport-ws", "graphql-ws"])
-        .on_upgrade(move |socket| {
+        .on_upgrade(move |socket| async move {
+            let shutdown = services_for_ws.http_shutdown_token();
+            if shutdown.is_cancelled() {
+                return;
+            }
+            let _conn_guard = services_for_ws.track_long_lived_connection();
             let mut ws =
                 async_graphql_axum::GraphQLWebSocket::new(socket, state.schema.clone(), protocol);
             if let Some(user) = auth_user {
@@ -390,35 +399,46 @@ async fn graphql_ws_handler(
                 data.insert(user);
                 ws = ws.with_data(data);
             }
-            ws.on_connection_init(move |params| {
-                let auth = auth_for_init.clone();
-                let client_info = client_info_for_init.clone();
-                async move {
-                    if let Some(token) = params
-                        .get("Authorization")
-                        .or_else(|| params.get("authorization"))
-                        .and_then(|v| v.as_str())
-                    {
-                        let token = token.strip_prefix("Bearer ").unwrap_or(token);
-                        if let Some(auth) = auth
-                            && let Ok(user) = auth.authenticate_access_token(token).await
+            let serve = ws
+                .on_connection_init(move |params| {
+                    let auth = auth_for_init.clone();
+                    let client_info = client_info_for_init.clone();
+                    async move {
+                        if let Some(token) = params
+                            .get("Authorization")
+                            .or_else(|| params.get("authorization"))
+                            .and_then(|v| v.as_str())
                         {
-                            let mut data = async_graphql::Data::default();
-                            data.insert(client_info);
-                            let authority =
-                                super::session_authority::SessionAuthority(user.clone());
-                            data.insert(authority.subject());
-                            data.insert(authority);
-                            let user = AuthUser::from(user);
-                            data.insert(user.user_id.clone());
-                            data.insert(user);
-                            return Ok(data);
+                            let token = token.strip_prefix("Bearer ").unwrap_or(token);
+                            if let Some(auth) = auth
+                                && let Ok(user) = auth.authenticate_access_token(token).await
+                            {
+                                let mut data = async_graphql::Data::default();
+                                data.insert(client_info);
+                                let authority =
+                                    super::session_authority::SessionAuthority(user.clone());
+                                data.insert(authority.subject());
+                                data.insert(authority);
+                                let user = AuthUser::from(user);
+                                data.insert(user.user_id.clone());
+                                data.insert(user);
+                                return Ok(data);
+                            }
                         }
+                        Ok(async_graphql::Data::default())
                     }
-                    Ok(async_graphql::Data::default())
+                })
+                .serve();
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    tracing::debug!(
+                        service = "graphql",
+                        peer = %peer,
+                        "Closing GraphQL WebSocket connection due to server shutdown"
+                    );
                 }
-            })
-            .serve()
+                _ = serve => {}
+            }
         })
         .into_response()
 }

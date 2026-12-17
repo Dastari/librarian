@@ -103,14 +103,35 @@ struct AutoDownloadRuntime {
 
 impl AutoDownloadRuntime {
     async fn shutdown(self) {
+        const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
         self.cancel_token.cancel();
-        let _ = self.main_handle.await;
-        let _ = self.retry_handle.await;
-        let _ = self.rss_handle.await;
-        let _ = self.health_handle.await;
-        let _ = self.recommend_handle.await;
-        let _ = self.capacity_handle.await;
-        let _ = self.usenet_handle.await;
+        let workers = [
+            ("scheduler", self.main_handle),
+            ("retry_sweep", self.retry_handle),
+            ("rss", self.rss_handle),
+            ("source_health", self.health_handle),
+            ("recommend", self.recommend_handle),
+            ("storage_capacity", self.capacity_handle),
+            ("usenet", self.usenet_handle),
+        ];
+        let join_futs = workers.into_iter().map(|(worker_name, handle)| async move {
+            let abort_handle = handle.abort_handle();
+            if tokio::time::timeout(WORKER_STOP_TIMEOUT, handle)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+                warn!(
+                    service = "auto_download",
+                    worker = worker_name,
+                    timeout_secs = WORKER_STOP_TIMEOUT.as_secs(),
+                    "Auto-download worker '{}' did not exit within {}s; aborted",
+                    worker_name,
+                    WORKER_STOP_TIMEOUT.as_secs()
+                );
+            }
+        });
+        futures::future::join_all(join_futs).await;
     }
 }
 
@@ -546,7 +567,11 @@ async fn scheduler_loop(
     let mut last_sweep: Option<DateTime<Utc>> = None;
     let mut last_air_time: Option<DateTime<Utc>> = None;
     loop {
-        let Some(settings) = load_settings(&manager).await else {
+        let settings = tokio::select! {
+            _ = cancel.cancelled() => break,
+            settings = load_settings(&manager) => settings,
+        };
+        let Some(settings) = settings else {
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = tokio::time::sleep(rhythm.tick) => continue,
@@ -562,11 +587,17 @@ async fn scheduler_loop(
             Some(PassKind::Sweep) => {
                 last_sweep = Some(now);
                 last_air_time = Some(now);
-                run_hunt(&manager, "sweep", Trigger::Sweep, false, now, &cancel).await;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = run_hunt(&manager, "sweep", Trigger::Sweep, false, now, &cancel) => {}
+                }
             }
             Some(PassKind::AirTime) => {
                 last_air_time = Some(now);
-                run_hunt(&manager, "airTime", Trigger::AirTime, true, now, &cancel).await;
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = run_hunt(&manager, "airTime", Trigger::AirTime, true, now, &cancel) => {}
+                }
             }
             None => tracing::debug!("Auto-download: nothing due on this tick"),
         }
@@ -625,7 +656,11 @@ async fn health_loop(manager: Arc<ServicesManager>, cancel: CancellationToken, r
         _ = tokio::time::sleep(rhythm.startup_delay * 2) => {}
     }
     loop {
-        match source_health::run_due_checks(&manager).await {
+        let outcome = tokio::select! {
+            _ = cancel.cancelled() => break,
+            outcome = source_health::run_due_checks(&manager) => outcome,
+        };
+        match outcome {
             Ok(summary) if summary.tested + summary.from_use > 0 => info!(
                 tested = summary.tested,
                 from_use = summary.from_use,
@@ -653,7 +688,11 @@ async fn recommend_loop(manager: Arc<ServicesManager>, cancel: CancellationToken
         _ = tokio::time::sleep(rhythm.startup_delay * 3) => {}
     }
     loop {
-        if let Err(error) = recommend::work(&manager).await {
+        let outcome = tokio::select! {
+            _ = cancel.cancelled() => break,
+            outcome = recommend::work(&manager) => outcome,
+        };
+        if let Err(error) = outcome {
             warn!(error = %crate::services::redact::redact_text(&format!("{error:#}")), "Recommendations: the worker failed");
         }
         tokio::select! {
@@ -671,8 +710,16 @@ async fn rss_loop(manager: Arc<ServicesManager>, cancel: CancellationToken, rhyt
     loop {
         // Feeds are sources: their catalogue fills whether or not automatic downloading is on.
         // Only grabbing from them waits for the switch.
-        if let Some(settings) = load_settings(&manager).await {
-            match rss_poll::poll_due_feeds(&manager, settings.enabled).await {
+        let settings = tokio::select! {
+            _ = cancel.cancelled() => break,
+            settings = load_settings(&manager) => settings,
+        };
+        if let Some(settings) = settings {
+            let outcome = tokio::select! {
+                _ = cancel.cancelled() => break,
+                outcome = rss_poll::poll_due_feeds(&manager, settings.enabled) => outcome,
+            };
+            match outcome {
                 Ok(summary) if summary.feeds_polled > 0 => {
                     info!(
                         feeds = summary.feeds_polled,
@@ -1416,13 +1463,17 @@ async fn retry_sweep_loop(
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = tokio::time::sleep(Duration::from_secs(sweep_interval_minutes.max(1) * 60)) => {
-                if let Err(e) = run_retry_sweep_at(
-                    &manager,
-                    retry_after_minutes,
-                    retry_window_days,
-                    clock.now(),
-                    Some(&cancel),
-                ).await {
+                let outcome = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    outcome = run_retry_sweep_at(
+                        &manager,
+                        retry_after_minutes,
+                        retry_window_days,
+                        clock.now(),
+                        Some(&cancel),
+                    ) => outcome,
+                };
+                if let Err(e) = outcome {
                     warn!(error = %e, "Auto-download: retry sweep failed");
                 }
             }

@@ -2310,6 +2310,8 @@ impl Service for CastService {
     }
 
     async fn stop(&self) -> Result<()> {
+        const CAST_STOP_STEP_TIMEOUT: Duration = Duration::from_secs(3);
+        let started = Instant::now();
         for (_, monitor) in self.session_monitors.lock().await.drain() {
             monitor.abort();
         }
@@ -2317,13 +2319,52 @@ impl Service for CastService {
             sweeper.abort();
         }
         let pool = Arc::clone(&self.pool);
-        let _ = tokio::task::spawn_blocking(move || pool.release_all()).await;
+        if tokio::time::timeout(
+            CAST_STOP_STEP_TIMEOUT,
+            tokio::task::spawn_blocking(move || pool.release_all()),
+        )
+        .await
+        .is_err()
+        {
+            warn!(
+                service = "cast",
+                timeout_secs = CAST_STOP_STEP_TIMEOUT.as_secs(),
+                "Cast connection pool release timed out during shutdown; continuing"
+            );
+        }
         if let Some(handle) = self.discovery_task.write().await.take() {
             handle.abort();
         }
-        let _discovery_guard = self.mdns_discovery_lock.lock().await;
-        Self::reset_mdns_daemon(&self.mdns_daemon).await;
-        info!("Cast service stopped");
+        match tokio::time::timeout(CAST_STOP_STEP_TIMEOUT, self.mdns_discovery_lock.lock()).await {
+            Ok(_discovery_guard) => {
+                if tokio::time::timeout(
+                    CAST_STOP_STEP_TIMEOUT,
+                    Self::reset_mdns_daemon(&self.mdns_daemon),
+                )
+                .await
+                .is_err()
+                {
+                    warn!(
+                        service = "cast",
+                        timeout_secs = CAST_STOP_STEP_TIMEOUT.as_secs(),
+                        "Cast mDNS daemon reset timed out during shutdown; continuing"
+                    );
+                }
+            }
+            Err(_) => {
+                warn!(
+                    service = "cast",
+                    timeout_secs = CAST_STOP_STEP_TIMEOUT.as_secs(),
+                    "Timed out acquiring Cast mDNS discovery lock during shutdown; skipping daemon reset"
+                );
+            }
+        }
+        info!(
+            service = "cast",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Cast service stopped in {}ms",
+            started.elapsed().as_millis()
+        );
         Ok(())
     }
 
