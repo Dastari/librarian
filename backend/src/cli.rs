@@ -54,6 +54,48 @@ pub enum MaintenanceCommand {
     RecoverAdmin { account: String },
 }
 
+/// Offline release-signing and verification commands (`librarian update ...`).
+/// These never read server secrets or open the application database.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub enum UpdateCommand {
+    Keygen {
+        key_id: String,
+        private_out: String,
+        public_out: String,
+        not_before: Option<String>,
+        not_after: Option<String>,
+    },
+    SignManifest {
+        repository: String,
+        tag: String,
+        channel: String,
+        artifacts: Vec<(String, String)>,
+        signing_key_files: Vec<String>,
+        manifest_out: String,
+        signature_out: String,
+        sequence: Option<u64>,
+        issued_at: Option<String>,
+        expires_in_days: i64,
+    },
+    VerifyManifest {
+        trust_keys: String,
+        manifest: String,
+        signature: String,
+        repository: String,
+        platform: String,
+        channel: Option<String>,
+        expected_tag: Option<String>,
+        expected_version: Option<String>,
+        expected_manifest_sha256: Option<String>,
+        running_version: Option<String>,
+        require_newer: bool,
+        state_file: Option<String>,
+        record_state: bool,
+        archive: Option<String>,
+        now: Option<String>,
+    },
+}
+
 #[derive(Debug, Default)]
 pub struct CliOptions {
     pub run_mode_override: Option<RunMode>,
@@ -64,6 +106,7 @@ pub struct CliOptions {
     /// the outcome for the instance's health screen (#74).
     pub backup_check: Option<BackupCheckCommand>,
     pub maintenance: Option<MaintenanceCommand>,
+    pub update_command: Option<UpdateCommand>,
 }
 
 impl CliOptions {
@@ -296,6 +339,222 @@ impl CliOptions {
                         },
                         _ => anyhow::bail!(
                             "Unknown credentials operation `{operation}`; expected `plan` or `rotate`"
+                        ),
+                    });
+                    break;
+                }
+                "update" => {
+                    let operation = args.next().context(
+                        "Missing update operation; expected `keygen`, `sign-manifest`, or `verify-manifest`",
+                    )?;
+                    options.update_command = Some(match operation.as_str() {
+                        "keygen" => {
+                            let mut key_id = None;
+                            let mut private_out = None;
+                            let mut public_out = None;
+                            let mut not_before = None;
+                            let mut not_after = None;
+                            while let Some(flag) = args.next() {
+                                let (name, inline) = match flag.split_once('=') {
+                                    Some((name, value)) => {
+                                        (name.to_string(), Some(value.to_string()))
+                                    }
+                                    None => (flag.clone(), None),
+                                };
+                                let value = inline
+                                    .or_else(|| args.next())
+                                    .filter(|v| !v.trim().is_empty())
+                                    .with_context(|| format!("Missing value for {name}"))?;
+                                match name.as_str() {
+                                    "--key-id" => key_id = Some(value),
+                                    "--private-out" => private_out = Some(value),
+                                    "--public-out" => public_out = Some(value),
+                                    "--not-before" => not_before = Some(value),
+                                    "--not-after" => not_after = Some(value),
+                                    _ => anyhow::bail!("Unknown update keygen argument `{flag}`"),
+                                }
+                            }
+                            UpdateCommand::Keygen {
+                                key_id: key_id.context("update keygen requires --key-id")?,
+                                private_out: private_out
+                                    .context("update keygen requires --private-out")?,
+                                public_out: public_out
+                                    .context("update keygen requires --public-out")?,
+                                not_before,
+                                not_after,
+                            }
+                        }
+                        "sign-manifest" => {
+                            let mut repository = None;
+                            let mut tag = None;
+                            let mut channel = None;
+                            let mut artifacts = Vec::new();
+                            let mut signing_key_files = Vec::new();
+                            let mut manifest_out = None;
+                            let mut signature_out = None;
+                            let mut sequence = None;
+                            let mut issued_at = None;
+                            let mut expires_in_days: i64 = 30;
+                            while let Some(flag) = args.next() {
+                                let (name, inline) = match flag.split_once('=') {
+                                    Some((name, value)) => {
+                                        (name.to_string(), Some(value.to_string()))
+                                    }
+                                    None => (flag.clone(), None),
+                                };
+                                let value = inline
+                                    .or_else(|| args.next())
+                                    .filter(|v| !v.trim().is_empty())
+                                    .with_context(|| format!("Missing value for {name}"))?;
+                                match name.as_str() {
+                                    "--repository" => repository = Some(value),
+                                    "--tag" => tag = Some(value),
+                                    "--channel" => channel = Some(value),
+                                    "--artifact" => {
+                                        let (platform, path) = value.split_once('=').context(
+                                            "--artifact must be formatted as <PLATFORM>=<PATH>",
+                                        )?;
+                                        if platform.trim().is_empty() || path.trim().is_empty() {
+                                            anyhow::bail!(
+                                                "--artifact must be formatted as <PLATFORM>=<PATH>"
+                                            );
+                                        }
+                                        artifacts.push((
+                                            platform.trim().to_string(),
+                                            path.trim().to_string(),
+                                        ));
+                                    }
+                                    "--signing-key-file" => signing_key_files.push(value),
+                                    "--manifest-out" => manifest_out = Some(value),
+                                    "--signature-out" => signature_out = Some(value),
+                                    "--sequence" => {
+                                        sequence =
+                                            Some(value.parse::<u64>().context(
+                                                "--sequence must be a positive integer",
+                                            )?);
+                                    }
+                                    "--issued-at" => issued_at = Some(value),
+                                    "--expires-in-days" => {
+                                        expires_in_days = value
+                                            .parse::<i64>()
+                                            .context("--expires-in-days must be an integer")?;
+                                    }
+                                    _ => anyhow::bail!(
+                                        "Unknown update sign-manifest argument `{flag}`"
+                                    ),
+                                }
+                            }
+                            if artifacts.is_empty() {
+                                anyhow::bail!(
+                                    "update sign-manifest requires at least one --artifact <PLATFORM>=<PATH>"
+                                );
+                            }
+                            if signing_key_files.is_empty() {
+                                anyhow::bail!(
+                                    "update sign-manifest requires at least one --signing-key-file"
+                                );
+                            }
+                            UpdateCommand::SignManifest {
+                                repository: repository
+                                    .context("update sign-manifest requires --repository")?,
+                                tag: tag.context("update sign-manifest requires --tag")?,
+                                channel: channel
+                                    .context("update sign-manifest requires --channel")?,
+                                artifacts,
+                                signing_key_files,
+                                manifest_out: manifest_out
+                                    .context("update sign-manifest requires --manifest-out")?,
+                                signature_out: signature_out
+                                    .context("update sign-manifest requires --signature-out")?,
+                                sequence,
+                                issued_at,
+                                expires_in_days,
+                            }
+                        }
+                        "verify-manifest" => {
+                            let mut trust_keys = None;
+                            let mut manifest = None;
+                            let mut signature = None;
+                            let mut repository = None;
+                            let mut platform = None;
+                            let mut channel = None;
+                            let mut expected_tag = None;
+                            let mut expected_version = None;
+                            let mut expected_manifest_sha256 = None;
+                            let mut running_version = None;
+                            let mut require_newer = false;
+                            let mut state_file = None;
+                            let mut record_state = false;
+                            let mut archive = None;
+                            let mut now = None;
+                            while let Some(flag) = args.next() {
+                                match flag.as_str() {
+                                    "--require-newer" => {
+                                        require_newer = true;
+                                        continue;
+                                    }
+                                    "--record-state" => {
+                                        record_state = true;
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                                let (name, inline) = match flag.split_once('=') {
+                                    Some((name, value)) => {
+                                        (name.to_string(), Some(value.to_string()))
+                                    }
+                                    None => (flag.clone(), None),
+                                };
+                                let value = inline
+                                    .or_else(|| args.next())
+                                    .filter(|v| !v.trim().is_empty())
+                                    .with_context(|| format!("Missing value for {name}"))?;
+                                match name.as_str() {
+                                    "--trust-keys" => trust_keys = Some(value),
+                                    "--manifest" => manifest = Some(value),
+                                    "--signature" => signature = Some(value),
+                                    "--repository" => repository = Some(value),
+                                    "--platform" => platform = Some(value),
+                                    "--channel" => channel = Some(value),
+                                    "--expected-tag" => expected_tag = Some(value),
+                                    "--expected-version" => expected_version = Some(value),
+                                    "--expected-manifest-sha256" => {
+                                        expected_manifest_sha256 = Some(value)
+                                    }
+                                    "--running-version" => running_version = Some(value),
+                                    "--state-file" => state_file = Some(value),
+                                    "--archive" => archive = Some(value),
+                                    "--now" => now = Some(value),
+                                    _ => anyhow::bail!(
+                                        "Unknown update verify-manifest argument `{flag}`"
+                                    ),
+                                }
+                            }
+                            UpdateCommand::VerifyManifest {
+                                trust_keys: trust_keys
+                                    .context("update verify-manifest requires --trust-keys")?,
+                                manifest: manifest
+                                    .context("update verify-manifest requires --manifest")?,
+                                signature: signature
+                                    .context("update verify-manifest requires --signature")?,
+                                repository: repository
+                                    .context("update verify-manifest requires --repository")?,
+                                platform: platform
+                                    .context("update verify-manifest requires --platform")?,
+                                channel,
+                                expected_tag,
+                                expected_version,
+                                expected_manifest_sha256,
+                                running_version,
+                                require_newer,
+                                state_file,
+                                record_state,
+                                archive,
+                                now,
+                            }
+                        }
+                        _ => anyhow::bail!(
+                            "Unknown update operation `{operation}`; expected `keygen`, `sign-manifest`, or `verify-manifest`"
                         ),
                     });
                     break;

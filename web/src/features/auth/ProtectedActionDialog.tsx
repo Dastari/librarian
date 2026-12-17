@@ -47,7 +47,11 @@ function VerifyForm({ pending, challenge, onCancel }: { pending: PendingVerifica
     <Form form={form} onError={(failure) => setError(errorMessage(failure, "That code didn't work"))}>
       <p className="text-body-sm text-foreground">{pending.request.body}</p>
       <p className="text-body-sm text-muted">
-        {challenge.recoverable ? "It can be restored from the library's .librarian-trash folder. " : "This can't be undone. "}
+        {pending.request.recoveryNote
+          ? `${pending.request.recoveryNote} `
+          : challenge.recoverable
+            ? "It can be restored from the library's .librarian-trash folder. "
+            : "This can't be undone. "}
         {recovery ? "Enter one of your recovery codes. Each works once." : "Enter the 6-digit code from your authenticator app to confirm."}
       </p>
       {error ? <p role="alert" className="text-body-sm text-danger">{error}</p> : null}

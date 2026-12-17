@@ -1,0 +1,46 @@
+# Least-privilege managed updater for Librarian (issues #116 and #117).
+#
+# Started on demand by librarian-updater.path. Independently reverifies the signed release
+# manifest and archive against root-owned trust keys, runs librarian-backup.service, switches
+# /opt/librarian/current atomically via librarian-release, restarts librarian.service, checks
+# /api/healthz, and rolls back automatically on unhealthy startup.
+#
+# Never makes outbound network calls (loopback /api/healthz only) and never writes to /etc/librarian.
+
+[Unit]
+Description=Librarian least-privilege managed updater
+Documentation=https://github.com/Dastari/librarian/blob/main/docs/signed-updates.md
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/local/sbin/librarian-updater process
+EnvironmentFile=-/etc/librarian/updater.env
+TimeoutStartSec=15min
+UMask=0027
+
+# Network: loopback only (for /api/healthz after restart). Never accesses the internet.
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# Filesystem: read-only everywhere except releases, updater state, and the handoff folder.
+# /etc/librarian (config and credentials) stays strictly read-only and is never modified.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+ReadWritePaths=/opt/librarian /var/lib/librarian/updates /var/lib/librarian-updater

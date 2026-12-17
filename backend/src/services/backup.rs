@@ -1913,6 +1913,7 @@ mod tests {
     struct FailSecondObject {
         local: LocalStorageBackend,
         writes: std::sync::atomic::AtomicUsize,
+        failed_key: std::sync::OnceLock<String>,
     }
 
     #[async_trait]
@@ -1939,6 +1940,7 @@ mod tests {
         ) -> Result<Option<graphql_orm_storage::BlobWriteOutcome>, graphql_orm_storage::StorageError>
         {
             if self.writes.fetch_add(1, Ordering::AcqRel) == 1 {
+                self.failed_key.set(key.to_owned()).unwrap();
                 return Err(graphql_orm_storage::StorageError::UnsupportedOperation {
                     operation: "injected second-object write failure".to_string(),
                 });
@@ -1991,11 +1993,13 @@ mod tests {
         let manifest = read_manifest(&source, &snapshot).await;
         let mut target = test_restore_service(schema_only_database().await, &temp_dir);
         let root = temp_dir.path().join("restored-storage");
+        let store = Arc::new(FailSecondObject {
+            local: local_storage_backend(&root),
+            writes: std::sync::atomic::AtomicUsize::new(0),
+            failed_key: std::sync::OnceLock::new(),
+        });
         target.offline_restore = Some(Arc::new(OfflineRestoreTarget {
-            store: Arc::new(FailSecondObject {
-                local: local_storage_backend(&root),
-                writes: std::sync::atomic::AtomicUsize::new(0),
-            }),
+            store: store.clone(),
             root: root.clone(),
             attempted: AtomicBool::new(false),
         }));
@@ -2010,8 +2014,17 @@ mod tests {
             "{error:#}"
         );
         assert!(error.to_string().contains("may be partially restored"));
-        assert!(root.join(&manifest.objects[0].storage_key).exists());
-        assert!(!root.join(&manifest.objects[1].storage_key).exists());
+        // Streaming restore can visit the objects in a different order from the manifest.
+        let failed = store.failed_key.get().expect("second write failed");
+        assert_eq!(store.writes.load(Ordering::Acquire), 2);
+        assert_eq!(manifest.objects.len(), 2);
+        assert!(manifest.objects.iter().any(|o| &o.storage_key == failed));
+        for object in &manifest.objects {
+            assert_eq!(
+                root.join(&object.storage_key).is_file(),
+                &object.storage_key != failed
+            );
+        }
         assert_eq!(
             StorageObject::query(target.db.pool())
                 .fetch_all()

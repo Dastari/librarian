@@ -419,7 +419,6 @@ impl LibraryScanService {
                 job.media_file_id,
                 job.path
             );
-            self.release_analysis(&job.media_file_id).await;
             if let Some(scan_run_id) = job.scan_run_id.as_deref() {
                 let _ = self.record_analysis_outcome(scan_run_id, false).await;
                 let _ = self
@@ -439,6 +438,7 @@ impl LibraryScanService {
                     .record_analysis_retry_outcome(issue_id, Some(&error))
                     .await;
             }
+            self.release_analysis(&job.media_file_id).await;
             return;
         }
 
@@ -539,7 +539,6 @@ impl LibraryScanService {
                 if let Some(previews) = crate::services::video_preview::video_previews() {
                     previews.queue_after_analysis(&job.media_file_id).await;
                 }
-                self.release_analysis(&job.media_file_id).await;
                 if let Some(scan_run_id) = job.scan_run_id.as_deref()
                     && let Err(error) = self.record_analysis_outcome(scan_run_id, true).await
                 {
@@ -555,6 +554,7 @@ impl LibraryScanService {
                     &format!("Analysis succeeded on attempt {}.", job.attempt),
                 )
                 .await;
+                self.release_analysis(&job.media_file_id).await;
             }
             Decision::Retry { attempt, delay } => {
                 let code = match failure {
@@ -581,7 +581,6 @@ impl LibraryScanService {
             }
             Decision::Fail => {
                 let Err(error) = &result else { return };
-                self.release_analysis(&job.media_file_id).await;
                 let (code, message, remediation) = match failure {
                     Some(FailureKind::Transient(code)) => transient_issue_text(code),
                     _ => classify_analysis_error(error),
@@ -624,6 +623,7 @@ impl LibraryScanService {
                     ),
                 )
                 .await;
+                self.release_analysis(&job.media_file_id).await;
             }
         }
     }
@@ -638,14 +638,15 @@ impl LibraryScanService {
         )
     }
 
+    // Scan settlement observes this removal. Persist counts and issues before releasing the file.
     async fn release_analysis(&self, media_file_id: &str) {
         self.analysis_retries.done(media_file_id);
         self.queued_analysis.lock().await.remove(media_file_id);
     }
 
     async fn finish_stale_analysis(&self, job: &AnalyzeJob, why: &str) {
-        self.release_analysis(&job.media_file_id).await;
         self.resolve_retry_scheduled(&job.media_file_id, why).await;
+        self.release_analysis(&job.media_file_id).await;
     }
 
     /// Put a job back on the queue, keeping the file in the queued set. A closed queue (shutdown)
@@ -667,8 +668,6 @@ impl LibraryScanService {
         cancel: &CancellationToken,
     ) {
         let next_at = Utc::now() + chrono::Duration::from_std(delay).unwrap_or_default();
-        self.analysis_retries
-            .wait(&job.media_file_id, attempt, next_at);
         if let Some(scan_run_id) = job.scan_run_id.as_deref() {
             let mut details = serde_json::json!({
                 "reason": code,
@@ -685,6 +684,8 @@ impl LibraryScanService {
                 debug!(media_file_id = %job.media_file_id, error = %error, "Could not record a scheduled analysis retry");
             }
         }
+        self.analysis_retries
+            .wait(&job.media_file_id, attempt, next_at);
         let this = self.clone();
         let cancel = cancel.clone();
         tokio::spawn(async move {
@@ -771,11 +772,14 @@ impl LibraryScanService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    #[cfg(unix)]
     const EMPTY_PROBE: &str = r#"{"streams":[],"format":{"format_name":"matroska"}}"#;
 
     /// A stand-in for ffprobe: a shell script that ignores its arguments.
+    #[cfg(unix)]
     fn fake_ffprobe(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -787,6 +791,7 @@ mod tests {
         anyhow::Error::new(error).context("while analysing")
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_hung_probe_is_killed_at_its_deadline_and_reaped() {
         let temp = tempfile::tempdir().unwrap();
@@ -820,6 +825,7 @@ mod tests {
         assert_eq!(slots.available_permits(), 1, "the slot was given back");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_saturated_pool_queues_probes_and_reports_the_wait_apart_from_the_probe() {
         let temp = tempfile::tempdir().unwrap();
@@ -868,6 +874,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_invalid_file_and_a_storage_error_are_told_apart() {
         let temp = tempfile::tempdir().unwrap();
@@ -990,18 +997,13 @@ mod tests {
 
     /// A share that is slow on the first attempt and healthy on the second: the first outcome
     /// is a retry, not a failure, and the second is persisted.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_slow_share_is_retried_and_succeeds() {
         let temp = tempfile::tempdir().unwrap();
-        let marker = temp.path().join("warmed");
-        let program = fake_ffprobe(
-            temp.path(),
-            "warming-share",
-            &format!(
-                "if [ -f {m} ]; then echo '{EMPTY_PROBE}'; else touch {m}; exec sleep 30; fi",
-                m = marker.display()
-            ),
-        );
+        // The timed-out process may be killed before its shell executes a single command.
+        // Drive recovery from the test instead of depending on a marker from that process.
+        let program = fake_ffprobe(temp.path(), "slow-share", "exec sleep 30");
         let slots = Semaphore::new(1);
         let deadline = Duration::from_millis(300);
 
@@ -1022,8 +1024,19 @@ mod tests {
             }
         );
 
-        let (second, _) = run_ffprobe(program.as_os_str(), "/m/x.mkv", deadline, &slots).await;
-        assert!(second.is_ok());
+        let recovered = fake_ffprobe(
+            temp.path(),
+            "recovered-share",
+            &format!("echo '{EMPTY_PROBE}'"),
+        );
+        let (second, _) = run_ffprobe(
+            recovered.as_os_str(),
+            "/m/x.mkv",
+            Duration::from_secs(5),
+            &slots,
+        )
+        .await;
+        second.expect("the recovered share should respond");
         assert_eq!(decide(None, 2), Decision::Persist);
     }
 

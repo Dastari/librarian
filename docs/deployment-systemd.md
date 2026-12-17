@@ -7,11 +7,15 @@ of any development session. Everything referred to here is in `deploy/`:
 | --- | --- | --- |
 | `deploy/systemd/librarian.service` | `/etc/systemd/system/` | the hardened service unit |
 | `deploy/systemd/librarian-backup.service` | `/etc/systemd/system/` | offline `librarian backup create`, same sandbox |
+| `deploy/systemd/librarian-updater.service` | `/etc/systemd/system/` | least-privilege managed updater (oneshot, loopback-only) |
+| `deploy/systemd/librarian-updater.path` | `/etc/systemd/system/` | activates `librarian-updater.service` on admin-approved handoff |
 | `deploy/systemd/librarian.env.example` | `/etc/librarian/librarian.env` | settings and the JWT secret |
+| `deploy/systemd/librarian-updater.env.example` | `/etc/librarian/updater.env` | optional root-owned updater overrides |
 | `deploy/systemd/librarian.service.d.examples/*.conf` | `/etc/systemd/system/librarian.service.d/` | per-host grants: media paths, NAS mounts, GPU |
 | `deploy/sysusers.d/librarian.conf` | `/etc/sysusers.d/` | the `librarian` system user |
-| `deploy/tmpfiles.d/librarian.conf` | `/etc/tmpfiles.d/` | root-owned config and release directories |
+| `deploy/tmpfiles.d/librarian.conf` | `/etc/tmpfiles.d/` | root-owned config, trust store, updater state, and release directories |
 | `deploy/scripts/librarian-release` | `/usr/local/sbin/` | install, upgrade, roll back, run maintenance commands |
+| `deploy/scripts/librarian-updater` | `/usr/local/sbin/` | privileged handoff verifier and managed update orchestrator |
 | `deploy/scripts/librarian-smoke` | `/usr/local/sbin/` | read-only health, transcode and NAS checks |
 
 The Docker image (`Dockerfile`, `docker-compose.dist.yml`) is a separate route and is not covered here.
@@ -28,11 +32,16 @@ The Docker image (`Dockerfile`, `docker-compose.dist.yml`) is a separate route a
   protected; system calls are limited to `@system-service`; sockets to IPv4, IPv6, Unix and netlink.
 - **Secrets.** `/etc/librarian/librarian.env` and `/etc/librarian/credentials/` are `root:root`
   and read by systemd, never by the service user directly. The source credential key reaches the
-  process through `LoadCredential` (a private, per-service copy) and
-  `LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE`.
-- **Binary.** `/opt/librarian/releases/<version>/librarian` is root-owned, so the server cannot
-  modify itself. Settings › Updates says it can't write beside its binary; upgrades go through
-  `librarian-release` instead, with a backup first and an automatic switch back on failure.
+  process through `LoadCredential`. Some hosts report mode 0440 for ACL-backed credentials.
+  Each unit and offline command copies the key into its own 0700 runtime directory under
+  `/run` with mode 0400. `LIBRARIAN_SOURCE_CREDENTIAL_KEY_FILE` points there. Systemd removes
+  the directory when the unit stops.
+- **Binary and managed updates.** `/opt/librarian/releases/<version>/librarian` and
+  `/opt/librarian/trust/update-signing-keys.json` are root-owned, so `librarian.service` can never
+  modify its own executable or trust keys. In-app updates from Settings › Updates require pinned
+  Ed25519 trust keys, explicit administrator approval with recent 2FA, and handoff to the separate
+  `librarian-updater.service` unit (see [`signed-updates.md`](signed-updates.md)). Manual CLI
+  upgrades continue to use `librarian-release`.
 
 ### Behaviour
 
@@ -122,7 +131,7 @@ librarian-release upgrade X.Y.Z
    nothing is switched;
 2. points `current` at the new release (`previous` at the old one) with an atomic rename;
 3. starts the service and waits up to `LIBRARIAN_HEALTH_TIMEOUT` seconds (default 120) for the unit
-   to be active and `/healthz` to report healthy;
+   to be active and `/api/healthz` to report healthy;
 4. if it does not become healthy, switches back to the old release, restarts it and exits non-zero.
 
 Additive schema changes apply automatically on the first start. A non-additive change stops the new
@@ -172,7 +181,7 @@ sudo -u librarian librarian-smoke --nas /mnt/nas/media --require-mount --nas-wri
 
 | check | passes when |
 | --- | --- |
-| health | `/healthz` reports `healthy` and `/readyz` reports `ready` |
+| health | `/api/healthz` reports `healthy` and `/api/readyz` reports `ready` |
 | unit | enabled at boot, active, not running as root, `Restart=` on-failure or always; prints the restart count |
 | transcode | `ffmpeg` encodes two seconds of generated video and audio to H.264/AAC HLS and `ffprobe` reads it back |
 | nas | each path is a directory on its own mount (`--require-mount`), can be listed, and (with `--nas-write-probe`) a file can be created and removed |

@@ -276,7 +276,7 @@ export function ScansPanel({ libraryId, section, scanRunId, onScanRunChange, onS
             />
           )}
       </div>
-      <Dialog isOpen={Boolean(detail)} onOpenChange={(open) => !open && close()} title={history ? "Scan" : "Scan issue"} size="md">
+      <Dialog isOpen={Boolean(detail)} onOpenChange={(open) => !open && close()} title={history ? "Scan" : "Scan issue"} size={selectedIssue ? "lg" : "md"}>
         {detail}
       </Dialog>
     </div>

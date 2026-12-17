@@ -11,15 +11,31 @@ import { Switch } from "glass-ux/switch";
 import { toast } from "glass-ux/toast";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
-import { Button, ConfirmDialog } from "@/components/ui";
+import { Button } from "@/components/ui";
 import { LoadedDataTable } from "@/components/ui/LoadedDataTable";
-import { CheckForServerUpdateDocument, ServerUpdateStatusDocument, UpgradeServerDocument } from "@/graphql/generated/graphql";
+import { requestVerification, VerificationCancelled } from "@/features/auth/protectedAction";
+import {
+  CancelServerUpgradeDocument,
+  CheckForServerUpdateDocument,
+  RollbackServerDocument,
+  ServerUpdateStatusDocument,
+  UpgradeServerDocument,
+} from "@/graphql/generated/graphql";
 import { useSession } from "@/lib/auth/useSession";
 import { glyph } from "@/lib/entities/kinds";
 import { formatBytes, parseTimestamp } from "@/lib/format";
 import { errorMessage } from "@/lib/graphql/errors";
 
-import { buildKindLabel, outcomeLabel, stageLabel, summary, upgradeRunning, type UpgradeOutcome } from "./serverUpdate";
+import {
+  buildKindLabel,
+  managedModeLabel,
+  outcomeLabel,
+  shortDigest,
+  stageLabel,
+  summary,
+  upgradeRunning,
+  type UpgradeOutcome,
+} from "./serverUpdate";
 import { SettingsLoadError } from "./SettingsLoadError";
 import { SettingsPage, SettingsSection } from "./SettingsSection";
 import { useAppSettings } from "./useAppSettings";
@@ -30,8 +46,14 @@ const HistoryGlyph = glyph(IconHistory, "history");
 const column = createDataTableColumns<UpgradeOutcome>();
 const columns = column.columns([
   column.accessor((row) => `${row.fromVersion} → ${row.toVersion}`, {
-    id: "versions", header: "Upgrade", width: 16, priority: 1, cardRole: "title",
-    cell: ({ row }) => <IdentityCell icon={<HistoryGlyph />} title={`${row.original.fromVersion} → ${row.original.toVersion}`} subtitle={row.original.detail ?? undefined} />,
+    id: "versions", header: "Change", width: 16, priority: 1, cardRole: "title",
+    cell: ({ row }) => (
+      <IdentityCell
+        icon={<HistoryGlyph />}
+        title={`${row.original.operation === "rollback" ? "Rollback: " : ""}${row.original.fromVersion} → ${row.original.toVersion}`}
+        subtitle={row.original.detail ?? undefined}
+      />
+    ),
   }),
   column.accessor("outcome", {
     header: "Outcome", width: 8, priority: 2,
@@ -56,34 +78,41 @@ function When({ value }: { value: string | null | undefined }) {
   return date ? <RelativeTime value={date} /> : <>Never</>;
 }
 
-/** Settings › Updates: what runs here, the newest release on the channel, and the upgrade (design.md Q151–Q152). */
+/**
+ * Settings › Updates: running version, signing trust state, newest verified release on the
+ * channel, and admin+2FA-approved managed systemd upgrade and rollback (issues #116 and #117).
+ */
 export function UpdatesSettings() {
   const { user } = useSession();
   const [polling, setPolling] = useState(false);
-  const { data, previousData, loading, error, refetch } = useQuery(ServerUpdateStatusDocument, { pollInterval: polling ? 2000 : 0, notifyOnNetworkStatusChange: false });
+  const { data, previousData, loading, error, refetch } = useQuery(ServerUpdateStatusDocument, {
+    pollInterval: polling ? 2000 : 0,
+    notifyOnNetworkStatusChange: false,
+  });
   const status = (data ?? previousData)?.serverUpdateStatus;
   const settings = useAppSettings("updates");
   const [check, { loading: checking }] = useMutation(CheckForServerUpdateDocument);
-  const [upgrade] = useMutation(UpgradeServerDocument);
-  const [confirming, setConfirming] = useState(false);
-  // The version an upgrade started from, so the page can say when the restart has finished.
-  const upgradingFrom = useRef<string | null>(null);
+  const [upgrade, { loading: upgrading }] = useMutation(UpgradeServerDocument);
+  const [rollback, { loading: rollingBack }] = useMutation(RollbackServerDocument);
+  const [cancelUpgrade, { loading: cancelling }] = useMutation(CancelServerUpgradeDocument);
+  // The version an upgrade or rollback started from, so the page reports when the restart completes.
+  const changingFrom = useRef<string | null>(null);
 
   const running = upgradeRunning(status);
-  const restarting = status?.progress?.stage === "restarting";
+  const restarting = status?.progress?.stage === "restarting" || status?.progress?.stage === "backing_up" || status?.progress?.stage === "rolling_back";
   useEffect(() => {
-    setPolling(running || upgradingFrom.current !== null);
+    setPolling(running || changingFrom.current !== null);
   }, [running]);
   useEffect(() => {
-    // Progress lives in the server's memory, so a status without it after an upgrade started is
-    // a server that has restarted: into the new version, or back into this one.
-    const from = upgradingFrom.current;
-    if (!from || !data?.serverUpdateStatus || data.serverUpdateStatus.progress) return;
+    const from = changingFrom.current;
+    if (!from || !data?.serverUpdateStatus) return;
     const now = data.serverUpdateStatus;
-    upgradingFrom.current = null;
+    if (upgradeRunning(now)) return;
+    changingFrom.current = null;
     setPolling(false);
     if (now.currentVersion !== from) toast.success(`Librarian ${now.currentVersion} is running`);
-    else toast.danger(now.history[0]?.detail ?? `The upgrade did not take; ${from} is still running`);
+    else if (now.progress?.stage === "cancelled") toast.info(now.progress.message);
+    else toast.danger(now.progress?.message ?? now.history[0]?.detail ?? `The change did not take; ${from} is still running`);
   }, [data]);
 
   const save = async (entries: Record<string, string | boolean>) => {
@@ -108,26 +137,101 @@ export function UpdatesSettings() {
 
   const latest = status?.latest;
   const startUpgrade = async () => {
-    if (!latest || !status) return;
-    const result = (await upgrade({ variables: { version: latest.version } })).data?.upgradeServer;
-    if (!result?.success) throw new Error(result?.error ?? "The upgrade did not start");
-    upgradingFrom.current = status.currentVersion;
-    setPolling(true);
-    setConfirming(false);
-    toast.info(`Upgrading to ${latest.version}`);
-    await refetch();
+    if (!latest || !status || !latest.verified || !latest.manifestSha256) return;
+    try {
+      const digestPreview = shortDigest(latest.artifactSha256 ?? latest.manifestSha256);
+      const verification = await requestVerification({
+        action: "UPGRADE_SERVER",
+        targetIds: [`${latest.version}@${latest.manifestSha256}`],
+        title: `Approve upgrade to Librarian ${latest.version}?`,
+        body: `This stages ${latest.assetName ?? `Librarian ${latest.version}`} (signed by ${latest.signingKeyId ?? "pinned key"}${digestPreview ? `, sha256 ${digestPreview}…` : ""}) for the managed systemd updater. The updater independently reverifies the signature and archive, takes an offline backup, switches releases, restarts the service, and health-checks it.`,
+        recoveryNote: `Configuration and credentials are preserved. If ${latest.version} fails health checks, ${status.currentVersion} is restored automatically.`,
+        confirmLabel: `Upgrade to ${latest.version}`,
+      });
+      const result = (await upgrade({
+        variables: {
+          version: latest.version,
+          manifestSha256: latest.manifestSha256,
+          verification,
+        },
+      })).data?.upgradeServer;
+      if (!result?.success) throw new Error(result?.error ?? "The upgrade did not start");
+      changingFrom.current = status.currentVersion;
+      setPolling(true);
+      toast.info(`Approved managed upgrade to ${latest.version}`);
+      await refetch();
+    } catch (failure) {
+      if (failure instanceof VerificationCancelled) return;
+      toast.danger(errorMessage(failure, "Could not start the upgrade"));
+    }
   };
 
-  // While the server restarts the query fails; that is expected, not an error to show.
-  const reconnecting = Boolean(error) && upgradingFrom.current !== null;
+  const startRollback = async () => {
+    if (!status?.previousVersion) return;
+    const target = status.previousVersion;
+    try {
+      const verification = await requestVerification({
+        action: "ROLLBACK_SERVER",
+        targetIds: [target],
+        title: `Roll back to Librarian ${target}?`,
+        body: `The managed systemd updater will stop Librarian ${status.currentVersion}, switch back to the installed previous release ${target}, restart the service, and verify /api/healthz.`,
+        recoveryNote: "Configuration and credentials are kept as they are. If a newer release changed the database schema, restore the pre-upgrade backup using the rollback runbook.",
+        confirmLabel: `Roll back to ${target}`,
+      });
+      const result = (await rollback({
+        variables: { targetVersion: target, verification },
+      })).data?.rollbackServer;
+      if (!result?.success) throw new Error(result?.error ?? "The rollback did not start");
+      changingFrom.current = status.currentVersion;
+      setPolling(true);
+      toast.info(`Approved managed rollback to ${target}`);
+      await refetch();
+    } catch (failure) {
+      if (failure instanceof VerificationCancelled) return;
+      toast.danger(errorMessage(failure, "Could not start the rollback"));
+    }
+  };
+
+  const cancelNow = async () => {
+    try {
+      const result = (await cancelUpgrade()).data?.cancelServerUpgrade;
+      if (!result?.success) throw new Error(result?.error ?? "Could not cancel the update");
+      toast.info("Cancellation requested");
+      await refetch();
+    } catch (failure) {
+      toast.danger(errorMessage(failure, "Could not cancel the update"));
+    }
+  };
+
+  // While the managed updater restarts the service the query fails; that is expected.
+  const reconnecting = Boolean(error) && changingFrom.current !== null;
 
   return (
     <SettingsPage>
       <SettingsLoadError error={reconnecting ? undefined : error} retry={() => refetch().catch(() => {})} hasRows={Boolean(status)} />
-      <SettingsSection title="This server" width="readable">
+      <SettingsSection
+        title="This server"
+        width="readable"
+        actions={status?.canRollback && status.previousVersion ? (
+          <Button size="sm" variant="secondary" isPending={rollingBack} isDisabled={running} onPress={() => void startRollback()}>
+            Roll back to {status.previousVersion}
+          </Button>
+        ) : undefined}
+      >
         <Fact label="Version" value={status ? status.currentVersion : loading ? "…" : "Unknown"} mono />
         <Fact label="Build" value={status ? buildKindLabel(status.buildKind) : "…"} description={status ? status.platform : undefined} />
+        <Fact label="Installer" value={status ? managedModeLabel(status.managedMode) : "…"} description={status?.previousVersion ? `Previous installed release available for rollback: ${status.previousVersion}` : undefined} />
+        <Fact
+          label="Signing trust"
+          value={status ? (status.trustConfigured ? <Badge size="sm" tone="success">Pinned ({status.trustKeyIds.join(", ")})</Badge> : <Badge size="sm" tone="danger">Not configured</Badge>) : "…"}
+          description={status?.trustConfigured ? "Verified out of band against root-owned Ed25519 keys." : undefined}
+        />
         <Fact label="Releases from" value={status ? <ExternalLink href={`https://github.com/${status.repository}/releases`}>{status.repository}</ExternalLink> : "…"} />
+        {status && !status.trustConfigured ? (
+          <Notice tone="danger" title="Update verification is failing closed">
+            {status.trustError ?? "No pinned update signing public keys are provisioned."} Provision a root-owned trust store outside the download channel (see docs/signed-updates.md).
+          </Notice>
+        ) : null}
       </SettingsSection>
 
       <SettingsSection
@@ -152,7 +256,7 @@ export function UpdatesSettings() {
         />
         <SettingRow
           label="Check automatically"
-          description="Ask GitHub every 6 hours and tell admins once about each new version."
+          description="Check GitHub every 6 hours and notify admins about verified releases. Installs always require explicit admin approval and 2FA."
           control={<Switch aria-label="Check automatically" checked={status?.autoCheck ?? true} disabled={!status} onCheckedChange={(checked) => void save({ "updates.auto_check": checked })} />}
         />
         <Fact
@@ -165,26 +269,51 @@ export function UpdatesSettings() {
 
       {status ? (
         <SettingsSection
-          title={latest ? `Latest on ${status.channel === "dev" ? "Dev" : "Stable"}` : "Latest release"}
+          title={latest ? `Latest verified on ${status.channel === "dev" ? "Dev" : "Stable"}` : "Latest release"}
           width="readable"
-          actions={status.canSelfUpgrade && latest ? (
-            <Button size="sm" variant="primary" onPress={() => setConfirming(true)}><UpgradeIcon /> Upgrade to {latest.version}</Button>
+          actions={status.canSelfUpgrade && latest?.verified ? (
+            <Button size="sm" variant="primary" isPending={upgrading} onPress={() => void startUpgrade()}><UpgradeIcon /> Upgrade to {latest.version}</Button>
           ) : undefined}
         >
+          {status.progress ? (
+            <Notice
+              tone={status.progress.failed ? "danger" : status.progress.stage === "rolled_back" ? "warning" : "info"}
+              title={`${stageLabel(status.progress.stage)} ${status.progress.targetVersion}`}
+            >
+              <div className="flex flex-col gap-2">
+                <p>
+                  {status.progress.message}
+                  {restarting || reconnecting ? " Waiting for the server to come back…" : null}
+                </p>
+                {status.progress.recoveryHint ? (
+                  <p className="text-body-sm text-muted">{status.progress.recoveryHint}</p>
+                ) : null}
+                {status.canCancel ? (
+                  <div>
+                    <Button size="sm" variant="secondary" isPending={cancelling} onPress={() => void cancelNow()}>
+                      Cancel update
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            </Notice>
+          ) : null}
+
           {latest ? <>
             <Fact
               label={latest.name && latest.name !== latest.tag ? `${latest.version} · ${latest.name}` : latest.version}
               value={<ExternalLink href={latest.url}>Release page</ExternalLink>}
-              description={[latest.publishedAt ? `Published ${parseTimestamp(latest.publishedAt)?.toLocaleDateString() ?? ""}` : null, latest.prerelease ? "pre-release" : null, latest.assetName ? `${latest.assetName}${latest.assetSize ? `, ${formatBytes(latest.assetSize)}` : ""}` : null, latest.hasChecksums ? "SHA256SUMS published" : "no SHA256SUMS"].filter(Boolean).join(" · ")}
+              description={[
+                latest.publishedAt ? `Published ${parseTimestamp(latest.publishedAt)?.toLocaleDateString() ?? ""}` : null,
+                latest.prerelease ? "pre-release" : null,
+                latest.assetName ? `${latest.assetName}${latest.assetSize ? `, ${formatBytes(latest.assetSize)}` : ""}` : null,
+                latest.verified ? `Signed (${latest.signingKeyId ?? "pinned key"})` : "unverified",
+                shortDigest(latest.artifactSha256) ? `sha256 ${shortDigest(latest.artifactSha256)}…` : null,
+                latest.manifestExpiresAt ? `valid until ${parseTimestamp(latest.manifestExpiresAt)?.toLocaleDateString() ?? latest.manifestExpiresAt}` : null,
+              ].filter(Boolean).join(" · ")}
             />
-            {status.progress ? (
-              <Notice tone={status.progress.failed ? "danger" : "info"} title={`${stageLabel(status.progress.stage)} ${status.progress.targetVersion}`}>
-                {status.progress.message}
-                {restarting || reconnecting ? " Waiting for the server to come back…" : null}
-              </Notice>
-            ) : null}
             {status.updateAvailable && !status.canSelfUpgrade && status.selfUpgradeBlockedReason && !running ? (
-              <Notice tone="warning" title="This server can't upgrade itself">
+              <Notice tone="warning" title="In-app updates are unavailable on this install">
                 {status.selfUpgradeBlockedReason}{status.selfUpgradeInstructions ? ` ${status.selfUpgradeInstructions}` : null}
               </Notice>
             ) : null}
@@ -195,7 +324,13 @@ export function UpdatesSettings() {
               </div>
             ) : null}
           </> : (
-            <p className="text-label-sm text-muted">{status.lastCheckedAt ? "GitHub lists no release on this channel." : "Press Check now to ask GitHub."}</p>
+            <p className="text-label-sm text-muted">
+              {!status.trustConfigured
+                ? "Releases are hidden until pinned signing keys are provisioned."
+                : status.lastCheckedAt
+                  ? "No verified release is available on this channel."
+                  : "Press Check now to verify the latest signed release from GitHub."}
+            </p>
           )}
         </SettingsSection>
       ) : null}
@@ -207,31 +342,20 @@ export function UpdatesSettings() {
       ) : null}
 
       {status && status.history.length > 0 ? (
-        <SettingsSection title="Upgrades" description="Each upgrade takes and verifies a full backup first. The binary it replaced stays beside the new one as .previous.">
+        <SettingsSection title="Update history" description="Each managed upgrade takes an offline backup before switching releases and keeps the previous release installed for rollback.">
           <LoadedDataTable<UpgradeOutcome>
             height="auto"
             queryKey={user?.id}
             id={`librarian.${user?.id ?? "session"}.settings.upgrades`}
-            label="Upgrades"
+            label="Update history"
             columns={columns}
             rows={status.history}
-            getRowId={(row) => `${row.at}-${row.toVersion}-${row.outcome}`}
+            getRowId={(row) => `${row.requestId ?? row.at}-${row.toVersion}-${row.outcome}`}
             getRowLabel={(row) => `${row.fromVersion} to ${row.toVersion}`}
-            noun={{ one: "upgrade", other: "upgrades" }}
-            emptyMessage="No upgrades yet."
+            noun={{ one: "update", other: "updates" }}
+            emptyMessage="No updates yet."
           />
         </SettingsSection>
-      ) : null}
-
-      {latest && status ? (
-        <ConfirmDialog
-          isOpen={confirming}
-          onOpenChange={setConfirming}
-          title={`Upgrade to Librarian ${latest.version}?`}
-          description={`Librarian downloads ${latest.assetName ?? "the release"} from GitHub, checks it against SHA256SUMS, takes and verifies a full backup, swaps the binary and restarts. Playback and downloads stop for the restart. If ${latest.version} doesn't start, ${status.currentVersion} is put back by itself.`}
-          confirmLabel={`Upgrade to ${latest.version}`}
-          onConfirm={startUpgrade}
-        />
       ) : null}
     </SettingsPage>
   );

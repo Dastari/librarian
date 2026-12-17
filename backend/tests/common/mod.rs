@@ -57,9 +57,7 @@ pub fn init_tracing() {
     });
 }
 
-/// Reserve a loopback port by binding and immediately releasing it. Racy in
-/// principle, unique enough in practice, and the only way to learn the port
-/// before handing it to `Config` (which the CORS/origin checks read).
+/// Find a currently unused loopback port for tests of unreachable endpoints.
 pub fn free_port() -> u16 {
     reserve_port("127.0.0.1:0")
 }
@@ -187,8 +185,8 @@ impl TestApp {
     ) -> Self {
         init_tracing();
         // Check assignment, not just bindability: ip_nonlocal_bind can otherwise
-        // allow a foreign address. Keep the LAN listener reserved through startup.
-        let lan_listener = if let Some(ip) = options.bind_ip {
+        // allow a foreign address.
+        if let Some(ip) = options.bind_ip {
             assert!(
                 ip.is_private(),
                 "Test bind_ip must be an RFC1918 IPv4 address"
@@ -201,14 +199,7 @@ impl TestApp {
                     .any(|(_, address)| *address == IpAddr::V4(ip)),
                 "Test bind_ip {ip} is not assigned to this host"
             );
-            Some(
-                tokio::net::TcpListener::bind((ip, 0))
-                    .await
-                    .expect("bind assigned LAN test address on an ephemeral port"),
-            )
-        } else {
-            None
-        };
+        }
         let root = temp.path().to_path_buf();
         for sub in [
             "data",
@@ -223,10 +214,13 @@ impl TestApp {
         }
 
         let bind_ip = options.bind_ip.unwrap_or(Ipv4Addr::LOCALHOST);
-        let port = lan_listener
-            .as_ref()
-            .map(|listener| listener.local_addr().expect("LAN listener addr").port())
-            .unwrap_or_else(free_port);
+        // Keep the socket bound while services start so the torrent listener
+        // and other tests cannot claim the port used for the HTTP origin.
+        let listener = tokio::net::TcpListener::bind((bind_ip, 0))
+            .await
+            .expect("bind test http listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let port = addr.port();
         let origin = format!("http://{bind_ip}:{port}");
         let mut cors_origins = vec![origin.clone()];
         cors_origins.extend(options.extra_cors_origins.iter().cloned());
@@ -395,14 +389,6 @@ impl TestApp {
             services: services.clone(),
         };
         let app = build_app(state).await;
-        let listener = match lan_listener {
-            Some(listener) => listener,
-            None => tokio::net::TcpListener::bind(("127.0.0.1", port))
-                .await
-                .expect("bind test http listener"),
-        };
-        let addr = listener.local_addr().expect("listener addr");
-
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let server = tokio::spawn(async move {
             let _ = axum::serve(

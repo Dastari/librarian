@@ -246,8 +246,13 @@ fn hls_dirs(temp: &Path) -> usize {
     std::fs::read_dir(temp.join("cache/hls")).map_or(0, |entries| entries.count())
 }
 
+// Child counts cover the entire test binary. Keep independent fixtures apart
+// while each test drives concurrent requests against its own service.
+static MEDIA_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn mixed_hls_and_dlna_share_single_concurrency_and_queue_budget() {
+    let _guard = MEDIA_TEST.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let ffmpeg = sleeping_ffmpeg(temp.path());
     let input = temp.path().join("media.mkv");
@@ -406,6 +411,7 @@ async fn mixed_hls_and_dlna_share_single_concurrency_and_queue_budget() {
 
 #[tokio::test]
 async fn queued_waiter_cancellation_and_disconnect_free_budget_across_traffic_classes() {
+    let _guard = MEDIA_TEST.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let ffmpeg = sleeping_ffmpeg(temp.path());
     let input = temp.path().join("clip.mkv");
@@ -542,6 +548,7 @@ async fn queued_waiter_cancellation_and_disconnect_free_budget_across_traffic_cl
 
 #[tokio::test]
 async fn waiting_dlna_preempts_quiet_hls_and_hls_recovers_after_dlna_disconnect() {
+    let _guard = MEDIA_TEST.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let ffmpeg = sleeping_ffmpeg(temp.path());
     let input = temp.path().join("quiet.mkv");
@@ -614,6 +621,7 @@ async fn waiting_dlna_preempts_quiet_hls_and_hls_recovers_after_dlna_disconnect(
 
 #[tokio::test]
 async fn shutdown_aborts_queued_waiters_kills_stalled_streams_and_recovers_on_restart() {
+    let _guard = MEDIA_TEST.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let ffmpeg = sleeping_ffmpeg(temp.path());
     let input = temp.path().join("shutdown.mkv");
@@ -797,6 +805,7 @@ async fn shutdown_aborts_queued_waiters_kills_stalled_streams_and_recovers_on_re
 #[tokio::test]
 async fn simultaneous_mixed_real_ffmpeg_traffic_enforces_aggregate_limit_and_preserves_cast_limit_hw_fallback()
  {
+    let _guard = MEDIA_TEST.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let source = synthetic_h264_ac3(temp.path(), "mixed.mkv", 10);
     let (ffmpeg, log) = slow_failing_hw_ffmpeg(temp.path());
@@ -1072,6 +1081,7 @@ async fn gql_create(
 
 #[tokio::test]
 async fn http_mixed_hls_dlna_busy_health_and_disconnect_recovery() {
+    let _guard = MEDIA_TEST.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let ffmpeg = streaming_sleep_ffmpeg(temp.path());
     let movie = temp.path().join("film.mkv");

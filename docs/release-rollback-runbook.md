@@ -41,8 +41,8 @@ Before running `librarian-release upgrade <new-version>`:
 | Symptom | Root cause / scenario | Procedure |
 | --- | --- | --- |
 | `librarian-release upgrade` exits with `"the backup failed; nothing was switched"` | Pre-upgrade `librarian-backup.service` failed before symlinks changed | **Case A** — Restart existing release; fix backup failure before retrying |
-| `librarian-release upgrade` exits with `"rolled back to <old>, which is healthy"` | New release failed `/healthz` within `LIBRARIAN_HEALTH_TIMEOUT`; symlinks already reverted automatically | **Case B** — Confirm health & inspect failed release journal |
-| Upgrade succeeded, `/healthz` is up, no schema change occurred, but functional regression appears | Post-upgrade regression on compatible schema | **Case C** — Binary rollback (`librarian-release rollback`) |
+| `librarian-release upgrade` exits with `"rolled back to <old>, which is healthy"` | New release failed `/api/healthz` within `LIBRARIAN_HEALTH_TIMEOUT`; symlinks already reverted automatically | **Case B** — Confirm health & inspect failed release journal |
+| Upgrade succeeded, `/api/healthz` is up, no schema change occurred, but functional regression appears | Post-upgrade regression on compatible schema | **Case C** — Binary rollback (`librarian-release rollback`) |
 | `librarian-release upgrade` or `rollback` reports old release is unhealthy after schema changed (additive or non-additive) | Database schema moved forward; old binary refuses the newer schema | **Case D** — Binary rollback + offline backup restore + `#100` `backup check` |
 | `librarian backup restore` fails mid-run, reports missing/corrupt payloads, or `backup check` prints `NOT READY` | Interrupted restore, corrupt snapshot, or missing/rotated credential key | **Case E** — Clean staging / key recovery |
 | Explicit `librarian schema apply --plan-hash <HASH> --backup-snapshot <ID>` failed | Non-additive migration aborted mid-apply | **Case F** — Do not restart new binary; recover with old binary + pre-upgrade snapshot |
@@ -65,7 +65,7 @@ sudo -u librarian librarian-smoke
 
 `librarian-release upgrade` already stopped the failed release, pointed `current` back at
 `<old-version>`, ran `systemctl reset-failed librarian.service`, started `<old-version>`, and
-confirmed `/healthz`.
+confirmed `/api/healthz`.
 
 ```bash
 librarian-release list                         # current -> <old-version>, previous -> <bad-version>
@@ -83,7 +83,7 @@ librarian-release rollback
 sudo -u librarian librarian-smoke --nas <isolated-or-configured-nas-path> --require-mount
 ```
 
-Confirm `/opt/librarian/current` points to the prior version and `/healthz` reports the expected
+Confirm `/opt/librarian/current` points to the prior version and `/api/healthz` reports the expected
 version string.
 
 ## Case D: Rollback with offline backup restore (schema changed)
@@ -185,8 +185,8 @@ Per `docs/schema-migrations.md`:
 Every rollback drill or production rollback must verify and record:
 
 - [ ] `librarian-release list` shows the expected `<old-version> (current)`.
-- [ ] `sudo -u librarian librarian-smoke` passes (health `/healthz` version matches `<old-version>`,
-      `/readyz` ready, unit enabled/active/non-root/`Restart=on-failure`, HLS transcode check, NAS
+- [ ] `sudo -u librarian librarian-smoke` passes (health `/api/healthz` version matches `<old-version>`,
+      `/api/readyz` ready, unit enabled/active/non-root/`Restart=on-failure`, HLS transcode check, NAS
       mounts readable).
 - [ ] Admin sign-in succeeds and Settings › Health (`#102`, once integrated) reflects the expected
       service state and restore verification status.

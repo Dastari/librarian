@@ -296,8 +296,13 @@ fn busy(result: anyhow::Result<impl std::fmt::Debug>) -> TranscodeBusy {
 
 /// Encoders never exceed the slots; a full queue refuses at once; a waiter that gives up or
 /// times out leaves no trace; a seek keeps its own slot and does not queue behind others.
+// Child counts cover the entire test binary. Keep independent fixtures apart
+// while each test drives concurrent requests against its own service.
+static MEDIA_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_sessions_share_bounded_slots_with_a_fair_queue() {
+    let _guard = MEDIA_TEST.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let source = h264_with_ac3(temp.path(), "film.mkv", 60);
     let (ffmpeg, _log) = slow_ffmpeg(temp.path(), "*NEVER*");
@@ -391,6 +396,7 @@ async fn concurrent_sessions_share_bounded_slots_with_a_fair_queue() {
 /// anything of are stopped; a resume after either starts a new run where it is asked for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quiet_encoders_are_preempted_and_idle_ones_stopped_then_resume() {
+    let _guard = MEDIA_TEST.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let source = h264_with_ac3(temp.path(), "film.mkv", 60);
     let (ffmpeg, log) = slow_ffmpeg(temp.path(), "*NEVER*");
@@ -439,6 +445,7 @@ async fn quiet_encoders_are_preempted_and_idle_ones_stopped_then_resume() {
 /// and when the runs end every slot is free and shutdown leaves nothing behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hardware_retries_and_fallbacks_under_load_release_every_slot() {
+    let _guard = MEDIA_TEST.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let source = h264_with_ac3(temp.path(), "film.mkv", 12);
     let broken = temp.path().join("badcopy.mkv");
@@ -563,6 +570,7 @@ fn fill(dir: &Path, segments: impl IntoIterator<Item = u32>, bytes: usize) {
 /// already on disk is still served.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_cache_stays_in_bounds_and_refuses_new_runs_when_full() {
+    let _guard = MEDIA_TEST.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let ffmpeg = idle_ffmpeg(temp.path());
     let source = temp.path().join("film.mkv");
@@ -661,6 +669,7 @@ async fn the_cache_stays_in_bounds_and_refuses_new_runs_when_full() {
 /// requests scan only what is new.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn segment_scans_do_not_stall_other_sessions() {
+    let _guard = MEDIA_TEST.lock().await;
     const SEGMENTS: u32 = 40_000;
     let temp = tempfile::tempdir().unwrap();
     let registry = Arc::new(SessionRegistry::new());
@@ -774,6 +783,7 @@ async fn segment_scans_do_not_stall_other_sessions() {
 /// how long packaging takes to get there; this measures it against the segment route's 15 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn seek_and_resume_beyond_packaged_segments_under_load() {
+    let _guard = MEDIA_TEST.lock().await;
     let temp = tempfile::tempdir().unwrap();
     let source = h264_with_ac3(temp.path(), "film.mkv", 60);
     let (ffmpeg, _log) = slow_ffmpeg(temp.path(), "*NEVER*");
