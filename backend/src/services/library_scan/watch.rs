@@ -382,7 +382,11 @@ impl LibraryScanService {
     pub(super) async fn run_watch_supervisor(self: Arc<Self>, cancel: CancellationToken) {
         let mut running: HashMap<String, RunningWatch> = HashMap::new();
         loop {
-            match self.load_watch_rows().await {
+            let rows_result = tokio::select! {
+                _ = cancel.cancelled() => break,
+                res = self.load_watch_rows() => res,
+            };
+            match rows_result {
                 Ok(rows) => {
                     let wanted: HashMap<&str, &LibraryWatchRow> = rows
                         .iter()
@@ -438,10 +442,25 @@ impl LibraryScanService {
                 _ = nudge().notified() => {}
             }
         }
-        for (_, watch) in running.drain() {
+        let stopping: Vec<(String, RunningWatch)> = running.drain().collect();
+        for (_, watch) in &stopping {
             watch.cancel.cancel();
-            let _ = watch.handle.await;
         }
+        let join_futs = stopping.into_iter().map(|(library_id, watch)| async move {
+            let abort_handle = watch.handle.abort_handle();
+            if tokio::time::timeout(Duration::from_secs(3), watch.handle)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+                warn!(
+                    service = "library_scan",
+                    library_id = %library_id,
+                    "Library folder watch task did not stop before timeout; aborted"
+                );
+            }
+        });
+        futures::future::join_all(join_futs).await;
     }
 
     async fn load_watch_rows(&self) -> Result<Vec<LibraryWatchRow>> {
@@ -546,7 +565,11 @@ impl LibraryScanService {
         // retried, rather than flickering between the two.
         shown.show(&self, WatchStatus::Starting, None).await;
         loop {
-            let mut watch = match library_storage().watch(&root).await {
+            let watch_outcome = tokio::select! {
+                _ = cancel.cancelled() => return,
+                res = library_storage().watch(&root) => res,
+            };
+            let mut watch = match watch_outcome {
                 Ok(watch) => watch,
                 Err(error) => {
                     let unavailable = matches!(

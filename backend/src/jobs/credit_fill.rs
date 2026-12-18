@@ -118,7 +118,10 @@ impl Service for CreditFillService {
                     _ = tokio::time::sleep(config.interval) => {}
                     _ = credit_fill_requested() => {
                         // Let the add that woke us finish its own writes first.
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        tokio::select! {
+                            _ = token.cancelled() => break,
+                            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        }
                     }
                 }
             }

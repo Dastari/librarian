@@ -269,6 +269,8 @@ impl Service for LoggingService {
     }
 
     async fn stop(&self) -> Result<()> {
+        const LOGGING_STOP_TIMEOUT: Duration = Duration::from_secs(3);
+        let started = Instant::now();
         if let Some(ref state) = self.db_layer_state {
             let _ = state.lock().map(|mut g| *g = None);
         }
@@ -277,19 +279,46 @@ impl Service for LoggingService {
         let _ = self.shutdown_tx.write().take();
         *self.layer.write() = None;
 
-        if let Some(h) = handle {
-            let _ = h.await;
-        }
-
         let retention_handle = self.retention_handle.write().take();
         let _ = self.retention_shutdown_tx.write().take();
-        if let Some(h) = retention_handle {
-            let _ = h.await;
-        }
+
+        let join_writer = async {
+            if let Some(h) = handle {
+                let abort_handle = h.abort_handle();
+                if tokio::time::timeout(LOGGING_STOP_TIMEOUT, h).await.is_err() {
+                    abort_handle.abort();
+                    tracing::warn!(
+                        service = "logging",
+                        worker = "database_writer",
+                        timeout_secs = LOGGING_STOP_TIMEOUT.as_secs(),
+                        "Logging database writer task did not exit within {}s; aborted",
+                        LOGGING_STOP_TIMEOUT.as_secs()
+                    );
+                }
+            }
+        };
+        let join_retention = async {
+            if let Some(h) = retention_handle {
+                let abort_handle = h.abort_handle();
+                if tokio::time::timeout(LOGGING_STOP_TIMEOUT, h).await.is_err() {
+                    abort_handle.abort();
+                    tracing::warn!(
+                        service = "logging",
+                        worker = "log_retention",
+                        timeout_secs = LOGGING_STOP_TIMEOUT.as_secs(),
+                        "Logging retention task did not exit within {}s; aborted",
+                        LOGGING_STOP_TIMEOUT.as_secs()
+                    );
+                }
+            }
+        };
+        tokio::join!(join_writer, join_retention);
 
         tracing::info!(
             service = "logging",
-            "Logging service stopped: tracing layer detached, writer task and retention sweep shut down"
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Logging service stopped in {}ms: tracing layer detached, writer task and retention sweep shut down",
+            started.elapsed().as_millis()
         );
         Ok(())
     }
@@ -342,7 +371,11 @@ async fn database_writer_task(
             Some(log) = rx.recv() => {
                 batch.push(log);
                 if batch.len() >= batch_size {
-                    if let Err(e) = insert_app_logs_batch(&pool, &batch).await {
+                    let flush_res = tokio::select! {
+                        _ = &mut shutdown_rx => break,
+                        res = insert_app_logs_batch(&pool, &batch) => res,
+                    };
+                    if let Err(e) = flush_res {
                         let fd_diag = open_fd_diagnostics().unwrap_or_else(|| "fd_diag=unavailable".to_string());
                         tracing::error!(
                             error = %e,
@@ -360,7 +393,11 @@ async fn database_writer_task(
             }
             _ = interval.tick() => {
                 if !batch.is_empty() {
-                    if let Err(e) = insert_app_logs_batch(&pool, &batch).await {
+                    let flush_res = tokio::select! {
+                        _ = &mut shutdown_rx => break,
+                        res = insert_app_logs_batch(&pool, &batch) => res,
+                    };
+                    if let Err(e) = flush_res {
                         let fd_diag = open_fd_diagnostics().unwrap_or_else(|| "fd_diag=unavailable".to_string());
                         tracing::error!(
                             error = %e,
@@ -427,7 +464,11 @@ async fn log_retention_task(
     interval.tick().await;
 
     loop {
-        if let Err(e) = run_log_retention_sweep(&services, retention_days).await {
+        let sweep_res = tokio::select! {
+            _ = &mut shutdown_rx => break,
+            res = run_log_retention_sweep(&services, retention_days) => res,
+        };
+        if let Err(e) = sweep_res {
             tracing::error!(
                 error = %e,
                 retention_days,

@@ -482,10 +482,14 @@ impl LibraryScanService {
         }
         let this = self.clone();
         let hash = info_hash.to_string();
+        let shutdown = self.manager.shutdown_token();
         tokio::spawn(async move {
             // A file finishing waits for others to settle, unless something more pressing arrives.
             let started = std::time::Instant::now();
             while started.elapsed() < trigger.pause() {
+                if shutdown.is_cancelled() {
+                    return;
+                }
                 let pressing = this
                     .identify_pending
                     .lock()
@@ -495,19 +499,32 @@ impl LibraryScanService {
                 if pressing {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
             }
-            let Ok(_slot) = this.identify_slots.clone().acquire_owned().await else {
-                return;
+            let _slot = tokio::select! {
+                _ = shutdown.cancelled() => return,
+                slot = this.identify_slots.clone().acquire_owned() => match slot {
+                    Ok(slot) => slot,
+                    Err(_) => return,
+                },
             };
             // One run per download: a request made during a run waits for it to end.
             loop {
+                if shutdown.is_cancelled() {
+                    return;
+                }
                 let mut active = this.identify_active.lock().await;
                 if active.insert(hash.clone()) {
                     break;
                 }
                 drop(active);
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
             }
             let trigger = this
                 .identify_pending
@@ -515,7 +532,13 @@ impl LibraryScanService {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(&hash)
                 .unwrap_or(trigger);
-            let outcome = this.identify_download(&hash, trigger).await;
+            let outcome = tokio::select! {
+                _ = shutdown.cancelled() => {
+                    this.identify_active.lock().await.remove(&hash);
+                    return;
+                }
+                outcome = this.identify_download(&hash, trigger) => outcome,
+            };
             this.identify_active.lock().await.remove(&hash);
             if let Err(error) = outcome {
                 warn!(info_hash = %hash, error = %error, "Could not identify a download");
@@ -534,27 +557,39 @@ impl LibraryScanService {
         };
         let this = self.clone();
         let owner = owner.to_string();
+        let shutdown = self.manager.shutdown_token();
         tokio::spawn(async move {
-            let items = match this.database().await {
-                Ok(database) => IdentifiedItem::query(database.pool().pool())
-                    .filter(IdentifiedItemWhereInput {
-                        user_id: Some(StringFilter {
-                            eq: Some(owner.clone()),
-                            ..Default::default()
-                        }),
-                        kind: Some(StringFilter {
-                            eq: Some(kind.to_string()),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    })
-                    .fetch_all()
-                    .await
-                    .unwrap_or_default(),
-                Err(_) => return,
+            if shutdown.is_cancelled() {
+                return;
+            }
+            let items = tokio::select! {
+                _ = shutdown.cancelled() => return,
+                items = async {
+                    match this.database().await {
+                        Ok(database) => IdentifiedItem::query(database.pool().pool())
+                            .filter(IdentifiedItemWhereInput {
+                                user_id: Some(StringFilter {
+                                    eq: Some(owner.clone()),
+                                    ..Default::default()
+                                }),
+                                kind: Some(StringFilter {
+                                    eq: Some(kind.to_string()),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            })
+                            .fetch_all()
+                            .await
+                            .unwrap_or_default(),
+                        Err(_) => Vec::new(),
+                    }
+                } => items,
             };
             let hashes: BTreeSet<String> = items.into_iter().map(|item| item.info_hash).collect();
             for hash in hashes {
+                if shutdown.is_cancelled() {
+                    return;
+                }
                 this.request_identification(&hash, IdentifyTrigger::LibraryChanged);
             }
         });

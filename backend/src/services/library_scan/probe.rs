@@ -409,6 +409,10 @@ impl LibraryScanService {
         worker_idx: usize,
         cancel: &CancellationToken,
     ) {
+        if cancel.is_cancelled() {
+            self.release_analysis(&job.media_file_id).await;
+            return;
+        }
         if !*self.ffprobe_available.read().await {
             warn!(
                 worker = worker_idx,
@@ -507,7 +511,13 @@ impl LibraryScanService {
         };
         let storage = match &result {
             Err(error) if needs_storage_check(error) => {
-                Some(storage_health(&job.path, STORAGE_CHECK_TIMEOUT).await)
+                tokio::select! {
+                    _ = cancel.cancelled() => {
+                        self.release_analysis(&job.media_file_id).await;
+                        return;
+                    }
+                    health = storage_health(&job.path, STORAGE_CHECK_TIMEOUT) => Some(health),
+                }
             }
             _ => None,
         };

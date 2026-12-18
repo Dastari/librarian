@@ -103,8 +103,9 @@ pub use library_scan::{
 };
 pub use logging::{LogEvent, LoggingService, LoggingServiceConfig};
 pub use manager::{
-    HealthStatus, IntoServiceRegistration, Service, ServiceHealth, ServicesManager,
-    ServicesManagerBuilder,
+    HealthStatus, IntoServiceRegistration, LongLivedConnectionGuard, Service, ServiceHealth,
+    ServiceStopOutcome, ServiceStopReport, ServicesManager, ServicesManagerBuilder, ShutdownPolicy,
+    ShutdownReport,
 };
 pub use ollama::{OllamaClient, OllamaParsedHint, OllamaParserSettings};
 pub use sources::service::{SourcesService, SourcesServiceConfig};

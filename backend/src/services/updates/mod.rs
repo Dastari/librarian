@@ -460,6 +460,7 @@ pub struct Updater {
     check_lock: tokio::sync::Mutex<()>,
     active: Mutex<Option<ActiveOperation>>,
     next_check_at: Mutex<Option<DateTime<Utc>>>,
+    cancel: CancellationToken,
 }
 
 static UPDATER: OnceLock<Arc<Updater>> = OnceLock::new();
@@ -468,9 +469,17 @@ pub fn updater() -> Option<Arc<Updater>> {
     UPDATER.get().cloned()
 }
 
+/// Cancel the background release-check loop so shutdown exits cleanly.
+pub fn stop() {
+    if let Some(updater) = UPDATER.get() {
+        updater.cancel.cancel();
+    }
+}
+
 /// Create the updater and start the background release check (check & notify only; never
 /// installs unattended). Call once, after services start.
 pub fn start(manager: Arc<ServicesManager>, tui: bool) {
+    let cancel = manager.shutdown_token();
     let updater = Arc::new(Updater {
         manager,
         facts: BuildFacts::current(tui),
@@ -480,6 +489,7 @@ pub fn start(manager: Arc<ServicesManager>, tui: bool) {
         check_lock: tokio::sync::Mutex::new(()),
         active: Mutex::new(None),
         next_check_at: Mutex::new(None),
+        cancel: cancel.clone(),
     });
     if UPDATER.set(updater.clone()).is_err() {
         return;
@@ -503,7 +513,10 @@ pub fn start(manager: Arc<ServicesManager>, tui: bool) {
         loop {
             updater
                 .set_next_check(Utc::now() + chrono::Duration::from_std(wait).unwrap_or_default());
-            tokio::time::sleep(wait).await;
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep(wait) => {}
+            }
             wait = CHECK_INTERVAL;
             let Some(db) = updater.db().await else {
                 continue;
@@ -511,7 +524,11 @@ pub fn start(manager: Arc<ServicesManager>, tui: bool) {
             if !auto_check(&db).await {
                 continue;
             }
-            if let Err(error) = updater.check(false).await {
+            let outcome = tokio::select! {
+                _ = cancel.cancelled() => break,
+                outcome = updater.check(false) => outcome,
+            };
+            if let Err(error) = outcome {
                 warn!(error = %error, "Updates: the signed release check failed: {error:#}");
             }
         }
@@ -536,6 +553,7 @@ impl Updater {
             check_lock: tokio::sync::Mutex::new(()),
             active: Mutex::new(None),
             next_check_at: Mutex::new(None),
+            cancel: CancellationToken::new(),
         })
     }
 

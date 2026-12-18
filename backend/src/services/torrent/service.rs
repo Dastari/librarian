@@ -114,14 +114,35 @@ impl TorrentRuntime {
     }
 
     async fn shutdown(self) {
+        const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(4);
         self.cancel_token.cancel();
-        let _ = self.progress_handle.await;
-        let _ = self.db_sync_handle.await;
-        let _ = self.completion_handle.await;
-        let _ = self.reconcile_handle.await;
-        let _ = self.maintenance_handle.await;
-        let _ = self.upnp_handle.await;
-        let _ = self.share_watch_handle.await;
+        let workers = [
+            ("progress", self.progress_handle),
+            ("db_sync", self.db_sync_handle),
+            ("completion", self.completion_handle),
+            ("reconcile", self.reconcile_handle),
+            ("maintenance", self.maintenance_handle),
+            ("upnp", self.upnp_handle),
+            ("share_watch", self.share_watch_handle),
+        ];
+        let join_futs = workers.into_iter().map(|(worker_name, handle)| async move {
+            let abort_handle = handle.abort_handle();
+            if tokio::time::timeout(WORKER_STOP_TIMEOUT, handle)
+                .await
+                .is_err()
+            {
+                abort_handle.abort();
+                warn!(
+                    service = "torrent",
+                    worker = worker_name,
+                    timeout_secs = WORKER_STOP_TIMEOUT.as_secs(),
+                    "Torrent worker '{}' did not exit within {}s; aborted",
+                    worker_name,
+                    WORKER_STOP_TIMEOUT.as_secs()
+                );
+            }
+        });
+        futures::future::join_all(join_futs).await;
         // session dropped here
     }
 }
@@ -1747,6 +1768,8 @@ impl Service for TorrentService {
     }
 
     async fn stop(&self) -> Result<()> {
+        const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(8);
+        let started = std::time::Instant::now();
         info!(
             service = "torrent",
             "Torrent service stopping: canceling background loops and shutting down runtime"
@@ -1756,14 +1779,33 @@ impl Service for TorrentService {
             arc_r.cancel_token.cancel();
             // Stopped here even while something still holds the runtime, so a start that follows
             // (after moving the download folder) can listen on the same port.
-            arc_r.session.stop().await;
-            if let Ok(runtime) = Arc::try_unwrap(arc_r) {
-                runtime.shutdown().await;
+            if tokio::time::timeout(SESSION_STOP_TIMEOUT, arc_r.session.stop())
+                .await
+                .is_err()
+            {
+                warn!(
+                    service = "torrent",
+                    timeout_secs = SESSION_STOP_TIMEOUT.as_secs(),
+                    "Torrent librqbit session stop timed out after {}s; continuing worker shutdown",
+                    SESSION_STOP_TIMEOUT.as_secs()
+                );
+            }
+            match Arc::try_unwrap(arc_r) {
+                Ok(runtime) => runtime.shutdown().await,
+                Err(arc_r) => {
+                    warn!(
+                        service = "torrent",
+                        strong_refs = Arc::strong_count(&arc_r),
+                        "Torrent runtime still referenced during stop; cancellation signaled to workers"
+                    );
+                }
             }
         }
         info!(
             service = "torrent",
-            "Torrent service stopped: runtime and background loops shut down"
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Torrent service stopped in {}ms: runtime and background loops shut down",
+            started.elapsed().as_millis()
         );
         Ok(())
     }
@@ -1865,7 +1907,11 @@ async fn db_sync_loop(
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = interval.tick() => {
-                if let Err(error) = database::sync_session_to_database(&session, &db, &schema, &auth_user).await {
+                let outcome = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    outcome = database::sync_session_to_database(&session, &db, &schema, &auth_user) => outcome,
+                };
+                if let Err(error) = outcome {
                     tracing::trace!(error = %error, "db_sync iteration failed");
                 }
             }
@@ -2105,10 +2151,11 @@ async fn reconciliation_sweep_loop(
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = interval.tick() => {
-                if let Err(e) =
-                    run_reconciliation_sweep(&session, &db, &schema, &scan_service, &processing)
-                        .await
-                {
+                let outcome = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    outcome = run_reconciliation_sweep(&session, &db, &schema, &scan_service, &processing) => outcome,
+                };
+                if let Err(e) = outcome {
                     warn!(
                         error = %e,
                         "Torrent completion reconciliation sweep failed: error={}",
@@ -2203,21 +2250,27 @@ async fn maintenance_loop(
         tokio::select! {
             _ = cancel.cancelled() => break,
             _ = interval.tick() => {
-                start_queued_downloads(&session, &config, &download_queue).await;
-                if let Err(e) = enforce_seeding_policy(
-                    &session,
-                    &db,
-                    &schema,
-                    &config,
-                    &processing,
-                )
-                .await
-                {
-                    warn!(
-                        error = %e,
-                        "Torrent seeding policy sweep failed: error={}",
-                        e
-                    );
+                let sweep = async {
+                    start_queued_downloads(&session, &config, &download_queue).await;
+                    if let Err(e) = enforce_seeding_policy(
+                        &session,
+                        &db,
+                        &schema,
+                        &config,
+                        &processing,
+                    )
+                    .await
+                    {
+                        warn!(
+                            error = %e,
+                            "Torrent seeding policy sweep failed: error={}",
+                            e
+                        );
+                    }
+                };
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    _ = sweep => {}
                 }
             }
         }
@@ -2489,16 +2542,18 @@ async fn upnp_renewal_loop(
                         error: Some("Listen port is set to 0 (random)".to_string()),
                     }
                 } else {
-                    tokio::task::spawn_blocking(move || perform_upnp(port))
-                        .await
-                        .unwrap_or_else(|_| UpnpResult {
-                            success: false,
-                            tcp_forwarded: false,
-                            udp_forwarded: false,
-                            local_ip: None,
-                            external_ip: None,
-                            error: Some("UPnP task panicked".to_string()),
-                        })
+                    let upnp_res = tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        res = tokio::task::spawn_blocking(move || perform_upnp(port)) => res,
+                    };
+                    upnp_res.unwrap_or_else(|_| UpnpResult {
+                        success: false,
+                        tcp_forwarded: false,
+                        udp_forwarded: false,
+                        local_ip: None,
+                        external_ip: None,
+                        error: Some("UPnP task panicked".to_string()),
+                    })
                 };
 
                 if last_success != Some(result.success) {

@@ -108,6 +108,7 @@ pub struct VideoPreviewService {
     queue: Mutex<Queue>,
     wake: Notify,
     cancel: CancellationToken,
+    worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 static SERVICE: OnceLock<Arc<VideoPreviewService>> = OnceLock::new();
@@ -130,9 +131,13 @@ pub fn install(
                 queue: Mutex::new(Queue::default()),
                 wake: Notify::new(),
                 cancel: CancellationToken::new(),
+                worker: Mutex::new(None),
             });
             let worker = service.clone();
-            tokio::spawn(async move { worker.run().await });
+            let handle = tokio::spawn(async move { worker.run().await });
+            if let Ok(mut slot) = service.worker.try_lock() {
+                *slot = Some(handle);
+            }
             info!(
                 cache = %service.config.cache_path.display(),
                 "Video preview queue started (storyboards and black-bar detection, one file at a time)"
@@ -251,6 +256,31 @@ fn content_key(
 impl VideoPreviewService {
     pub fn stop(&self) {
         self.cancel.cancel();
+    }
+
+    /// Cancel the preview worker and wait up to `timeout` for it to exit cleanly (aborting on timeout).
+    pub async fn stop_and_wait(&self, timeout: Duration) {
+        let started = Instant::now();
+        self.cancel.cancel();
+        let handle = self.worker.lock().await.take();
+        if let Some(handle) = handle {
+            let abort_handle = handle.abort_handle();
+            if tokio::time::timeout(timeout, handle).await.is_err() {
+                abort_handle.abort();
+                warn!(
+                    service = "video_preview",
+                    timeout_ms = timeout.as_millis() as u64,
+                    "Video preview worker did not exit before timeout; aborted"
+                );
+            } else {
+                info!(
+                    service = "video_preview",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Video preview worker stopped in {}ms",
+                    started.elapsed().as_millis()
+                );
+            }
+        }
     }
 
     pub fn cache_path(&self) -> &Path {
@@ -427,7 +457,11 @@ impl VideoPreviewService {
                 let due = last_backfill_look.is_none_or(|at| at.elapsed() >= BACKFILL_IDLE);
                 if due {
                     last_backfill_look = Some(Instant::now());
-                    match self.plan_backfill().await {
+                    let backfill_res = tokio::select! {
+                        _ = self.cancel.cancelled() => break,
+                        res = self.plan_backfill() => res,
+                    };
+                    match backfill_res {
                         Ok(added) if added > 0 => continue,
                         Ok(_) => {}
                         Err(error) => {
@@ -442,7 +476,10 @@ impl VideoPreviewService {
                 }
                 continue;
             };
-            let outcome = self.make_previews(&id).await;
+            let outcome = tokio::select! {
+                _ = self.cancel.cancelled() => break,
+                outcome = self.make_previews(&id) => outcome,
+            };
             if self.cancel.is_cancelled() {
                 // Shutting down: part-taken frames are kept for the next start.
                 break;

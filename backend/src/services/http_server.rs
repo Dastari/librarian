@@ -4,18 +4,66 @@
 //! ensured by the service manager; this service builds [AppState](crate::app::AppState)
 //! and the router in [start](Service::start) and runs the server until [stop](Service::stop).
 
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures::Stream;
 use tokio::sync::oneshot;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use tracing::info;
 
 use crate::app::{AppState, build_app};
 use crate::config::Config;
-use crate::services::manager::{Service, ServiceHealth};
+use crate::services::manager::{LongLivedConnectionGuard, Service, ServiceHealth, ServicesManager};
+
+/// Wraps a long-lived HTTP response body stream so it ends cleanly as soon as the server's
+/// HTTP shutdown token is cancelled, instead of keeping a connection open until the drain
+/// timeout expires or leaking past `HttpServerService::stop`.
+pub struct ShutdownStream<S> {
+    inner: Pin<Box<S>>,
+    cancel: Pin<Box<WaitForCancellationFutureOwned>>,
+    _guard: Option<LongLivedConnectionGuard>,
+}
+
+impl<S> ShutdownStream<S> {
+    pub fn new(
+        inner: S,
+        shutdown: CancellationToken,
+        guard: Option<LongLivedConnectionGuard>,
+    ) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            cancel: Box::pin(shutdown.cancelled_owned()),
+            _guard: guard,
+        }
+    }
+}
+
+impl<S: Stream> Stream for ShutdownStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+        if self.cancel.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
+/// Wrap an HTTP streaming body with the manager's HTTP shutdown token and active-connection tracking.
+pub fn shutdown_aware_stream<S>(stream: S, manager: &ServicesManager) -> ShutdownStream<S> {
+    ShutdownStream::new(
+        stream,
+        manager.http_shutdown_token(),
+        Some(manager.track_long_lived_connection()),
+    )
+}
 
 /// How long to wait for in-flight connections (e.g. GraphQL subscriptions held open by
 /// websockets) to drain after graceful shutdown is signaled, before giving up and letting
@@ -83,6 +131,7 @@ impl Service for HttpServerService {
 
     async fn start(&self) -> Result<()> {
         info!(service = "http", "HTTP server service starting");
+        self.manager.reset_http_shutdown_token();
 
         let db = self
             .manager
@@ -140,8 +189,21 @@ impl Service for HttpServerService {
     }
 
     async fn stop(&self) -> Result<()> {
+        let started = Instant::now();
+        let active_before = self.manager.active_long_lived_connections();
+        // Signal long-lived WebSocket subscriptions and streaming media responses first so they
+        // close cleanly while hyper drains short in-flight requests.
+        self.manager.cancel_http_shutdown();
+
         let tx = self.shutdown_tx.write().take();
         let handle = self.join_handle.write().take();
+        info!(
+            service = "http",
+            active_long_lived_connections = active_before,
+            timeout_secs = GRACEFUL_SHUTDOWN_TIMEOUT.as_secs(),
+            "HTTP server stopping: draining in-flight requests and closing {} long-lived connection(s)",
+            active_before
+        );
         if let Some(tx) = tx {
             let _ = tx.send(()); // signal with_graceful_shutdown to start draining
         }
@@ -151,16 +213,27 @@ impl Service for HttpServerService {
                 .await
                 .is_err()
             {
+                let active_after = self.manager.active_long_lived_connections();
                 tracing::warn!(
                     service = "http",
+                    elapsed_ms = started.elapsed().as_millis() as u64,
                     timeout_secs = GRACEFUL_SHUTDOWN_TIMEOUT.as_secs(),
-                    "HTTP server graceful shutdown timed out (likely a held-open websocket/subscription); \
-                     abandoning remaining in-flight connections"
+                    active_long_lived_connections_remaining = active_after,
+                    "HTTP server graceful shutdown timed out after {}s ({} long-lived connection(s) still tracked); \
+                     abandoning remaining in-flight connections",
+                    GRACEFUL_SHUTDOWN_TIMEOUT.as_secs(),
+                    active_after
                 );
                 abort_handle.abort();
             }
         }
-        info!(service = "http", "HTTP server service stopped");
+        info!(
+            service = "http",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            active_long_lived_connections_remaining = self.manager.active_long_lived_connections(),
+            "HTTP server service stopped in {}ms",
+            started.elapsed().as_millis()
+        );
         Ok(())
     }
 
@@ -174,5 +247,29 @@ impl Service for HttpServerService {
 
     fn provides_routes(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod shutdown_stream_tests {
+    use super::*;
+    use futures::StreamExt;
+
+    #[tokio::test]
+    async fn shutdown_aware_stream_terminates_immediately_on_http_shutdown() {
+        let manager = ServicesManager::new();
+        let pending = futures::stream::pending::<std::io::Result<bytes::Bytes>>();
+        let mut stream = shutdown_aware_stream(pending, &manager);
+        assert_eq!(manager.active_long_lived_connections(), 1);
+
+        manager.cancel_http_shutdown();
+
+        let next = tokio::time::timeout(Duration::from_millis(200), stream.next())
+            .await
+            .expect("stream should terminate promptly when HTTP shutdown is signaled");
+        assert!(next.is_none(), "cancelled shutdown stream must yield EOF");
+
+        drop(stream);
+        assert_eq!(manager.active_long_lived_connections(), 0);
     }
 }

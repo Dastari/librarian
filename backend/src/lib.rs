@@ -94,7 +94,7 @@ pub fn run() -> anyhow::Result<()> {
     let max_blocking_threads =
         runtime_thread_count("LIBRARIAN_TOKIO_MAX_BLOCKING_THREADS", 32, 1, 128);
 
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads)
         .max_blocking_threads(max_blocking_threads)
         .thread_name("librarian-runtime")
@@ -103,8 +103,22 @@ pub fn run() -> anyhow::Result<()> {
         // and an unoptimized build's frames for those are huge. Only pages in use take memory.
         .thread_stack_size(32 * 1024 * 1024)
         .build()
-        .context("failed to build Tokio runtime")?
-        .block_on(async_main())
+        .context("failed to build Tokio runtime")?;
+    let outcome = runtime.block_on(async_main());
+    // Bound blocking-thread teardown so a wedged spawn_blocking task (e.g. hung mount/DNS/mDNS)
+    // cannot hang process exit past systemd's TimeoutStopSec=90s.
+    const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+    let teardown_started = std::time::Instant::now();
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    let teardown_elapsed = teardown_started.elapsed();
+    if teardown_elapsed >= Duration::from_secs(1) {
+        eprintln!(
+            "Tokio runtime shutdown took {}ms (bound: {}s)",
+            teardown_elapsed.as_millis(),
+            RUNTIME_SHUTDOWN_TIMEOUT.as_secs()
+        );
+    }
+    outcome
 }
 
 /// Schema tooling must never start the stubbed application runtime.
@@ -289,7 +303,7 @@ async fn async_main() -> anyhow::Result<()> {
         .start()
         .await?;
 
-    if let Some(db_service) = services.get_database().await {
+    let startup_tasks = if let Some(db_service) = services.get_database().await {
         let db = db_service.pool().clone();
         // A library on a network share connects itself, with its saved sign-in, on first use.
         crate::services::library_storage::library_storage().install_share_provider(Arc::new(
@@ -335,25 +349,56 @@ async fn async_main() -> anyhow::Result<()> {
                     .unwrap_or_else(|| "ffmpeg".to_string()),
             },
         );
+        let mut startup_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
         // A move of the download folder that a stopped server left half done is finished.
         if let Some(torrent) = services.get_torrent().await {
-            tokio::spawn(async move { torrent.resume_downloads_move().await });
+            let shutdown = services.shutdown_token();
+            startup_tasks.push((
+                "resume_downloads_move",
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => {}
+                        _ = torrent.resume_downloads_move() => {}
+                    }
+                }),
+            ));
         }
         // A move that a stopped server left half done is finished before anything scans.
         if let Some(scan) = services.get_library_scan().await {
-            tokio::spawn(async move { scan.resume_library_moves().await });
+            let shutdown = services.shutdown_token();
+            startup_tasks.push((
+                "resume_library_moves",
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = shutdown.cancelled() => {}
+                        _ = scan.resume_library_moves() => {}
+                    }
+                }),
+            ));
         }
         let services_for_reconnect = services.clone();
-        tokio::spawn(async move {
-            tracing::info!("Starting background reconnect for saved network paths");
-            crate::services::graphql::filesystem_network::reconnect_saved_network_paths(
-                &db,
-                &services_for_reconnect,
-            )
-            .await;
-            tracing::info!("Finished background reconnect for saved network paths");
-        });
-    }
+        let reconnect_shutdown = services.shutdown_token();
+        startup_tasks.push((
+            "reconnect_saved_network_paths",
+            tokio::spawn(async move {
+                tracing::info!("Starting background reconnect for saved network paths");
+                tokio::select! {
+                    _ = reconnect_shutdown.cancelled() => {
+                        tracing::info!("Cancelled background reconnect for saved network paths during shutdown");
+                    }
+                    _ = crate::services::graphql::filesystem_network::reconnect_saved_network_paths(
+                        &db,
+                        &services_for_reconnect,
+                    ) => {
+                        tracing::info!("Finished background reconnect for saved network paths");
+                    }
+                }
+            }),
+        ));
+        startup_tasks
+    } else {
+        Vec::new()
+    };
 
     // The HTTP server is listening: this start counts as "started ok" for a self-upgrade.
     if let Some(db_service) = services.get_database().await {
@@ -394,8 +439,24 @@ async fn async_main() -> anyhow::Result<()> {
         wait_for_shutdown_signal().await?;
     }
 
+    services.signal_shutdown();
+    crate::services::updates::stop();
     if let Some(previews) = crate::services::video_preview::video_previews() {
-        previews.stop();
+        previews.stop_and_wait(Duration::from_secs(3)).await;
+    }
+    for (task_name, handle) in startup_tasks {
+        let abort_handle = handle.abort_handle();
+        if tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .is_err()
+        {
+            abort_handle.abort();
+            tracing::warn!(
+                task = task_name,
+                "Background startup task '{}' did not stop before shutdown timeout; aborted",
+                task_name
+            );
+        }
     }
     let stopped = services.stop_all().await;
     // A self-upgrade asked for this shutdown: start the new binary in this process's place.
