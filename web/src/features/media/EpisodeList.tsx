@@ -3,17 +3,18 @@ import { useApolloClient, useMutation } from "@apollo/client/react";
 import { ActionBar, ActionContextMenu, ActionMenu, defineActions, type ActionSet } from "glass-ux/actions";
 import { Badge } from "glass-ux/badge";
 import { createDataTableColumns, filters, NumericCell, TextCell, TwoLineCell } from "glass-ux/data-table";
-import { IconBookmark, IconCheck, IconCopy, IconDownload, IconEye, IconEyeOff, IconPlay } from "glass-ux/icons";
+import { IconBookmark, IconCheck, IconCopy, IconDownload, IconEye, IconEyeOff, IconInfo, IconPlay } from "glass-ux/icons";
 import { MeterCell } from "glass-ux/meter-cell";
 import { Progress } from "glass-ux/progress";
 import { Surface } from "glass-ux/surface";
 import { toast } from "glass-ux/toast";
-import { createContext, useContext, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useContext, useCallback, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
 
-import { Artwork } from "@/components/ui/Artwork";
+import { Artwork, ASPECT } from "@/components/ui/Artwork";
 import { MediaRow } from "@/components/ui/MediaRow";
 import { LoadedDataTable } from "@/components/ui/LoadedDataTable";
 import { TableBulkActions } from "@/components/ui/TableBulkActions";
+import { openFileDialog } from "@/features/files/fileDialog";
 import { useTitleCredits } from "@/features/people/CastAndCrew";
 import { castOf, crewLine } from "@/features/people/credits";
 import { useArtworkAction } from "@/features/artwork/useArtworkAction";
@@ -264,6 +265,11 @@ export function EpisodeList({ focusEpisodeId, episodes, statuses, progressByFile
       disabledReason: () => playbackUnavailable,
       run: ([episode]) => { if (episode?.mediaFileId) onPlay(episode); },
     },
+    {
+      id: "file-details", label: "File details", icon: IconInfo, group: "open", priority: 2,
+      visible: (rows) => rows.length === 1 && Boolean(rows[0]?.mediaFileId),
+      run: ([episode]) => { if (episode?.mediaFileId) openFileDialog(episode.mediaFileId); },
+    },
     ...queueActions,
     {
       id: "wanted", label: ([episode]) => episode?.wanted ? "Wanted" : "Want", icon: IconBookmark, group: "manage", priority: 1, bulk: true,
@@ -464,7 +470,7 @@ function EpisodeTile({ episode, onPlay, tint, active, nextUp, onActive }: { epis
   const targetClass = "poster-navigation absolute inset-0 z-10 rounded-tile outline-none";
   const focus = { onFocus: () => onActive(episode.id), onMouseEnter: () => onActive(episode.id) };
   return (
-    <article data-row-id={episode.id} data-active={active ? "true" : undefined} className="poster-card episode-tile relative flex w-[calc(var(--poster-min)*1.75)] shrink-0 flex-col xl:w-[calc(var(--poster-max)*1.6)]" {...focus}>
+    <article style={{ "--poster-ratio": ASPECT.backdrop } as CSSProperties} data-row-id={episode.id} data-active={active ? "true" : undefined} className="poster-card episode-tile relative flex w-[calc(var(--poster-min)*1.75)] shrink-0 flex-col xl:w-[calc(var(--poster-max)*1.6)]" {...focus}>
       {playable ? (
         // A card stays a stop when it can't play now (its summary is still worth reading), so it
         // says why rather than being disabled. The Menu key opens the ⋯ menu's actions.

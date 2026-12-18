@@ -41,7 +41,8 @@
   display: flex;
   gap: var(--poster-gap);
   overflow-x: auto;
-  overflow-y: visible;
+  /* With overflow-x: auto, visible would compute to auto and trap vertical gestures. */
+  overflow-y: hidden;
   scroll-snap-type: x proximity;
   scroll-padding-inline: calc(var(--page-gutter) + var(--safe-left));
   /* overflow-x makes the other axis clip too; leave room for TV focus. */
