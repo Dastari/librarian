@@ -56,6 +56,7 @@ use crate::services::release_match;
 
 mod digest;
 mod identify;
+mod import_receipts;
 mod listen;
 mod move_library;
 mod music;
@@ -12619,6 +12620,22 @@ impl LibraryScanService {
                 continue;
             }
 
+            // Identification may have made its decision before another worker finished.
+            // Re-read the receipt inside the per-torrent lock, before creating a source record.
+            if manual.is_none()
+                && book_choice.is_none()
+                && current_import_source() == ImportSourceKind::Torrent
+                && let Some(target) = linked.targets.get(&file.source_path)
+                && target.target_type == "Episode"
+                && let Some(id) = self
+                    .completed_episode_copy(&owner_id, info_hash, file, target)
+                    .await?
+            {
+                imported_files.insert(file.source_path.clone(), id);
+                processed += 1;
+                continue;
+            }
+
             let mut media_file_id = match self
                 .ensure_source_media_file(auth_user, &owner_id, info_hash, file)
                 .await
@@ -15848,8 +15865,7 @@ impl LibraryScanService {
 
         // A file that reached the library stays recorded as having done so. A later look at the same
         // download, for another book in it, has nothing to say about this one.
-        if candidate.is_none()
-            && copied_at.is_none()
+        if copied_at.is_none()
             && let Some((id, _, _)) = existing.as_ref()
         {
             let database = self.database().await?;
@@ -17088,6 +17104,16 @@ impl Service for LibraryScanService {
             warn!(error = %error, "Could not repair whole-file audiobooks");
         }
 
+        if let Ok(hashes) = std::env::var("LIBRARIAN_VERIFY_EPISODE_IMPORTS") {
+            let scanner = this.clone();
+            let stop = cancel.child_token();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = stop.cancelled() => {},
+                    _ = scanner.verify_episode_imports(&hashes) => {},
+                }
+            });
+        }
         let scheduler = this.clone();
         let scheduler_handle = tokio::spawn(supervise_worker(
             "scheduler",

@@ -92,7 +92,7 @@ pub fn reduce_content_status(input: ContentStatusInputs) -> ContentStatus {
         ContentStatus::Playing
     } else if input.paused {
         ContentStatus::Paused
-    } else if input.pending_download {
+    } else if input.pending_download && !input.has_file {
         ContentStatus::Downloading
     } else if input.failed {
         ContentStatus::Failed
@@ -273,6 +273,7 @@ pub async fn calculate_content_status_batch(
 
     let pending_keys: HashSet<(ContentType, String)> = pending_downloads
         .iter()
+        .filter(|pending| pending.copy_error.is_none())
         .filter_map(|pending| {
             pending
                 .movie_id
@@ -492,6 +493,14 @@ mod tests {
 
     #[test]
     fn content_status_precedence_reflects_active_reality() {
+        assert_eq!(
+            reduce_content_status(ContentStatusInputs {
+                pending_download: true,
+                has_file: true,
+                ..Default::default()
+            }),
+            ContentStatus::Available
+        );
         let every_fact = ContentStatusInputs {
             playing: true,
             paused: true,
@@ -512,7 +521,7 @@ mod tests {
                 quality_suboptimal: true,
                 ..Default::default()
             }),
-            ContentStatus::Downloading
+            ContentStatus::Upgradable
         );
         assert_eq!(
             reduce_content_status(ContentStatusInputs {

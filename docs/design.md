@@ -802,6 +802,9 @@ The system does NOT automatically trigger an upgrade download.
 9. A different file already at the target is never replaced: the file is skipped with a "Torrent import conflict skipped" notification and counts as failed (so a pack with other imports ends `partial`). The library's record for the file that is there is left alone, and the download keeps its own unassigned record; only a target that is this download's file (a re-import of a hard link) takes over the library's record
 10. With `auto_organize=false` the import still places the file at the naming pattern's path (that is where an import lands); what is off is moving files a scan finds, so a rescan after the import moves nothing. `tests/torrent_acquisition.rs` follows search and feed grabs through to analysed, subtitled, playable episodes on a local library and a simulated share
 
+### Q32a: What happens when identification and completion both import an episode?
+After acquiring the torrent lock, recheck the owner, source, episode and linked library file. Count a completed, still-present copy once per pass without placing it again. Preserve copy receipts on later failures. A linked file takes precedence over a pending match. For legacy conflicts an operator can select individual single-episode torrents for full SHA-256 verification. Only matching copies clear the conflict and retry state. Missing files, different bytes, ambiguous packs and unrelated destinations never qualify for this repair.
+
 ### Q33: What happens if torrent completion processing fails?
 **Answer:** Pipeline-level failures set `Torrent.post_process_status = failed` and keep error details. Per-file failures leave or update `PendingFileMatch` with the copy/match error and produce `partial` or `unmatched` status rather than throwing away successful imports.
 

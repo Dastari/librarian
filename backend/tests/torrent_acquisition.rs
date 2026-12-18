@@ -473,6 +473,25 @@ fn feed_episodes_import_onto_a_share_without_overwriting_and_play() {
             ),
             "a share has no hard links: the library gets its own copy"
         );
+        // A second completion after a cross-device copy must reuse its receipt.
+        let replay = admin.query(r#"mutation Replay($hash: String!) {
+            processSource(sourceType:"torrent", sourceId:$hash) { success filesProcessed filesFailed error }
+        }"#, json!({"hash":release_one.info_hash})).await;
+        assert_eq!(replay["processSource"]["success"], true, "{replay}");
+        assert_eq!(replay["processSource"]["filesFailed"], 0, "{replay}");
+        let receipt = admin.query(r#"query Receipt($hash: String!) {
+            pendingFileMatches(where:{sourceId:{eq:$hash}}){edges{node{id copiedAt copyError episodeId}}}
+        }"#,json!({"hash":release_one.info_hash})).await;
+        let rows = receipt["pendingFileMatches"]["edges"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["node"]["episodeId"], e01);
+        assert!(rows[0]["node"]["copiedAt"].is_string(), "{receipt}");
+        assert!(rows[0]["node"]["copyError"].is_null(), "{receipt}");
+        assert_eq!(
+            torrent(&mut admin, &release_one.info_hash).await["postProcessStatus"],
+            "completed"
+        );
+        assert_eq!(std::fs::read(&placed_local).unwrap(), first);
         let subtitle_local =
             library_local.join("Share Show/Season 01/Share Show - S01E01 - One.en.srt");
         assert_eq!(
@@ -537,6 +556,37 @@ fn feed_episodes_import_onto_a_share_without_overwriting_and_play() {
             before,
             "a rescan on a share with auto_organize=false must not move files"
         );
+
+        // This small fixture falls below the configured 1080p quality target.
+        // A stale pending match must not displace that real quality decision.
+        let query = r#"query State($id: String!) {
+            contentStatuses(inputs: [{contentType: EPISODE, id: $id}]) { status }
+        }"#;
+        let before = admin.query(query, json!({"id":e01})).await;
+        assert_eq!(
+            before["contentStatuses"][0]["status"], "UPGRADABLE",
+            "{before}"
+        );
+        let receipt_id = rows[0]["node"]["id"].as_str().unwrap();
+        update(
+            &mut admin,
+            "PendingFileMatch",
+            receipt_id,
+            json!({"copiedAt":null}),
+        )
+        .await;
+        let status = admin.query(query, json!({"id":e01})).await;
+        assert_eq!(status, before);
+        update(
+            &mut admin,
+            "PendingFileMatch",
+            receipt_id,
+            json!({
+                "copiedAt":rows[0]["node"]["copiedAt"], "copyError":null,
+                "unmatchedReason":null, "verificationReason":null, "verificationStatus":"matched"
+            }),
+        )
+        .await;
 
         app.shutdown().await;
         indexer.shutdown().await;
