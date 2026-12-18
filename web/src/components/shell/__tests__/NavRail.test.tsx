@@ -28,6 +28,12 @@ describe("NavRail", () => {
     preferences.rows = [{ libraryId: "l1", favourite: true }];
   });
 
+  it("renders visible names for primary routes and favourite libraries", () => {
+    rail();
+    expect(screen.getByRole("link", { name: "Home" })).toHaveTextContent("Home");
+    expect(screen.getByRole("link", { name: "Movies" })).toHaveTextContent("Movies");
+  });
+
   it("lists only favourite libraries, under a divider", () => {
     const nav = rail();
     expect(screen.getByRole("link", { name: "Movies" })).toBeInTheDocument();

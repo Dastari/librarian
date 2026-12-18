@@ -18,7 +18,7 @@ import { useShellCounts } from "./useShellCounts";
 import { UserMenu } from "./UserMenu";
 
 /**
- * Level-one navigation: Glass UX's icon rail on the canvas, each item named by its tooltip,
+ * Level-one navigation: Glass UX's labelled rail on the canvas, with names below the icons,
  * with your favourite libraries under a divider and Settings at the foot. The zone attributes put it in the
  * remote's spatial navigation, entered and left with Left and Right.
  */
@@ -50,7 +50,7 @@ export function NavRail() {
   };
 
   return (
-    <Rail.Root aria-label="Primary" overflow={tv ? "scroll" : undefined} className={cn("app-shell-rail", overArt && "over-imagery")} data-nav-zone="rail" data-nav-side="" data-print="hide">
+    <Rail.Root labels aria-label="Primary" overflow={tv ? "scroll" : undefined} className={cn("app-shell-rail", overArt && "over-imagery")} data-nav-zone="rail" data-nav-side="" data-print="hide">
       {/* On a TV, what is playing is the first stop on the rail (design.md Q125). */}
       <NowPlayingRailItem />
       {items.filter((item) => item.key !== "settings").map(entry)}
