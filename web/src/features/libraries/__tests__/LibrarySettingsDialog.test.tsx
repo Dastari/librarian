@@ -20,7 +20,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@tanstack/react-router", () => ({ useNavigate: () => vi.fn(), useRouter: () => undefined }));
-vi.mock("@/lib/auth/useSession", () => ({ useIsAdmin: () => true }));
+vi.mock("@/lib/auth/useSession", () => ({ useIsAdmin: () => true, useSession: () => ({ user: { id: "admin-1" } }) }));
 vi.mock("@/lib/graphql/live/hooks", () => ({
   useLiveQuery: () => ({ data: undefined, loading: false, refetch: vi.fn() }),
 }));

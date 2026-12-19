@@ -107,6 +107,7 @@ const statusTopics: readonly EntityTopic[] = ["Movie", "Episode", "Track", "Chap
 const runtimeTopics: readonly LiveTopic[] = ["Torrent", "TorrentProgress", "TorrentAdded", "TorrentCompleted", "TorrentRemoved"];
 const extraRoots: Record<string, readonly LiveTopic[]> = {
   contentStatuses: statusTopics,
+  matchReview: ["Library", "MediaFile", "Episode", "Show"],
   // Member-safe existence projection. Never fall back to Source configuration
   // subscriptions: those expose a different, admin-only authorization surface.
   hasEnabledSources: ["EnabledSources"],
