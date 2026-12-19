@@ -84,6 +84,8 @@ pub mod audiobook;
 pub mod library;
 pub mod library_scan_issue;
 pub mod library_scan_run;
+pub mod match_decision;
+pub use match_decision::*;
 pub mod torrent;
 
 // Re-export all entity types

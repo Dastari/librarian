@@ -20,7 +20,7 @@ import {
   QualityProfilesListDocument,
   type LibraryFieldsFragment,
 } from "@/graphql/generated/graphql";
-import { useIsAdmin } from "@/lib/auth/useSession";
+import { useIsAdmin, useSession } from "@/lib/auth/useSession";
 import { assertSuccess, errorMessage } from "@/lib/graphql/errors";
 import { useLiveQuery as useQuery } from "@/lib/graphql/live/hooks";
 import { withoutAction } from "@/lib/actions/withoutAction";
@@ -32,13 +32,14 @@ import { libraryWatch } from "./libraryWatch";
 import { MoveLibraryPanel } from "./MoveLibraryPanel";
 import { previewNamingPattern } from "./namingPreview";
 import { ScansPanel } from "./ScansPanel";
+import { MatchManagement } from "./MatchManagement";
 import { useLibraryActions } from "./useLibraryActions";
 
-export const LIBRARY_SETTINGS_TABS = ["general", "scanning", "organization", "files", "issues", "history", "move", "remove"] as const;
+export const LIBRARY_SETTINGS_TABS = ["general", "scanning", "organization", "files", "issues", "matches", "history", "move", "remove"] as const;
 export type LibrarySettingsTab = (typeof LIBRARY_SETTINGS_TABS)[number];
 export const isLibrarySettingsTab = (value: string | null): value is LibrarySettingsTab => LIBRARY_SETTINGS_TABS.includes(value as LibrarySettingsTab);
 /** What someone who can't change a library can still look at. */
-const READ_ONLY_TABS: readonly LibrarySettingsTab[] = ["files", "issues", "history"];
+const READ_ONLY_TABS: readonly LibrarySettingsTab[] = ["files", "issues", "matches", "history"];
 
 const schema = z.object({
   name: z.string().trim().min(1, "Give the library a name").max(80),
@@ -89,7 +90,9 @@ export function LibrarySettingsDialog({ library, open, onOpenChange, tab: chosen
 }) {
   const navigate = useNavigate();
   const isAdmin = useIsAdmin();
-  const tab = isAdmin || READ_ONLY_TABS.includes(chosenTab) ? chosenTab : READ_ONLY_TABS[0]!;
+  const { user } = useSession();
+  const canMatch = (isAdmin || library.userId === user?.id) && ["tv", "shows", "show"].includes(library.libraryType.toLowerCase());
+  const tab = chosenTab === "matches" && !canMatch ? "files" : isAdmin || READ_ONLY_TABS.includes(chosenTab) ? chosenTab : READ_ONLY_TABS[0]!;
   const [update] = useMutation(EntityLibraryUpdateDocument);
   const [enableSettling] = useMutation(EnableLibraryAutoResolveDuplicatesDocument);
   const [remove, { loading: deleting }] = useMutation(EntityLibraryDeleteDocument);
@@ -201,6 +204,10 @@ export function LibrarySettingsDialog({ library, open, onOpenChange, tab: chosen
       content: tab === "issues" ? <ScansPanel libraryId={library.id} section="issues" scanRunId={scanRunId} onScanRunChange={setScanRunId} onShowIssues={setScanRunId} /> : null,
     },
     {
+      value: "matches", label: "Series matches", icon: <IconFolder />,
+      content: tab === "matches" ? <MatchManagement key={library.id} libraryId={library.id} /> : null,
+    },
+    {
       value: "history", label: "Scan history", icon: <IconHistory />,
       content: tab === "history" ? <ScansPanel libraryId={library.id} section="history" scanRunId={null} onScanRunChange={setScanRunId} onShowIssues={(id) => { setScanRunId(id); onTabChange("issues"); }} /> : null,
     },
@@ -218,7 +225,7 @@ export function LibrarySettingsDialog({ library, open, onOpenChange, tab: chosen
       ),
     },
   ];
-  const tabs = isAdmin ? allTabs : allTabs.filter((item) => READ_ONLY_TABS.includes(item.value as LibrarySettingsTab));
+  const tabs = allTabs.filter((item) => item.value === "matches" ? canMatch : isAdmin || READ_ONLY_TABS.includes(item.value as LibrarySettingsTab));
 
   return (
     <>

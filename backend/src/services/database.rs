@@ -143,6 +143,7 @@ pub(crate) fn entity_metadata() -> Vec<&'static graphql_orm::graphql::orm::Entit
     vec![
         <Library as Entity>::metadata(),
         <LibraryScanRun as Entity>::metadata(),
+        <MatchDecision as Entity>::metadata(),
         <LibraryScanIssue as Entity>::metadata(),
         <Movie as Entity>::metadata(),
         <Person as Entity>::metadata(),
@@ -1567,7 +1568,7 @@ impl PostCommitErrorHandler for AppPostCommitErrorHandler {
 /// MutationQuery inherits connection bounds (and the pinned renderer caps a page at 100).
 /// Read all stable primary-key pages on the same transaction instead of mistaking one page
 /// for a canonical aggregate. Repository hook reads are trusted; request ACLs belong at entry.
-async fn transaction_rows<T, F>(
+pub(crate) async fn transaction_rows<T, F>(
     tx: &mut MutationContext<'_>,
     filter: F,
 ) -> graphql_orm::Result<Vec<T>>
@@ -1966,6 +1967,13 @@ impl AppMutationHook {
             .delete_where::<Audiobook>(AudiobookWhereInput {
                 library_id: Some(Self::string_eq(library_id)),
                 ..AudiobookWhereInput::default()
+            })
+            .await
+            .map_err(Self::db_error)?;
+        hook_ctx
+            .delete_where::<MatchDecision>(MatchDecisionWhereInput {
+                library_id: Some(Self::string_eq(library_id)),
+                ..Default::default()
             })
             .await
             .map_err(Self::db_error)?;
@@ -4850,6 +4858,19 @@ mod lifecycle_tests {
                 && index.is_unique
                 && index.columns == vec!["show_id", "tvmaze_id"]
         }));
+    }
+
+    #[tokio::test]
+    async fn decisions_migration_is_additive_and_repeatable() -> anyhow::Result<()> {
+        let db = Database::new(DbPool::connect("sqlite::memory:").await?);
+        let mut previous = entity_metadata();
+        previous.retain(|m| m.entity_name != "MatchDecision");
+        bootstrap_schema_for_entities(&db, &previous).await?;
+        let plan = plan_reviewed_schema(&db).await?.expect("missing journal");
+        assert_eq!(schema_plan_class(&plan), SchemaChangeClass::Additive);
+        apply_startup_schema_plan(&db, &plan).await?;
+        assert!(plan_reviewed_schema(&db).await?.is_none());
+        Ok(())
     }
 
     #[tokio::test]

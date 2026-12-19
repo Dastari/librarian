@@ -683,8 +683,20 @@ impl LibraryScanMutations {
         ctx: &Context<'_>,
         #[graphql(name = "mediaFileId")] media_file_id: String,
     ) -> async_graphql::Result<UnmatchMediaFileResult> {
-        ctx.require_member()?;
-        authorized_media_file(ctx, &media_file_id).await?;
+        let actor = ctx.require_member()?.clone();
+        let file = authorized_media_file(ctx, &media_file_id).await?;
+        if file.episode_id.is_some() {
+            crate::services::library_scan::decisions::unmatch(
+                ctx.data::<crate::db::Database>()?,
+                actor,
+                file,
+            )
+            .await?;
+            return Ok(UnmatchMediaFileResult {
+                success: true,
+                reason: Some("Media file unmatched".into()),
+            });
+        }
         let services = ctx.data_unchecked::<std::sync::Arc<crate::services::ServicesManager>>();
         let scan_service = services
             .get_library_scan()

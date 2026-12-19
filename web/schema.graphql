@@ -7665,6 +7665,8 @@ input MovieWhereInput {
 }
 
 type Mutation {
+  editMatches(libraryId: String!, links: [EpisodeDecisionInput!]!, rules: [SeriesRuleInput!]!): String!
+  undoMatches(libraryId: String!, batchId: String!): String!
 	"""
 	Show one of the pictures the provider lists (`artworkOptions`) and lock it, so a metadata
 	refresh keeps it.
@@ -13052,6 +13054,7 @@ input QualityProfileWhereInput {
 }
 
 type Query {
+  matchReview(libraryId: String!): MatchReview!
 	"""
 	True if no admin user exists yet (first-time setup required).
 	"""
@@ -22721,4 +22724,64 @@ schema {
 	query: Query
 	mutation: Mutation
 	subscription: Subscription
+}
+
+input EpisodeDecisionInput {
+  fileId: String!
+  expected: String!
+  episodeId: String
+  lock: Boolean
+  reason: String!
+}
+
+input SeriesRuleInput {
+  folder: String!
+  expected: String!
+  showId: String
+}
+
+type MatchReview {
+  files: [ReviewedFile!]!
+  rules: [ReviewedFolder!]!
+  history: [ReviewedDecision!]!
+  shows: [ReviewedShow!]!
+}
+
+type ReviewedFile {
+  fileId: String!
+  path: String!
+  expected: String!
+  episodeId: String
+  locked: Boolean!
+  suspect: Boolean!
+}
+
+type ReviewedFolder {
+  folder: String!
+  expected: String!
+  showId: String
+}
+
+type ReviewedShow {
+  showId: String!
+  name: String!
+  episodes: [ReviewedEpisode!]!
+}
+
+type ReviewedEpisode {
+  episodeId: String!
+  season: Int!
+  episode: Int!
+}
+
+type ReviewedDecision {
+  batchId: String!
+  actorId: String!
+  recordedAt: String!
+  subject: String!
+  reason: String!
+  prior: String
+  result: String
+  locked: Boolean!
+  current: Boolean!
 }
