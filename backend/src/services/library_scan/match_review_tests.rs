@@ -528,6 +528,28 @@ async fn low_confidence_case() -> anyhow::Result<()> {
 }
 
 #[test]
+fn missing_hints_and_missing_episodes_remain_distinct_on_retry() -> anyhow::Result<()> {
+    on_big_stack("match-misses", || async {
+        let (h, _) = tv_harness(false).await?;
+        h.write("Unknown.mkv", b"unknown");
+        h.write("Severance.S01E99.mkv", b"absent");
+        for attempt in 1..=2 {
+            let run = h.scan().await?;
+            assert_counters_match_links(&h, &run).await?;
+            assert_eq!((run.matched_count, run.unmatched_count), (0, 2));
+            for code in ["MATCH_MISSING_HINT", "MATCH_MISSING_EPISODE"] {
+                let rows = issues(&h, code).await?;
+                assert_eq!(rows.len(), 1, "{code}");
+                assert_eq!(rows[0].occurrence_count, attempt);
+                assert_eq!(rows[0].scan_run_id, run.id);
+                assert!(rows[0].media_file_id.is_some());
+            }
+        }
+        h.stop().await
+    })
+}
+
+#[test]
 fn a_provider_outage_imports_nothing_and_the_next_scan_links_without_duplicates()
 -> anyhow::Result<()> {
     on_big_stack("match-review-provider", provider_case)
@@ -546,7 +568,14 @@ async fn provider_case() -> anyhow::Result<()> {
     assert!(shows(&h).await?.is_empty());
     // One show, one request: the rest of the show's files wait for the next scan.
     assert_eq!(provider.searches.load(Ordering::SeqCst), 1);
-    assert_eq!(issues(&h, "PROVIDER_REQUEST_FAILED").await?.len(), 1);
+    let failures = issues(&h, "PROVIDER_REQUEST_FAILED").await?;
+    assert_eq!(failures.len(), 2);
+    assert!(
+        failures
+            .iter()
+            .all(|issue| issue.media_file_id.is_some() && !issue.message.contains("Severance"))
+    );
+    assert_ne!(failures[0].media_file_id, failures[1].media_file_id);
     assert!(issues(&h, "MATCH_LOW_CONFIDENCE").await?.is_empty());
 
     provider.fail.store(false, Ordering::SeqCst);
@@ -691,10 +720,31 @@ async fn large_case() -> anyhow::Result<()> {
     assert_eq!(run.discovered_count, 120);
     assert_counters_match_links(&h, &run).await?;
     assert_eq!((run.matched_count, run.unmatched_count), (120, 0));
-    for (path, episode_id) in &expected {
-        let file = h.media_file_at(&h.root.join(path)).await?;
-        assert_eq!(file.episode_id.as_ref(), Some(episode_id), "{path}");
+    let files = h.media_files().await?;
+    for file in &files {
+        let relative = Path::new(&file.path)
+            .strip_prefix(&h.root)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert_eq!(
+            file.episode_id.as_ref(),
+            Some(&expected[&relative]),
+            "{relative}"
+        );
     }
+    // A partial walk includes one repeated ID, but excludes 18 other linked files.
+    let subset = files
+        .iter()
+        .take(102)
+        .chain(files.first())
+        .map(|f| f.id.clone())
+        .collect();
+    assert_eq!(
+        h.scanner
+            .persisted_match_count(&h.library.id, subset)
+            .await?,
+        102
+    );
     assert_eq!(shows(&h).await?.len(), 42);
     assert_eq!(provider.searches.load(Ordering::SeqCst), 0);
     h.stop().await
