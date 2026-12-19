@@ -4,7 +4,7 @@ Open **Library settings → Series matches** as the TV library owner or an admin
 Choose a folder and save a series to opt in. A manual episode choice alone never creates
 a rule. A rule covers the exact folder and the immediately nested season or specials
 folder. For example, `Example/Season 01/02.mkv` can select season 1 episode 2.
-Conflicting series names, ranges and unknown numbering fall back to ordinary matching.
+Conflicting series names, ranges and unknown numbering remain open for review while a rule is active.
 Lock individual exceptions before saving a mixed folder. **Keep unmatched** prevents
 automatic matching until you unlock the file. A renamed directory needs its own rule.
 Forgetting the old rule leaves the existing episode links in place.

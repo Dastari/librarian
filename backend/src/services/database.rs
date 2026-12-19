@@ -3342,6 +3342,27 @@ impl AppMutationHook {
         {
             Self::set_episode_media_file(tx, id, None).await?;
         }
+        // A file may cover several episodes. Moving the primary also releases
+        // the other episodes, without clearing the newly selected primary.
+        if old.is_some() && old != active_episode {
+            tx.update_where::<Episode>(
+                EpisodeWhereInput {
+                    media_file_id: Some(Self::string_eq(&after.id)),
+                    id: active_episode.map(|id| graphql_orm::graphql::filters::StringFilter {
+                        ne: Some(id.to_string()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                UpdateEpisodeInput {
+                    media_file_id: Some(None),
+                    wanted: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(Self::db_error)?;
+        }
         if let Some(id) = active_episode {
             Self::set_episode_media_file(tx, id, Some(&after.id)).await?;
         }
@@ -3504,7 +3525,9 @@ impl AppMutationHook {
         if let Some(file_id) = old {
             Self::clear_media_file_target_if_matches(tx, file_id, "Episode", &after.id).await?;
         }
-        if let Some(file_id) = after.media_file_id.as_deref() {
+        if let Some(file_id) = after.media_file_id.as_deref()
+            && !crate::services::library_scan::decisions::is_secondary_link(&after.id, file_id)
+        {
             Self::set_media_file_target(tx, file_id, None, Some(&after.id), None, None).await?;
         }
         Self::set_episode_media_file(tx, &after.id, after.media_file_id.as_deref()).await

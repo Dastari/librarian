@@ -37,7 +37,9 @@ impl Conflict {
     pub fn description(self) -> &'static str {
         match self {
             Self::UnavailableOrder => "the requested episode order is unavailable",
-            Self::InvalidNumber => "the offset produces an invalid episode number",
+            Self::InvalidNumber => {
+                "conflicting episode numbers, invalid offset or range over 32 episodes"
+            }
             Self::Missing => "a requested episode is missing",
             Self::Split => "one number maps to several episodes",
             Self::Collision => "multiple files or numbers claim the same episode",
@@ -91,7 +93,9 @@ impl Catalogue {
         let mut ids = Vec::new();
         for number in numbers {
             let (index, key) = match (number, pref.order) {
-                (Number::Date(_), _) if pref.episode_offset == 0 && pref.season_offset == 0 => {
+                (Number::Date(_), Order::Aired)
+                    if pref.episode_offset == 0 && pref.season_offset == 0 =>
+                {
                     (&self.aired, number.clone())
                 }
                 (Number::Absolute(n), Order::Absolute) if pref.season_offset == 0 => {
@@ -156,6 +160,88 @@ impl Catalogue {
     }
 }
 
+#[derive(
+    Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, async_graphql::Enum,
+)]
+pub enum SeriesOrder {
+    Aired,
+    Absolute,
+    Dvd,
+}
+
+#[derive(
+    Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, async_graphql::InputObject,
+)]
+pub struct NumberingOptions {
+    pub order: SeriesOrder,
+    pub season_offset: i32,
+    pub episode_offset: i32,
+}
+
+impl From<NumberingOptions> for Preference {
+    fn from(value: NumberingOptions) -> Self {
+        Self {
+            order: match value.order {
+                SeriesOrder::Aired => Order::Aired,
+                SeriesOrder::Absolute => Order::Absolute,
+                SeriesOrder::Dvd => Order::Dvd,
+            },
+            season_offset: value.season_offset,
+            episode_offset: value.episode_offset,
+        }
+    }
+}
+
+pub fn preview_files(
+    files: &[super::MediaFile],
+    episodes: &[super::Episode],
+    options: Option<NumberingOptions>,
+) -> Vec<Result<Vec<String>, Conflict>> {
+    let mut catalogue = Catalogue::default();
+    for (index, episode) in episodes.iter().enumerate() {
+        catalogue.insert(
+            index as u32,
+            (episode.season, episode.episode),
+            // The local catalogue has no DVD field. Never substitute aired order.
+            None,
+            episode.absolute_number,
+            episode
+                .air_date
+                .as_deref()
+                .and_then(|date| date.parse().ok()),
+        );
+    }
+    let numbers = files
+        .iter()
+        .map(|file| source_numbers(&file.path))
+        .collect::<Vec<_>>();
+    let coords = numbers
+        .iter()
+        .map(|row| row.clone().unwrap_or_default())
+        .collect::<Vec<_>>();
+    catalogue
+        .preview(&coords, options.map(Preference::from), None)
+        .into_iter()
+        .zip(numbers)
+        .map(|(result, source)| {
+            source?;
+            result.map(|indices| {
+                indices
+                    .into_iter()
+                    .map(|index| episodes[index as usize].id.clone())
+                    .collect()
+            })
+        })
+        .collect()
+}
+
+fn source_numbers(path: &str) -> Result<Vec<Number>, Conflict> {
+    let evidence = super::tv_evidence::parse(&path.replace('\\', "/"));
+    if evidence.conflict || evidence.numbers.len() > 32 {
+        return Err(Conflict::InvalidNumber);
+    }
+    Ok(evidence.numbers)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +305,22 @@ mod tests {
             Catalogue::default().resolve(&[Season(1, 1)], dvd),
             Err(Conflict::UnavailableOrder)
         );
+    }
+
+    #[test]
+    fn manual_preview_handles_ranges_and_rejects_conflicting_hints() {
+        assert_eq!(
+            source_numbers(r"Crisis\Season 01\Crisis.S01E02-04.mkv"),
+            Ok(vec![Season(1, 2), Season(1, 3), Season(1, 4)])
+        );
+        assert_eq!(
+            source_numbers("Crisis/Season 01/Crisis.S02E01.mkv"),
+            Err(Conflict::InvalidNumber)
+        );
+        assert_eq!(
+            source_numbers("Crisis.S01E01-33.mkv"),
+            Err(Conflict::InvalidNumber)
+        );
+        assert_eq!(source_numbers("Crisis - 014.mkv"), Ok(vec![Absolute(14)]));
     }
 }

@@ -17,6 +17,8 @@ pub(super) enum Choice {
     Validated(Box<TvShowSearchResult>, HashMap<Number, Target>),
     Review(String),
     Missing,
+    MissingEpisode,
+    LowConfidence,
     Synced,
 }
 
@@ -32,6 +34,11 @@ impl LibraryScanService {
         {
             return Ok(Choice::Review(
                 "Conflicting series or season evidence, or absolute numbering without an order map.".into()
+            ));
+        }
+        if files.iter().any(|f| f.numbers.len() > 1) {
+            return Ok(Choice::Review(
+                "Review all episodes in this file together before linking.".into(),
             ));
         }
         if first.series.name.is_empty() || files.iter().any(|f| f.numbers.is_empty()) {
@@ -56,6 +63,7 @@ impl LibraryScanService {
         let mut seen = HashSet::new();
         let mut ranked = Vec::new();
         let mut conflicts = Vec::new();
+        let mut only_missing = true;
         for show in metadata.search_tv_shows(&first.series.name).await? {
             let mut candidate = Identity {
                 name: show.name.clone(),
@@ -104,6 +112,7 @@ impl LibraryScanService {
             }
             let mapping = catalogue.preview(&requests, None, None);
             if let Some(conflict) = mapping.iter().find_map(|result| result.as_ref().err()) {
+                only_missing &= matches!(conflict, super::numbering::Conflict::Missing);
                 let label = show
                     .year
                     .map_or_else(|| show.name.clone(), |y| format!("{} ({y})", show.name));
@@ -126,7 +135,14 @@ impl LibraryScanService {
                 ));
             }
             if conflicts.is_empty() {
-                return Ok(Choice::Missing);
+                return Ok(if seen.is_empty() {
+                    Choice::Missing
+                } else {
+                    Choice::LowConfidence
+                });
+            }
+            if only_missing && files.len() == 1 && seen.len() == 1 {
+                return Ok(Choice::MissingEpisode);
             }
             conflicts.sort();
             return Ok(Choice::Review(format!(

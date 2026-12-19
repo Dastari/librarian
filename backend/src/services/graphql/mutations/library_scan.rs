@@ -272,8 +272,18 @@ impl LibraryScanMutations {
         file_id: String,
         show_id: String,
         rows: Vec<crate::services::library_scan::series_match::Selection>,
+        remember_folder_revision: Option<String>,
+        numbering: Option<crate::services::library_scan::numbering::NumberingOptions>,
     ) -> async_graphql::Result<Vec<crate::services::library_scan::series_match::Outcome>> {
-        crate::services::library_scan::series_match::apply(ctx, file_id, show_id, rows).await
+        crate::services::library_scan::series_match::apply(
+            ctx,
+            file_id,
+            show_id,
+            rows,
+            remember_folder_revision,
+            numbering,
+        )
+        .await
     }
     #[graphql(name = "testTmdbConnection")]
     async fn test_tmdb_connection(

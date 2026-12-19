@@ -7997,6 +7997,7 @@ impl LibraryScanService {
                                 warn!(library_id=%library.id, source=%group[0].match_source, %error,"TV catalogue lookup failed for scan group");
                                 outcome.error_files=group.len();
                                 outcome.unmatched_files=group.len();
+                                outcome.misses.extend(group.into_iter().map(|item| (item.media_file_id, ProviderMiss::Failed)));
                                 return outcome
                             }
                         };
@@ -8412,6 +8413,14 @@ impl LibraryScanService {
         synced_show: &mut Option<crate::graphql::entities::Show>,
         miss: &mut ProviderMiss,
     ) -> Result<Option<MatchResult>> {
+        if matches!(choice, Choice::LowConfidence) {
+            *miss = ProviderMiss::LowConfidence;
+            return Ok(None);
+        }
+        if matches!(choice, Choice::MissingEpisode) {
+            *miss = ProviderMiss::MissingEpisode;
+            return Ok(None);
+        }
         if let Choice::Review(reason) = choice {
             return Ok(Some(MatchResult {
                 hold: Some(MatchHold::Ambiguous),
@@ -8463,6 +8472,7 @@ impl LibraryScanService {
         let Some(number) = evidence.numbers.first() else {
             return Ok(None);
         };
+        *miss = ProviderMiss::NoResult;
         let target = match (choice, number) {
             (Choice::Validated(_, coordinates), _) => *coordinates
                 .get(number)
@@ -8475,7 +8485,6 @@ impl LibraryScanService {
             _ => return Ok(None),
         };
 
-        *miss = ProviderMiss::NoResult;
         let (season, episode) = (target.season, target.episode);
         let current = self.get_media_file(media_file_id).await?;
         if current.library_id.as_deref() != Some(&library.id)
@@ -11020,9 +11029,15 @@ impl LibraryScanService {
 
         if request.auto_match && existing_link.is_none() && normalized_library_type == "tv" {
             let db = self.database().await?;
-            if let Some((target, rule)) =
-                decisions::rule_target(db.pool(), &library, &media_file.path).await?
-            {
+            let rule_target = decisions::rule_target(db.pool(), &library, &media_file.path).await?;
+            if matches!(rule_target, decisions::FolderTarget::Review) {
+                return Ok(MatchResult {
+                    hold: Some(MatchHold::Ambiguous),
+                    reason: Some("The saved folder rule could not identify one available episode. Review the series and episode numbering or edit the folder rule.".into()),
+                    ..Default::default()
+                });
+            }
+            if let decisions::FolderTarget::Link(target, rule) = rule_target {
                 decisions::scan_link(
                     db.pool(),
                     library_id.clone(),

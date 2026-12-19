@@ -288,7 +288,8 @@ async fn tv_harness(auto_organize: bool) -> anyhow::Result<(Harness, Tvmaze)> {
 }
 
 #[test]
-fn series_match_scopes_preview_and_applies_only_fresh_rows() -> anyhow::Result<()> {
+fn series_match_scopes_preview_rolls_back_stale_batches_and_undoes_folder_rule()
+-> anyhow::Result<()> {
     on_big_stack("series-match", series_match_case)
 }
 
@@ -316,7 +317,7 @@ async fn series_match_case() -> anyhow::Result<()> {
     };
     let query = r#"query Review($file:String!, $show:String!){
       searchMatchSeries(fileId:$file, query:"sample", online:false){hits{showId}}
-      previewSeriesMatch(fileId:$file,showId:$show){rows{fileId revision episodeId} episodes{episodeId revision}}
+      previewSeriesMatch(fileId:$file,showId:$show){folderRevision rows{fileId revision episodeId} episodes{episodeId revision}}
     }"#;
     let vars = json!({"file":file.id,"show":show.id});
     assert!(
@@ -337,22 +338,61 @@ async fn series_match_case() -> anyhow::Result<()> {
     for (i, row) in rows.iter_mut().enumerate() {
         row["episodeRevision"] = preview["episodes"][i]["revision"].clone();
     }
-    rows[1]["revision"] = json!("expired");
-    let apply = r#"mutation Apply($file:String!, $show:String!, $rows:[SeriesMatchSelection!]!){
-      applySeriesMatch(fileId:$file,showId:$show,rows:$rows){success error}
+    let apply = r#"mutation Apply($file:String!, $show:String!, $rows:[SeriesMatchSelection!]!, $rule:String){
+      applySeriesMatch(fileId:$file,showId:$show,rows:$rows,rememberFolderRevision:$rule){success error}
     }"#;
-    let args = json!({"file":file.id,"show":show.id,"rows":rows});
+    assert!(preview["folderRevision"].is_string());
+    let args = json!({"file":file.id,"show":show.id,"rows":rows,"rule":preview["folderRevision"]});
+    for stale in [true, false] {
+        let mut changed = args.clone();
+        if stale {
+            changed["rows"][1]["revision"] = json!("expired");
+        } else {
+            changed["rule"] = json!("expired");
+        }
+        let result = h.scanner.execute_graphql(&member, apply, changed).await?;
+        assert_eq!(result["applySeriesMatch"][0]["success"], false, "{result}");
+        assert_eq!(result["applySeriesMatch"][1]["success"], false);
+        assert!(h.media_file_at(&path).await?.episode_id.is_none());
+    }
     let result = h
         .scanner
         .execute_graphql(&member, apply, args.clone())
         .await?;
     assert_eq!(result["applySeriesMatch"][0]["success"], true, "{result}");
-    assert_eq!(result["applySeriesMatch"][1]["success"], false);
+    assert_eq!(result["applySeriesMatch"][1]["success"], true);
+    assert_eq!(h.media_file_at(&path).await?.episode_id, Some(first.id));
     assert_eq!(
         h.scanner.execute_graphql(&member, apply, args).await?["applySeriesMatch"][0]["success"],
         false
     );
-    assert_eq!(h.media_file_at(&path).await?.episode_id, Some(first.id));
+    let review =
+        r#"query($id:String!){matchReview(libraryId:$id){history{batchId} rules{showId}}}"#;
+    let info = h
+        .scanner
+        .execute_graphql(&member, review, json!({"id":h.library.id}))
+        .await?;
+    let history = info["matchReview"]["history"].as_array().unwrap();
+    assert_eq!(history.len(), 3);
+    assert!(
+        history
+            .iter()
+            .all(|d| d["batchId"] == history[0]["batchId"])
+    );
+    assert_eq!(info["matchReview"]["rules"][0]["showId"], show.id);
+    h.scanner
+        .execute_graphql(
+            &member,
+            r#"mutation($id:String!,$batch:String!){undoMatches(libraryId:$id,batchId:$batch)}"#,
+            json!({"id":h.library.id,"batch":history[0]["batchId"]}),
+        )
+        .await?;
+    let info = h
+        .scanner
+        .execute_graphql(&member, review, json!({"id":h.library.id}))
+        .await?;
+    assert!(info["matchReview"]["rules"][0]["showId"].is_null());
+    assert!(h.media_file_at(&path).await?.episode_id.is_none());
     assert!(
         MediaFile::get(h.database.pool().pool(), &sibling.id)
             .await?
@@ -902,7 +942,8 @@ async fn tie_case() -> anyhow::Result<()> {
         let run = h.scan().await?;
         assert_counters_match_links(&h, &run).await?;
         assert_eq!((run.matched_count, run.unmatched_count), (0, 2));
-        assert_eq!(issues(&h, "MATCH_AMBIGUOUS").await?.len(), 2);
+        assert_eq!(issues(&h, "MATCH_AMBIGUOUS").await?.len(), 1);
+        assert_eq!(issues(&h, "MATCH_MISSING_EPISODE").await?.len(), 1);
         assert!(shows(&h).await?.is_empty());
         assert_eq!(provider.show_lookups.load(Ordering::SeqCst), 0);
     }

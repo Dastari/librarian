@@ -1,5 +1,8 @@
 //! TV decisions share one serialized transaction with the generated reciprocal link hooks.
-use super::LibraryScanService;
+use super::{
+    LibraryScanService,
+    numbering::{Number, NumberingOptions, SeriesOrder},
+};
 use crate::db::Database;
 use crate::graphql::{AuthUser, auth::AuthExt, entities::*};
 use crate::services::database::transaction_rows;
@@ -13,8 +16,19 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+// Only the exact secondary association being written by this transaction
+// may skip the inverse primary-file assignment. Nested unrelated hooks still run.
+tokio::task_local! {
+    static SECONDARY_LINK: (String, String);
+}
+pub(crate) fn is_secondary_link(episode: &str, file: &str) -> bool {
+    SECONDARY_LINK
+        .try_with(|(e, f)| e == episode && f == file)
+        .unwrap_or(false)
+}
+
 type Result<T> = std::result::Result<T, OrmPublicError>;
-fn conflict() -> OrmPublicError {
+pub(super) fn conflict() -> OrmPublicError {
     OrmPublicError::with_message(
         OrmErrorCode::Conflict,
         "Match changed or target unavailable. Refresh and review again.",
@@ -32,7 +46,7 @@ fn eq(s: &str) -> Option<StringFilter> {
 
 // Preserve case and the leading share/URI prefix. A rule covers exactly the
 // directory and one recognized season level, never an arbitrary subtree.
-fn folder(root: &str, path: &str) -> Option<String> {
+pub(super) fn folder(root: &str, path: &str) -> Option<String> {
     let root = root.replace('\\', "/");
     let path = path.replace('\\', "/");
     let prefix = format!("{}/", root.trim_end_matches('/'));
@@ -56,6 +70,10 @@ fn folder(root: &str, path: &str) -> Option<String> {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct State {
+    #[serde(default)]
+    numbering: Option<NumberingOptions>,
+    #[serde(default)]
+    secondary: Vec<String>,
     path: String,
     target: Option<String>,
     kind: Option<String>,
@@ -66,6 +84,8 @@ struct State {
 impl State {
     fn file(f: &MediaFile) -> Self {
         Self {
+            numbering: None,
+            secondary: vec![],
             path: f.path.clone(),
             target: f.episode_id.clone(),
             kind: f.match_type.clone(),
@@ -203,11 +223,13 @@ pub struct EpisodeDecisionInput {
     pub file_id: String,
     pub expected: String,
     pub episode_id: Option<String>,
+    pub extra_episode_ids: Option<Vec<String>>,
     pub lock: Option<bool>,
     pub reason: String,
 }
 #[derive(Clone, InputObject)]
 pub struct SeriesRuleInput {
+    pub numbering: Option<NumberingOptions>,
     pub folder: String,
     pub expected: String,
     pub show_id: Option<String>,
@@ -267,6 +289,31 @@ async fn apply(
             .unwrap_or_default()
     };
     let token = before.token(l, &key, head.as_ref());
+    // The expected token binds the latest decision ID. Verify that every secondary
+    // recorded there still belongs to this file before changing any links.
+    let mut before = before;
+    if let Some(f) = &file {
+        let mut ids = transaction_rows::<Episode, _>(
+            tx,
+            EpisodeWhereInput {
+                media_file_id: eq(&f.id),
+                ..Default::default()
+            },
+        )
+        .await?
+        .into_iter()
+        .map(|e| e.id)
+        .filter(|id| Some(id) != before.target.as_ref())
+        .collect::<Vec<_>>();
+        ids.sort();
+        if let Some(h) = &head {
+            let prior = State::decode(&h.result)?;
+            if prior.target == before.target && prior.secondary != ids {
+                return Err(conflict());
+            }
+        }
+        before.secondary = ids;
+    }
     let now = chrono::Utc::now().to_rfc3339();
     let (mut after, reason) = match change {
         Change::Link(i) => {
@@ -285,6 +332,13 @@ async fn apply(
             }
             (
                 State {
+                    secondary: i.extra_episode_ids.unwrap_or_else(|| {
+                        if i.episode_id == before.target {
+                            before.secondary.clone()
+                        } else {
+                            vec![]
+                        }
+                    }),
                     target: i.episode_id,
                     kind: manual.then(|| "manual".into()),
                     actor: manual.then(|| actor.into()),
@@ -314,10 +368,21 @@ async fn apply(
                 let ep = episode(tx, l, &target, "").await?;
                 let series = show(tx, l, &ep.show_id).await?;
                 validate_folder(tx, l, &dir, &ep.show_id).await?;
-                if coordinates(&before.path, &series.name) != Some((ep.season, ep.episode))
+                let decision = State::decode(&current.result)?;
+                let filter =
+                    rule_filter(&before.path, &series, decision.numbering).ok_or_else(conflict)?;
+                let candidates = tx
+                    .query::<Episode>()
+                    .filter(filter)
+                    .limit(2)
+                    .fetch_all()
+                    .await?;
+                if candidates.len() != 1
+                    || candidates[0].id != ep.id
+                    || ep.ignored == Some(true)
                     || current.id != rule
                     || before.target.is_some()
-                    || State::decode(&current.result)?.target != Some(ep.show_id)
+                    || decision.target != Some(ep.show_id)
                 {
                     return Err(conflict());
                 }
@@ -325,6 +390,7 @@ async fn apply(
             let manual = kind == "manual";
             (
                 State {
+                    secondary: vec![],
                     target: Some(target),
                     kind: Some(kind.clone()),
                     actor: manual.then(|| actor.into()),
@@ -352,6 +418,17 @@ async fn apply(
             }
             (
                 State {
+                    numbering: if i.show_id.is_some() {
+                        if i.numbering.is_some_and(|n| {
+                            n.order == SeriesOrder::Dvd
+                                || (n.order == SeriesOrder::Absolute && n.season_offset != 0)
+                        }) {
+                            return Err(conflict());
+                        }
+                        i.numbering
+                    } else {
+                        None
+                    },
                     path: i.folder,
                     target: i.show_id,
                     ..Default::default()
@@ -367,8 +444,36 @@ async fn apply(
         }
     };
     if let Some(f) = file {
+        let mut secondary = std::mem::take(&mut after.secondary);
+        secondary.sort();
+        if secondary.len() >= 32 || secondary.windows(2).any(|w| w[0] == w[1]) {
+            return Err(conflict());
+        }
         if let Some(id) = &after.target {
-            episode(tx, l, id, &f.id).await?;
+            let primary = episode(tx, l, id, &f.id).await?;
+            for extra in &secondary {
+                let e = episode(tx, l, extra, &f.id).await?;
+                if extra == id || e.show_id != primary.show_id || e.ignored == Some(true) {
+                    return Err(conflict());
+                }
+            }
+        } else if !secondary.is_empty() {
+            return Err(conflict());
+        }
+        for old in &before.secondary {
+            episode(tx, l, old, &f.id).await?;
+            if !secondary.contains(old) {
+                tx.update_by_id::<Episode>(
+                    old,
+                    UpdateEpisodeInput {
+                        media_file_id: Some(None),
+                        wanted: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .ok_or_else(conflict)?;
+            }
         }
         tx.update_by_id::<MediaFile>(
             &f.id,
@@ -382,11 +487,28 @@ async fn apply(
         )
         .await?
         .ok_or_else(conflict)?;
+        for extra in &secondary {
+            SECONDARY_LINK
+                .scope(
+                    (extra.clone(), f.id.clone()),
+                    tx.update_by_id::<Episode>(
+                        extra,
+                        UpdateEpisodeInput {
+                            media_file_id: Some(Some(f.id.clone())),
+                            wanted: Some(false),
+                            ..Default::default()
+                        },
+                    ),
+                )
+                .await?
+                .ok_or_else(conflict)?;
+        }
         after = State::file(
             &tx.find_by_id::<MediaFile>(&f.id)
                 .await?
                 .ok_or_else(conflict)?,
         );
+        after.secondary = secondary;
     } else {
         if let Some(id) = &after.target {
             show(tx, l, id).await?;
@@ -412,6 +534,64 @@ async fn apply(
     })
     .await?;
     Ok(())
+}
+
+/// Read the same decision heads used by record_batch. Avoid one read per
+/// file when previewing an entire series.
+pub(super) async fn preview_decisions(
+    tx: &mut MutationContext<'_>,
+    lib: &Library,
+    files: &[MediaFile],
+    dir: Option<&str>,
+    show_id: &str,
+) -> Result<(Vec<String>, Option<String>, Option<NumberingOptions>)> {
+    let mut keys: Vec<_> = files.iter().map(|f| format!("file/{}", f.id)).collect();
+    if let Some(dir) = dir {
+        keys.push(format!("folder/{dir}"));
+    }
+    let mut heads = std::collections::HashMap::<String, MatchDecision>::new();
+    for chunk in keys.chunks(100) {
+        for d in transaction_rows::<MatchDecision, _>(
+            tx,
+            MatchDecisionWhereInput {
+                subject: Some(StringFilter {
+                    in_list: Some(chunk.to_vec()),
+                    ..Default::default()
+                }),
+                ..scope(lib)
+            },
+        )
+        .await?
+        {
+            if heads
+                .get(&d.subject)
+                .is_none_or(|prev| prev.revision < d.revision)
+            {
+                heads.insert(d.subject.clone(), d);
+            }
+        }
+    }
+    let tokens = files
+        .iter()
+        .zip(&keys)
+        .map(|(f, key)| State::file(f).token(lib, key, heads.get(key)))
+        .collect();
+    let mut rule = None;
+    let mut saved = None;
+    if let Some(dir) = dir {
+        let key = format!("folder/{dir}");
+        let head = heads.get(&key);
+        let state = head
+            .map(|row| State::decode(&row.result))
+            .transpose()?
+            .unwrap_or_default();
+        // Replacing an existing rule belongs in Series matches.
+        if state.target.as_deref().is_none_or(|id| id == show_id) {
+            rule = Some(state.token(lib, &key, head));
+            saved = state.numbering;
+        }
+    }
+    Ok((tokens, rule, saved))
 }
 
 /// Capture this token at preview time. Never recompute it just before commit.
@@ -455,7 +635,11 @@ pub async fn record_batch(
     )
     .await
 }
-async fn authorize(tx: &mut MutationContext<'_>, actor: &AuthUser, id: &String) -> Result<Library> {
+pub(super) async fn authorize(
+    tx: &mut MutationContext<'_>,
+    actor: &AuthUser,
+    id: &String,
+) -> Result<Library> {
     let l = tx.find_by_id::<Library>(id).await?.ok_or_else(denied)?;
     if LibraryScanService::normalize_library_type(&l.library_type) != "tv" {
         return Err(denied());
@@ -494,7 +678,7 @@ async fn commit(
     }
     Ok(batch)
 }
-fn authority(actor: &AuthUser) -> DbAuthContext {
+pub(super) fn authority(actor: &AuthUser) -> DbAuthContext {
     DbAuthContext {
         user_id: Some(actor.user_id.clone()),
         actor_id: Some(actor.user_id.clone()),
@@ -893,13 +1077,19 @@ impl MatchManagementMutations {
     }
 }
 
+pub(super) enum FolderTarget {
+    Absent,
+    Review,
+    Link(String, String),
+}
+
 pub(super) async fn rule_target(
     db: &Database,
     lib: &super::LibraryRow,
     path: &str,
-) -> anyhow::Result<Option<(String, String)>> {
+) -> anyhow::Result<FolderTarget> {
     let Some(dir) = folder(&lib.path, path) else {
-        return Ok(None);
+        return Ok(FolderTarget::Absent);
     };
     let key = format!("folder/{dir}");
     let mut rows = MatchDecision::query(db.pool())
@@ -917,41 +1107,81 @@ pub(super) async fn rule_target(
         .fetch_all()
         .await?;
     let Some(row) = rows.pop() else {
-        return Ok(None);
+        return Ok(FolderTarget::Absent);
     };
-    let Some(id) = State::decode(&row.result)?.target else {
-        return Ok(None);
+    let state = State::decode(&row.result)?;
+    let Some(id) = state.target else {
+        return Ok(FolderTarget::Absent);
     };
     let Some(show) = Show::get(db.pool(), &id)
         .await?
         .filter(|s| s.library_id == lib.id && s.user_id == lib.user_id)
     else {
-        return Ok(None);
+        return Ok(FolderTarget::Review);
     };
-    let Some((season, number)) = coordinates(path, &show.name) else {
-        return Ok(None);
+    let Some(filter) = rule_filter(path, &show, state.numbering) else {
+        return Ok(FolderTarget::Review);
     };
-    let Some(ep) = Episode::query(db.pool())
-        .filter(EpisodeWhereInput {
-            show_id: eq(&id),
-            season: Some(graphql_orm::graphql::filters::IntFilter {
-                eq: Some(season),
-                ..Default::default()
-            }),
-            episode: Some(graphql_orm::graphql::filters::IntFilter {
-                eq: Some(number),
-                ..Default::default()
-            }),
+    let episodes = Episode::query(db.pool())
+        .filter(filter)
+        .limit(2)
+        .fetch_all()
+        .await?;
+    let [ep] = episodes.as_slice() else {
+        return Ok(FolderTarget::Review);
+    };
+    Ok(if ep.media_file_id.is_none() && ep.ignored != Some(true) {
+        FolderTarget::Link(ep.id.clone(), row.id)
+    } else {
+        FolderTarget::Review
+    })
+}
+
+// A rescan may apply only one unambiguous coordinate. Ranges and unsupported
+// orders require review, never a best-effort first episode.
+fn rule_filter(
+    path: &str,
+    show: &Show,
+    options: Option<NumberingOptions>,
+) -> Option<EpisodeWhereInput> {
+    let mut filter = EpisodeWhereInput {
+        show_id: eq(&show.id),
+        ..Default::default()
+    };
+    let int = |n| {
+        Some(graphql_orm::graphql::filters::IntFilter {
+            eq: Some(n),
             ..Default::default()
         })
-        .fetch_all()
-        .await?
-        .into_iter()
-        .find(|e| e.media_file_id.is_none())
-    else {
-        return Ok(None);
     };
-    Ok(Some((ep.id, row.id)))
+    let preference = options
+        .map(super::numbering::Preference::from)
+        .unwrap_or_default();
+    let offset = |n: i32| n.checked_add(preference.episode_offset).filter(|&v| v > 0);
+    match preference.order {
+        super::numbering::Order::Aired => {
+            let (season, episode) = coordinates(path, &show.name)?;
+            filter.season = int(season
+                .checked_add(preference.season_offset)
+                .filter(|&v| v >= 0)?);
+            filter.episode = int(offset(episode)?);
+        }
+        super::numbering::Order::Absolute if preference.season_offset == 0 => {
+            let parsed = super::tv_evidence::parse(&path.replace('\\', "/"));
+            let [Number::Absolute(n)] = parsed.numbers.as_slice() else {
+                return None;
+            };
+            if parsed.conflict
+                || LibraryScanService::normalize_show_title(&parsed.series.name)
+                    != LibraryScanService::normalize_show_title(&show.name)
+            {
+                return None;
+            }
+            filter.absolute_number = int(offset(*n)?);
+        }
+        _ => return None,
+    }
+    Some(filter)
 }
 fn coordinates(path: &str, name: &str) -> Option<(i32, i32)> {
     let path = path.replace('\\', "/");
@@ -1032,6 +1262,7 @@ pub(crate) async fn unmatch(db: &Database, actor: AuthUser, file: MediaFile) -> 
                         file_id: file.id,
                         expected,
                         episode_id: None,
+                        extra_episode_ids: None,
                         lock: None,
                         reason: "Unmatch episode".into(),
                     })],

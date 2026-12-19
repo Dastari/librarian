@@ -69,7 +69,7 @@ export function ManualMatchDialog({ file, libraryId, onClose, onMatched }: Manua
   return (
     <Dialog isOpen={Boolean(file)} onOpenChange={(open) => !open && onClose()} title="Match file" description={file ? file.path.split(/[\\/]/).pop() : undefined} size={series ? "lg" : "md"}>
       {error ? <p role="alert">{errorMessage(error)}</p> : file && series ? (
-        <SeriesMatcher key={file.id} fileId={file.id} suggestion={series.suggestion} onMatched={onMatched} />
+        <SeriesMatcher libraryId={libraryId} key={file.id} fileId={file.id} suggestion={series.suggestion} onMatched={onMatched} />
       ) : checking || (loading && !candidates) ? (
         <div className="grid h-40 place-items-center">
           <Spinner size={28} />

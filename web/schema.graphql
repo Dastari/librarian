@@ -4784,6 +4784,15 @@ type EpisodeConnection {
 	pageInfo: PageInfo!
 }
 
+input EpisodeDecisionInput {
+	fileId: String!
+	expected: String!
+	episodeId: String
+	extraEpisodeIds: [String!]
+	lock: Boolean
+	reason: String!
+}
+
 """
 Edge containing a node and cursor
 """
@@ -6662,6 +6671,13 @@ enum MatchMethod {
 	OLLAMA
 }
 
+type MatchReview {
+	files: [ReviewedFile!]!
+	rules: [ReviewedFolder!]!
+	history: [ReviewedDecision!]!
+	shows: [ReviewedShow!]!
+}
+
 """
 One file of a download, and what a person says it is.
 """
@@ -7665,9 +7681,6 @@ input MovieWhereInput {
 }
 
 type Mutation {
-  editMatches(libraryId: String!, links: [EpisodeDecisionInput!]!, rules: [SeriesRuleInput!]!): String!
-  undoMatches(libraryId: String!, batchId: String!): String!
-	applySeriesMatch(fileId: String!, showId: String!, rows: [SeriesMatchSelection!]!): [SeriesMatchOutcome!]!
 	"""
 	Show one of the pictures the provider lists (`artworkOptions`) and lock it, so a metadata
 	refresh keeps it.
@@ -7704,6 +7717,7 @@ type Mutation {
 	"""
 	moveLibrary(input: MoveLibraryInput!): MoveLibraryResult!
 	reconnectLibraryPath(path: String!): NetworkPathConfigPayload!
+	applySeriesMatch(fileId: String!, showId: String!, rows: [SeriesMatchSelection!]!, rememberFolderRevision: String, numbering: NumberingOptions): [SeriesMatchOutcome!]!
 	testTmdbConnection(input: TestTmdbConnectionInput!): TestTmdbConnectionResult!
 	scanLibrary(id: String!): ScanLibraryResult!
 	analyzeMediaFile(mediaFileId: String!, path: String!): AnalyzeMediaFileResult!
@@ -8086,6 +8100,8 @@ type Mutation {
 	Connect to one news server, sign in and make one request. Administrators only.
 	"""
 	testUsenetServer(id: String!): UsenetServerTestResult!
+	editMatches(libraryId: String!, links: [EpisodeDecisionInput!]!, rules: [SeriesRuleInput!]!): String!
+	undoMatches(libraryId: String!, batchId: String!): String!
 	"""
 	Create one Library record
 	"""
@@ -11402,6 +11418,12 @@ input NotificationWhereInput {
 	not: NotificationWhereInput
 }
 
+input NumberingOptions {
+	order: SeriesOrder!
+	seasonOffset: Int!
+	episodeOffset: Int!
+}
+
 type OllamaConnectionResult {
 	success: Boolean!
 	models: [String!]!
@@ -13055,9 +13077,6 @@ input QualityProfileWhereInput {
 }
 
 type Query {
-  matchReview(libraryId: String!): MatchReview!
-	searchMatchSeries(fileId: String!, query: String!, online: Boolean!): SeriesSearch
-	previewSeriesMatch(fileId: String!, showId: String!): SeriesPreview!
 	"""
 	True if no admin user exists yet (first-time setup required).
 	"""
@@ -13139,6 +13158,8 @@ type Query {
 	Small public poster selection from the TV guide for the sign-in scene.
 	"""
 	showcaseArtwork(limit: Int! = 12): [ShowcaseArtwork!]!
+	searchMatchSeries(fileId: String!, query: String!, online: Boolean!): SeriesSearch
+	previewSeriesMatch(fileId: String!, showId: String!, numbering: NumberingOptions): SeriesPreview!
 	"""
 	Every picture a title has and what each shows, without asking any provider. Readable by
 	the title's owner and administrators.
@@ -13255,6 +13276,7 @@ type Query {
 	old (`refreshAfterSeconds`). Credentials and URL secrets never appear in it.
 	"""
 	systemHealth(refresh: Boolean): SystemHealthReport!
+	matchReview(libraryId: String!): MatchReview!
 	"""
 	List Library records
 	"""
@@ -15551,6 +15573,12 @@ type RematchSourceResult {
 	error: String
 }
 
+type RememberedNumbering {
+	order: SeriesOrder!
+	seasonOffset: Int!
+	episodeOffset: Int!
+}
+
 input ResetPasswordWithLinkInput {
 	token: String!
 	newPassword: String!
@@ -15569,6 +15597,45 @@ type ResumeShelf {
 	complete: Boolean!
 	scannedCount: Int!
 	error: String
+}
+
+type ReviewedDecision {
+	batchId: String!
+	actorId: String!
+	recordedAt: String!
+	subject: String!
+	reason: String!
+	prior: String
+	result: String
+	locked: Boolean!
+	current: Boolean!
+}
+
+type ReviewedEpisode {
+	episodeId: String!
+	season: Int!
+	episode: Int!
+}
+
+type ReviewedFile {
+	fileId: String!
+	path: String!
+	expected: String!
+	episodeId: String
+	locked: Boolean!
+	suspect: Boolean!
+}
+
+type ReviewedFolder {
+	folder: String!
+	expected: String!
+	showId: String
+}
+
+type ReviewedShow {
+	showId: String!
+	name: String!
+	episodes: [ReviewedEpisode!]!
 }
 
 type RssFeed {
@@ -16524,6 +16591,7 @@ type SeriesFile {
 	path: String!
 	revision: String!
 	episodeId: String
+	episodeIds: [String!]!
 	reason: String!
 	excluded: Boolean!
 }
@@ -16551,18 +16619,35 @@ input SeriesMatchSelection {
 	revision: String!
 	episodeId: String!
 	episodeRevision: String!
+	extraEpisodeIds: [String!]
+	extraEpisodeRevisions: [String!]
+}
+
+enum SeriesOrder {
+	AIRED
+	ABSOLUTE
+	DVD
 }
 
 type SeriesPreview {
 	folder: String!
+	folderRevision: String
+	rememberedNumbering: RememberedNumbering
 	rows: [SeriesFile!]!
 	episodes: [SeriesEpisode!]!
 }
 
+input SeriesRuleInput {
+	numbering: NumberingOptions
+	folder: String!
+	expected: String!
+	showId: String
+}
+
 type SeriesSearch {
 	suggestion: String!
-	notices: [String!]!
 	hits: [SeriesHit!]!
+	notices: [String!]!
 }
 
 type ServerRelease {
@@ -22779,64 +22864,4 @@ schema {
 	query: Query
 	mutation: Mutation
 	subscription: Subscription
-}
-
-input EpisodeDecisionInput {
-  fileId: String!
-  expected: String!
-  episodeId: String
-  lock: Boolean
-  reason: String!
-}
-
-input SeriesRuleInput {
-  folder: String!
-  expected: String!
-  showId: String
-}
-
-type MatchReview {
-  files: [ReviewedFile!]!
-  rules: [ReviewedFolder!]!
-  history: [ReviewedDecision!]!
-  shows: [ReviewedShow!]!
-}
-
-type ReviewedFile {
-  fileId: String!
-  path: String!
-  expected: String!
-  episodeId: String
-  locked: Boolean!
-  suspect: Boolean!
-}
-
-type ReviewedFolder {
-  folder: String!
-  expected: String!
-  showId: String
-}
-
-type ReviewedShow {
-  showId: String!
-  name: String!
-  episodes: [ReviewedEpisode!]!
-}
-
-type ReviewedEpisode {
-  episodeId: String!
-  season: Int!
-  episode: Int!
-}
-
-type ReviewedDecision {
-  batchId: String!
-  actorId: String!
-  recordedAt: String!
-  subject: String!
-  reason: String!
-  prior: String
-  result: String
-  locked: Boolean!
-  current: Boolean!
 }

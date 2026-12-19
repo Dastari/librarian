@@ -23,8 +23,16 @@ pub struct SeriesSearch {
 #[derive(SimpleObject)]
 pub struct SeriesPreview {
     folder: String,
+    folder_revision: Option<String>,
+    remembered_numbering: Option<RememberedNumbering>,
     rows: Vec<SeriesFile>,
     episodes: Vec<SeriesEpisode>,
+}
+#[derive(SimpleObject)]
+struct RememberedNumbering {
+    order: numbering::SeriesOrder,
+    season_offset: i32,
+    episode_offset: i32,
 }
 #[derive(SimpleObject)]
 struct SeriesFile {
@@ -32,6 +40,7 @@ struct SeriesFile {
     path: String,
     revision: String,
     episode_id: Option<String>,
+    episode_ids: Vec<String>,
     reason: String,
     excluded: bool,
 }
@@ -48,6 +57,8 @@ pub struct Selection {
     revision: String,
     episode_id: String,
     episode_revision: String,
+    extra_episode_ids: Option<Vec<String>>,
+    extra_episode_revisions: Option<Vec<String>>,
 }
 #[derive(SimpleObject)]
 #[graphql(name = "SeriesMatchOutcome")]
@@ -171,23 +182,13 @@ impl SeriesQueries {
         ctx: &Context<'_>,
         file_id: String,
         show_id: String,
+        numbering: Option<numbering::NumberingOptions>,
     ) -> GqlResult<SeriesPreview> {
         let (file, lib) = scope(ctx, &file_id).await?;
-        preview(ctx.data::<Database>()?, &file, &lib, &show_id).await
+        preview(ctx.data::<Database>()?, &file, &lib, &show_id, numbering).await
     }
 }
 
-fn folder(path: &str) -> &str {
-    let Some((parent, _)) = path.rsplit_once(['/', '\\']) else {
-        return "";
-    };
-    if let Some((root, last)) = parent.rsplit_once(['/', '\\'])
-        && LibraryScanService::season_folder_number(last).is_some()
-    {
-        return root;
-    }
-    parent
-}
 fn protected(f: &MediaFile) -> bool {
     f.episode_id.is_some()
         || f.movie_id.is_some()
@@ -196,21 +197,6 @@ fn protected(f: &MediaFile) -> bool {
         || f.match_type
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case("manual"))
-}
-fn revision(f: &MediaFile) -> String {
-    hex::encode(Sha256::digest(
-        serde_json::json!([
-            f.id,
-            f.path,
-            f.library_id,
-            f.updated_at,
-            f.size,
-            f.file_modified_at,
-            f.episode_id,
-            f.match_type
-        ])
-        .to_string(),
-    ))
 }
 fn episode_revision(e: &Episode) -> String {
     hex::encode(Sha256::digest(
@@ -231,6 +217,7 @@ async fn preview(
     anchor: &MediaFile,
     lib: &Library,
     show_id: &str,
+    options: Option<numbering::NumberingOptions>,
 ) -> GqlResult<SeriesPreview> {
     if LibraryScanService::normalize_library_type(&lib.library_type) != "tv" {
         return Err("TV library required".into());
@@ -239,13 +226,10 @@ async fn preview(
         .await?
         .filter(|s| s.library_id == lib.id && s.user_id == lib.user_id)
         .ok_or("Series unavailable")?;
-    let root = folder(&anchor.path);
+    let root = decisions::folder(&lib.path, &anchor.path);
     let mut files = vec![anchor.clone()];
-    if !root.is_empty()
-        && root != lib.path.trim_end_matches(['/', '\\'])
-        && Path::new(root).starts_with(Path::new(&lib.path))
-    {
-        let prefix = &anchor.path[..root.len() + 1];
+    if let Some(dir) = root.as_deref() {
+        let prefix = &anchor.path[..dir.len() + 1];
         let mut offset = 0;
         loop {
             let page = MediaFile::query(db.pool())
@@ -262,10 +246,10 @@ async fn preview(
                 .fetch_all()
                 .await?;
             let len = page.len();
-            files.extend(
-                page.into_iter()
-                    .filter(|f| f.id != anchor.id && folder(&f.path) == root),
-            );
+            files
+                .extend(page.into_iter().filter(|f| {
+                    f.id != anchor.id && decisions::folder(&lib.path, &f.path) == root
+                }));
             if len < PAGE as usize {
                 break;
             }
@@ -302,33 +286,49 @@ async fn preview(
     let available = |e: &Episode| {
         e.media_file_id.is_none() && e.ignored != Some(true) && !occupied.contains(&e.id)
     };
+    let (files, revisions, folder_revision, saved) = {
+        let library = lib.clone();
+        let folder = root.clone();
+        let series = show_id.to_owned();
+        db.transaction_with_auth(TransactionMode::Default, None, move |tx| {
+            Box::pin(async move {
+                let (tokens, rule, saved) =
+                    decisions::preview_decisions(tx, &library, &files, folder.as_deref(), &series)
+                        .await?;
+                Ok((files, tokens, rule, saved))
+            })
+        })
+        .await?
+    };
+    let proposals = numbering::preview_files(&files, &episodes, options.or(saved));
     let mut rows = vec![];
-    for f in files {
-        let hint = LibraryScanService::parse_episode_hint(&f.path);
-        let mut matches = episodes
-            .iter()
-            .filter(|e| Some(e.season) == hint.season && Some(e.episode) == hint.episode);
+    for ((f, revision), proposal) in files.into_iter().zip(revisions).zip(proposals) {
         let mut row = SeriesFile {
             file_id: f.id.clone(),
             path: f.path.clone(),
-            revision: revision(&f),
+            revision,
             episode_id: None,
+            episode_ids: vec![],
             excluded: protected(&f),
             reason: String::new(),
         };
         row.reason = if row.excluded {
-            "Already linked · protected".into()
-        } else if let Some(e) = matches.next() {
-            if matches.next().is_some() {
-                "Ambiguous episode number".into()
-            } else if !available(e) {
-                "Episode already linked or ignored".into()
-            } else {
-                row.episode_id = Some(e.id.clone());
-                format!("Season {} · episode {} from path", e.season, e.episode)
-            }
+            "Already linked or manually protected".into()
         } else {
-            "No unique season and episode in this series".into()
+            match proposal {
+                Err(reason) => reason.description().into(),
+                Ok(ids) if ids.is_empty() => "No matching episode".into(),
+                Ok(ids)
+                    if ids
+                        .iter()
+                        .all(|id| episodes.iter().any(|e| e.id == *id && available(e))) =>
+                {
+                    row.episode_id = ids.first().cloned();
+                    row.episode_ids = ids;
+                    "Episode numbering from path".into()
+                }
+                Ok(_) => "Episode already linked or ignored".into(),
+            }
         };
         rows.push(row)
     }
@@ -347,7 +347,13 @@ async fn preview(
         })
         .collect();
     Ok(SeriesPreview {
-        folder: root.into(),
+        folder: root.unwrap_or_default(),
+        folder_revision,
+        remembered_numbering: saved.map(|o| RememberedNumbering {
+            order: o.order,
+            season_offset: o.season_offset,
+            episode_offset: o.episode_offset,
+        }),
         rows,
         episodes,
     })
@@ -358,123 +364,123 @@ pub async fn apply(
     file_id: String,
     show_id: String,
     rows: Vec<Selection>,
+    remember_folder_revision: Option<String>,
+    numbering: Option<numbering::NumberingOptions>,
 ) -> GqlResult<Vec<Outcome>> {
-    static APPLY: Mutex<()> = Mutex::const_new(());
     if rows.is_empty() || rows.len() > 200 {
         return Err("Select 1–200 files".into());
     }
-    let _guard = APPLY.lock().await;
-    let user = ctx.require_member()?;
-    let (anchor, lib) = scope(ctx, &file_id).await?;
+    let user = ctx.require_member()?.clone();
+    let (_, lib) = scope(ctx, &file_id).await?;
     let db = ctx.data::<Database>()?;
-    let plan = preview(db, &anchor, &lib, &show_id).await?;
     let service = ctx
         .data::<Arc<ServicesManager>>()?
         .get_library_scan()
         .await
         .ok_or("Scanner unavailable")?;
-    // As in match_media_file, generated MediaFile writes require the library service identity.
-    let writer = service.system_auth_user(Some(&lib.user_id)).await?;
-    let mut results = vec![];
-    for r in &rows {
-        let result: GqlResult<()> = async {
-            if rows
-                .iter()
-                .filter(|s| s.file_id == r.file_id || s.episode_id == r.episode_id)
-                .count()
-                != 1
-            {
-                return Err("Duplicate file or episode".into());
-            }
-            let f = authorized_media_file(ctx, &r.file_id).await?;
-            if protected(&f)
-                || revision(&f) != r.revision
-                || !plan
-                    .rows
-                    .iter()
-                    .any(|p| p.file_id == r.file_id && !p.excluded && p.revision == r.revision)
-                || !plan
-                    .episodes
-                    .iter()
-                    .any(|e| e.episode_id == r.episode_id && e.revision == r.episode_revision)
-            {
-                return Err("Preview changed · review again".into());
-            }
-            let e = Episode::get(db.pool(), &r.episode_id)
-                .await?
-                .ok_or("Episode unavailable")?;
-            if e.show_id != show_id
-                || episode_revision(&e) != r.episode_revision
-                || !MediaFile::query(db.pool())
-                    .filter(MediaFileWhereInput {
-                        episode_id: eq(&e.id),
-                        ..Default::default()
-                    })
-                    .limit(1)
-                    .fetch_all()
-                    .await?
-                    .is_empty()
-            {
-                return Err("Episode changed · review again".into());
-            }
-            commit_link(&service, &writer, &user.user_id, &lib.id, &f, &e).await?;
-            Ok(())
-        }
+    let targets: Vec<_> = rows
+        .iter()
+        .map(|r| (r.file_id.clone(), r.episode_id.clone()))
+        .collect();
+    let result = db
+        .transaction_with_auth(
+            TransactionMode::StateMachine,
+            Some(&decisions::authority(&user)),
+            move |tx| {
+                Box::pin(async move {
+                    let library = decisions::authorize(tx, &user, &lib.id).await?;
+                    let anchor = tx
+                        .find_by_id::<MediaFile>(&file_id)
+                        .await?
+                        .filter(|f| f.library_id.as_ref() == Some(&library.id))
+                        .ok_or_else(decisions::conflict)?;
+                    let root = decisions::folder(&library.path, &anchor.path);
+                    let mut links = Vec::with_capacity(rows.len());
+                    let mut seen = HashSet::new();
+                    for row in rows {
+                        let file = tx
+                            .find_by_id::<MediaFile>(&row.file_id)
+                            .await?
+                            .filter(|f| f.library_id.as_ref() == Some(&library.id) && !protected(f))
+                            .ok_or_else(decisions::conflict)?;
+                        if file.id != anchor.id
+                            && (root.is_none()
+                                || decisions::folder(&library.path, &file.path) != root)
+                        {
+                            return Err(decisions::conflict());
+                        }
+                        let extras = row.extra_episode_ids.unwrap_or_default();
+                        let revisions = row.extra_episode_revisions.unwrap_or_default();
+                        if extras.len() != revisions.len() || extras.len() >= 32 {
+                            return Err(decisions::conflict());
+                        }
+                        for (id, expected) in
+                            std::iter::once((&row.episode_id, &row.episode_revision))
+                                .chain(extras.iter().zip(&revisions))
+                        {
+                            if !seen.insert(id.clone()) {
+                                return Err(decisions::conflict());
+                            }
+                            let episode = tx
+                                .find_by_id::<Episode>(id)
+                                .await?
+                                .ok_or_else(decisions::conflict)?;
+                            if episode.show_id != show_id
+                                || episode.ignored == Some(true)
+                                || episode.media_file_id.is_some()
+                                || episode_revision(&episode) != *expected
+                                || !tx
+                                    .query::<MediaFile>()
+                                    .filter(MediaFileWhereInput {
+                                        episode_id: eq(id),
+                                        ..Default::default()
+                                    })
+                                    .limit(1)
+                                    .fetch_all()
+                                    .await?
+                                    .is_empty()
+                            {
+                                return Err(decisions::conflict());
+                            }
+                        }
+                        links.push(decisions::EpisodeDecisionInput {
+                            file_id: row.file_id,
+                            expected: row.revision,
+                            episode_id: Some(row.episode_id),
+                            extra_episode_ids: Some(extras),
+                            lock: Some(true),
+                            reason: "Reviewed series match".into(),
+                        });
+                    }
+                    let mut rules = vec![];
+                    if let Some(expected) = remember_folder_revision {
+                        rules.push(decisions::SeriesRuleInput {
+                            folder: root.ok_or_else(decisions::conflict)?,
+                            expected,
+                            show_id: Some(show_id),
+                            numbering,
+                        });
+                    }
+                    decisions::record_batch(tx, &user, &library.id, links, rules).await
+                })
+            },
+        )
         .await;
-        results.push(Outcome {
-            file_id: r.file_id.clone(),
+    let mut outcomes = vec![];
+    for (file_id, episode_id) in targets {
+        if result.is_ok() {
+            service
+                .close_review_issues(&file_id, "Episode", &episode_id)
+                .await;
+        }
+        outcomes.push(Outcome {
+            file_id,
             success: result.is_ok(),
-            error: result.err().map(|e| e.message),
+            error: result
+                .as_ref()
+                .err()
+                .map(|_| "Batch not saved. Refresh the preview and check for conflicts.".into()),
         });
     }
-    Ok(results)
-}
-
-// History integration point. Keep protection in the generated write predicate too.
-async fn commit_link(
-    service: &LibraryScanService,
-    writer: &AuthUser,
-    actor: &str,
-    library_id: &str,
-    file: &MediaFile,
-    episode: &Episode,
-) -> GqlResult<()> {
-    use serde_json::json;
-    let updated = file
-        .updated_at
-        .as_ref()
-        .map_or_else(|| json!({"isNull":true}), |v| json!({"eq":v}));
-    let variables = json!({
-        "condition":{
-            "id":{"eq":file.id}, "path":{"eq":file.path}, "libraryId":{"eq":library_id},
-            "updatedAt":updated, "episodeId":{"isNull":true}, "movieId":{"isNull":true},
-            "trackId":{"isNull":true}, "chapterId":{"isNull":true}
-        },
-        "input":{
-            "episodeId":episode.id, "matchType":"manual", "matchedByUserId":actor,
-            "matchConfirmedAt":Utc::now().to_rfc3339_opts(SecondsFormat::Millis,true)
-        }
-    });
-    let result = service.execute_mutation(writer, r#"
-        mutation LinkReviewedEpisode($condition: MediaFileWhereInput!, $input: UpdateMediaFileInput!) {
-            updateMediaFiles(where: $condition, input: $input) { success error affectedCount }
-        }"#, variables).await.map_err(|_|"Link failed · refresh before retrying")?;
-    if result["updateMediaFiles"]["affectedCount"] != 1 {
-        return Err("Preview changed · review again".into());
-    }
-    service
-        .close_review_issues(&file.id, "Episode", &episode.id)
-        .await;
-    Ok(())
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn groups_only_immediate_seasons() {
-        assert_eq!(folder("/TV/Sample/Season 02/01.mkv"), "/TV/Sample");
-        assert_eq!(folder("/TV/Sample/Specials/01.mkv"), "/TV/Sample");
-        assert_ne!(folder("/TV/Sample/Extras/01.mkv"), "/TV/Sample");
-        assert_eq!(folder(r"C:\TV\Sample\S01\01.mkv"), r"C:\TV\Sample");
-    }
+    Ok(outcomes)
 }

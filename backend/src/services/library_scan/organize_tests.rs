@@ -1922,3 +1922,130 @@ async fn decisions_case() -> anyhow::Result<()> {
     assert!(path.exists());
     h.stop().await
 }
+
+#[test]
+fn decisions_multi_episode_rescan_correct_undo_unlink() -> anyhow::Result<()> {
+    on_big_stack("multi-episode", multi_episode_case)
+}
+async fn multi_episode_case() -> anyhow::Result<()> {
+    use serde_json::json;
+    let h = Harness::new("tv", TV_DEFAULT_NAMING_PATTERN, false).await?;
+    let series = h.show("Fixture Example", None).await?;
+    let first = h.episode(&series, 1, 1, "First").await?;
+    let second = h.episode(&series, 1, 2, "Second").await?;
+    let path = h.write("Alternate/Season 01/S01E01-E02.mkv", b"synthetic");
+    let file = h.known_file(&path, None, None).await?;
+    let schema = crate::graphql::build_schema(h.database.pool().clone(), (), h.services.clone());
+    let request = |doc: &str, vars: serde_json::Value, user: String| {
+        let actor = AuthUser {
+            user_id: user.clone(),
+            role: Some("member".into()),
+            email: None,
+        };
+        schema.execute(
+            Request::new(doc)
+                .variables(Variables::from_json(vars))
+                .data(actor)
+                .data(AuthSubject::from_parts(
+                    user,
+                    vec!["member".into()],
+                    vec![],
+                    None,
+                )),
+        )
+    };
+    let query = "query($id:String!){matchReview(libraryId:$id){files{expected} rules{folder expected} history{batchId}}}";
+    let owner = h.library.user_id.clone();
+    let vars = json!({"id":h.library.id});
+    assert!(
+        !request(query, vars.clone(), Uuid::new_v4().to_string())
+            .await
+            .errors
+            .is_empty()
+    );
+    let response = request(query, vars.clone(), owner.clone()).await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    let data = response.data.into_json()?;
+    let review = &data["matchReview"];
+    let mutation = "mutation($id:String!,$links:[EpisodeDecisionInput!]!,$rules:[SeriesRuleInput!]!){editMatches(libraryId:$id,links:$links,rules:$rules)}";
+
+    let mut args = json!({"id":h.library.id,"links":[{"fileId":file.id,"expected":review["files"][0]["expected"],"episodeId":first.id,"extraEpisodeIds":[second.id],"reason":"Double episode"}],"rules":[]});
+    let mut invalid = args.clone();
+    invalid["links"][0]["extraEpisodeIds"] = json!([first.id]);
+    assert!(
+        !request(mutation, invalid, owner.clone())
+            .await
+            .errors
+            .is_empty()
+    );
+    assert!(h.media_file_at(&path).await?.episode_id.is_none());
+    let result = request(mutation, args.clone(), owner.clone()).await;
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    h.scan().await?;
+    assert_eq!(
+        h.media_file_at(&path).await?.episode_id.as_ref(),
+        Some(&first.id)
+    );
+    let pool = h.database.pool().pool();
+    assert_eq!(
+        Episode::get(pool, &second.id)
+            .await?
+            .unwrap()
+            .media_file_id
+            .as_ref(),
+        Some(&file.id)
+    );
+    let refreshed = request(query, vars, owner.clone()).await.data.into_json()?;
+    args["links"][0]["expected"] = refreshed["matchReview"]["files"][0]["expected"].clone();
+    args["links"][0]["episodeId"] = json!(second.id);
+    args["links"][0]["extraEpisodeIds"] = json!([]);
+    let corrected = request(mutation, args, owner.clone()).await;
+    assert!(corrected.errors.is_empty(), "{:?}", corrected.errors);
+    assert!(
+        Episode::get(pool, &first.id)
+            .await?
+            .unwrap()
+            .media_file_id
+            .is_none()
+    );
+    assert_eq!(
+        h.media_file_at(&path).await?.episode_id.as_ref(),
+        Some(&second.id)
+    );
+    let restored = request(
+        "mutation($id:String!,$batch:String!){undoMatches(libraryId:$id,batchId:$batch)}",
+        json!({"id":h.library.id,"batch":corrected.data.into_json()?["editMatches"]}),
+        owner.clone(),
+    )
+    .await;
+    assert!(restored.errors.is_empty(), "{:?}", restored.errors);
+    assert_eq!(
+        h.media_file_at(&path).await?.episode_id.as_ref(),
+        Some(&first.id)
+    );
+    assert_eq!(
+        Episode::get(pool, &second.id)
+            .await?
+            .unwrap()
+            .media_file_id
+            .as_ref(),
+        Some(&file.id)
+    );
+    let cleared = request(
+        "mutation($id:String!){unmatchMediaFile(mediaFileId:$id){success}}",
+        json!({"id":file.id}),
+        owner,
+    )
+    .await;
+    assert!(cleared.errors.is_empty(), "{:?}", cleared.errors);
+    for id in [&first.id, &second.id] {
+        assert!(
+            Episode::get(pool, id)
+                .await?
+                .unwrap()
+                .media_file_id
+                .is_none()
+        );
+    }
+    h.stop().await
+}
