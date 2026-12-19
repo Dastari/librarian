@@ -765,10 +765,13 @@ async fn provider_case() -> anyhow::Result<()> {
                 &mut None,
             )
             .await?;
+        let retry = retry.context("missing episode must explain why the retry failed")?;
+        assert!(!retry.success && retry.matched_id.is_none() && retry.hold.is_none());
         assert_eq!(
-            retry.and_then(|result| result.hold),
-            Some(MatchHold::Ambiguous)
+            retry.reason.as_deref(),
+            Some("The selected series has no matching episode.")
         );
+        assert!(h.media_file_at(&unknown).await?.episode_id.is_none());
     }
     assert_eq!(shows(&h).await?.len(), 1);
     h.stop().await

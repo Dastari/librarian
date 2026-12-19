@@ -8388,6 +8388,13 @@ impl LibraryScanService {
         } else {
             self.select_tv_group(&[match_source]).await?
         };
+        // A single retry has no scan summary to carry the per-file diagnostic.
+        if matches!(choice, Choice::MissingEpisode) {
+            return Ok(Some(MatchResult {
+                reason: Some(ProviderMiss::MissingEpisode.diagnostic().1.to_owned()),
+                ..Default::default()
+            }));
+        }
         self.match_tv_choice(
             &choice,
             library,
