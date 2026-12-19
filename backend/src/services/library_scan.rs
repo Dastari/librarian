@@ -68,6 +68,7 @@ mod progress;
 mod reconcile;
 #[cfg(test)]
 mod reliability_tests;
+pub(crate) mod series_match;
 mod watch;
 
 use progress::ScanProgress;
