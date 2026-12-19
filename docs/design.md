@@ -665,6 +665,9 @@ If metadata exists and produces a match, filename parsing is skipped entirely. T
 
 This 3-tier approach handles cases where files were incorrectly renamed. The `original_name` is preserved in the database and used as a fallback when current filename matching fails.
 
+### Q7a: When can a TV search create a show?
+**Answer:** Compare the group's distinct episode requests with provider catalogues before import. Require consistent series identity and unique episode coverage. Hold competing identities or conflicting evidence for review. Provider failures leave files available for retry. Only persisted links count. Protect manual matches (Q9b). Preview all targets for a range, retaining the existing first-episode link until storage supports multiple links. Use aired numbers by default. Alternate orders require explicit data, and folder settings take precedence over series defaults. Offsets never roll into another season.
+
 ### Q8: What happens when no library matches are found?
 **Answer:** Return a non-success `matchMediaFile` result with reason text. The `media_files` row remains unmatched and can be manually matched later.
 

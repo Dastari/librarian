@@ -1340,7 +1340,15 @@ async fn provider_import_case() -> anyhow::Result<()> {
     // S01E03 exists only in the similarly named show, which the import did not create.
     assert!(
         h.scanner
-            .find_episode_match(&library.id, &show.id, "Fallout.S01E03.mkv")
+            .find_episode_match(
+                &library.id,
+                &show.id,
+                tv_selection::Target {
+                    season: 1,
+                    episode: 3,
+                    provider_id: None
+                }
+            )
             .await?
             .is_none()
     );
