@@ -29,6 +29,7 @@ use crate::services::graphql::subscriptions::{
     BackupSubscriptions, FilesystemSubscriptions, SessionSubscriptions,
     SourceCapabilitySubscriptions, TorrentSubscriptions as TorrentRuntimeSubscriptions,
 };
+use crate::services::library_scan::series_match::SeriesQueries;
 use crate::services::manager::ServicesManager;
 use crate::services::metadata::providers::{MetadataServiceConfig, create_metadata_service};
 
@@ -134,7 +135,7 @@ macro_rules! librarian_schema_roots {
         // Written only by the capacity job (Q146): a client must not fake a reading.
         StorageVolume,
     ],
-    extra_query_types: [ArtworkQueries, FilesystemQueries, ServerConnectionQueries, DownloadsMoveQueries, SourceCustomQueries, BackupQueries, ContentStatusQueries, ResumeQueries, SourceCapabilityQueries, GenreQueries, StatisticsQueries, ServerUpdateQueries, AcquisitionReadinessQueries, MonitoringQueries, SystemHealthQueries],
+    extra_query_types: [SeriesQueries, ArtworkQueries, FilesystemQueries, ServerConnectionQueries, DownloadsMoveQueries, SourceCustomQueries, BackupQueries, ContentStatusQueries, ResumeQueries, SourceCapabilityQueries, GenreQueries, StatisticsQueries, ServerUpdateQueries, AcquisitionReadinessQueries, MonitoringQueries, SystemHealthQueries],
     extra_mutation_types: [ArtworkMutations, AuthMutations, FilesystemMutations, LibraryScanMutations, TorrentClientMutations, MovieMetadataMutations, PersonMetadataMutations, ShowMetadataMutations, AlbumMetadataMutations, AudiobookMetadataMutations, SourceCustomMutations, CastMutations, BackupMutations, AutoDownloadMutations, QualityMutations, NotificationFeedMutations, MaintenanceMutations, FeedMutations, RecommendationMutations, ServerConnectionMutations, DownloadsMoveMutations, SubtitleActionMutations, DeviceActionMutations, ServerUpdateMutations, AccountMutations, ProtectedActionMutations, MonitoringMutations, UsenetMutations],
     extra_subscription_types: [BackupSubscriptions, FilesystemSubscriptions, TorrentRuntimeSubscriptions, SessionSubscriptions, SourceCapabilitySubscriptions],
         }
