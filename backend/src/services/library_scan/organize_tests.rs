@@ -515,16 +515,26 @@ impl Harness {
     }
 
     async fn media_files(&self) -> anyhow::Result<Vec<MediaFile>> {
-        Ok(MediaFile::query(self.database.pool().pool())
-            .filter(MediaFileWhereInput {
-                library_id: Some(StringFilter {
-                    eq: Some(self.library.id.clone()),
+        let mut files = Vec::new();
+        loop {
+            let rows = MediaFile::query(self.database.pool().pool())
+                .filter(MediaFileWhereInput {
+                    library_id: Some(StringFilter {
+                        eq: Some(self.library.id.clone()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                ..Default::default()
-            })
-            .fetch_all()
-            .await?)
+                })
+                .offset(files.len() as i64)
+                .limit(100)
+                .fetch_all()
+                .await?;
+            let last = rows.len() < 100;
+            files.extend(rows);
+            if last {
+                return Ok(files);
+            }
+        }
     }
 
     async fn media_file_at(&self, path: &Path) -> anyhow::Result<MediaFile> {

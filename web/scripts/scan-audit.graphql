@@ -1,0 +1,26 @@
+query AuditScope($library: String!, $run: String!) {
+  library(id: $library) { id scanning }
+  libraryScanRun(id: $run) {
+    id libraryId status discoveredCount matchedCount unmatchedCount
+  }
+}
+
+query AuditFiles($library: String!, $offset: Int!) {
+  mediaFiles(where: {libraryId: {eq: $library}}, orderBy: [{path: ASC}],
+    page: {offset: $offset, limit: 100}) {
+    edges { node {
+      id libraryId relativePath matchType matchConfirmedAt
+      episodeId movieId trackId chapterId
+      episode { showId show { libraryId } }
+    } }
+    pageInfo { hasNextPage totalCount }
+  }
+}
+
+query AuditIssues($library: String!, $run: String!, $offset: Int!) {
+  libraryScanIssues(where: {libraryId: {eq: $library}, scanRunId: {eq: $run}},
+    page: {offset: $offset, limit: 100}) {
+    edges { node { id libraryId scanRunId mediaFileId issueCode resolvedAt } }
+    pageInfo { hasNextPage totalCount }
+  }
+}
