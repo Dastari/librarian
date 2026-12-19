@@ -980,6 +980,37 @@ fn coordinates(path: &str, name: &str) -> Option<(i32, i32)> {
     None
 }
 
+pub(crate) async fn unmatch(db: &Database, actor: AuthUser, file: MediaFile) -> anyhow::Result<()> {
+    db.transaction_with_auth(
+        TransactionMode::StateMachine,
+        Some(&authority(&actor)),
+        move |tx| {
+            Box::pin(async move {
+                let l = authorize(tx, &actor, file.library_id.as_ref().ok_or_else(denied)?).await?;
+                let head = latest(tx, &l, &format!("file/{}", file.id)).await?;
+                let expected =
+                    State::file(&file).token(&l, &format!("file/{}", file.id), head.as_ref());
+                commit(
+                    tx,
+                    &l,
+                    &actor.user_id,
+                    vec![Change::Link(EpisodeDecisionInput {
+                        file_id: file.id,
+                        expected,
+                        episode_id: None,
+                        lock: None,
+                        reason: "Unmatch episode".into(),
+                    })],
+                )
+                .await?;
+                Ok(())
+            })
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1012,35 +1043,4 @@ mod tests {
             assert_eq!(coordinates(path, "Example"), None)
         }
     }
-}
-
-pub(crate) async fn unmatch(db: &Database, actor: AuthUser, file: MediaFile) -> anyhow::Result<()> {
-    db.transaction_with_auth(
-        TransactionMode::StateMachine,
-        Some(&authority(&actor)),
-        move |tx| {
-            Box::pin(async move {
-                let l = authorize(tx, &actor, file.library_id.as_ref().ok_or_else(denied)?).await?;
-                let head = latest(tx, &l, &format!("file/{}", file.id)).await?;
-                let expected =
-                    State::file(&file).token(&l, &format!("file/{}", file.id), head.as_ref());
-                commit(
-                    tx,
-                    &l,
-                    &actor.user_id,
-                    vec![Change::Link(EpisodeDecisionInput {
-                        file_id: file.id,
-                        expected,
-                        episode_id: None,
-                        lock: None,
-                        reason: "Unmatch episode".into(),
-                    })],
-                )
-                .await?;
-                Ok(())
-            })
-        },
-    )
-    .await?;
-    Ok(())
 }
