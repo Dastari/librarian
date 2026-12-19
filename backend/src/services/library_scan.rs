@@ -54,6 +54,7 @@ use crate::services::ollama::{OllamaClient, OllamaParsedHint, OllamaParserSettin
 use crate::services::quality::{profile, scoring};
 use crate::services::release_match;
 
+pub mod decisions;
 mod digest;
 mod identify;
 mod import_receipts;
@@ -5702,7 +5703,7 @@ impl LibraryScanService {
                         &m,
                     )
                     .await;
-                    if !m.success && was_unmatched_media_file {
+                    if !m.success && !m.already_matched && was_unmatched_media_file {
                         pending_provider_fallback.push(PendingProviderFallback {
                             media_file_id: media_file_id.clone(),
                             media_path: abs_path.clone(),
@@ -6701,17 +6702,31 @@ impl LibraryScanService {
         match_type: &str,
         matched_by_user_id: Option<&str>,
     ) -> Result<()> {
-        self.apply_media_file_match_update(
-            auth_user,
-            media_file_id,
-            library_id,
-            "Episode",
-            episode_id,
+        let db = self.database().await?;
+        let actor = if let Some(id) = matched_by_user_id {
+            let user = User::get(db.pool().pool(), &id.to_string())
+                .await?
+                .context("Unknown match actor")?;
+            AuthUser {
+                user_id: user.id,
+                role: Some(user.role),
+                email: None,
+            }
+        } else {
+            auth_user.clone()
+        };
+        decisions::scan_link(
+            db.pool(),
+            library_id.into(),
+            media_file_id.into(),
+            episode_id.into(),
+            match_type.into(),
+            actor,
             None,
-            match_type,
-            matched_by_user_id,
         )
         .await?;
+        self.close_review_issues(media_file_id, "Episode", episode_id)
+            .await;
         Ok(())
     }
 
@@ -10867,6 +10882,37 @@ impl LibraryScanService {
             });
         }
 
+        if request.auto_match && existing_link.is_none() && normalized_library_type == "tv" {
+            let db = self.database().await?;
+            if let Some((target, rule)) =
+                decisions::rule_target(db.pool(), &library, &media_file.path).await?
+            {
+                decisions::scan_link(
+                    db.pool(),
+                    library_id.clone(),
+                    request.media_file_id.clone(),
+                    target.clone(),
+                    "folder".into(),
+                    auth_user.clone(),
+                    Some(rule),
+                )
+                .await?;
+                self.close_review_issues(&request.media_file_id, "Episode", &target)
+                    .await;
+                return Ok(MatchResult {
+                    success: true,
+                    auto_matched: true,
+                    already_matched: false,
+                    matched_type: Some("Episode".into()),
+                    matched_id: Some(target),
+                    confidence: 1.0,
+                    reason: Some("Confirmed series folder".into()),
+                    candidates: vec![],
+                    hold: None,
+                });
+            }
+        }
+
         let mut candidates = Vec::new();
         if method_set.contains(&MatchMethod::Filename)
             || method_set.contains(&MatchMethod::Metadata)
@@ -12353,6 +12399,7 @@ impl LibraryScanService {
         book_choice: Option<(Option<&str>, &BookImportChoice)>,
         patch: Option<&ImportLinkPatch>,
     ) -> Result<SourceProcessSummary> {
+        let source_import = import;
         let info_hash = import.info_hash.as_str();
         let link = &import.link;
         let owner_id = import.owner_id.clone();
@@ -13036,8 +13083,33 @@ impl LibraryScanService {
                 });
             let target_path_string = target_path.to_string_lossy().to_string();
             let match_type = Self::import_match_type(&selected.candidate);
-            if let Err(error) = self
-                .apply_media_file_match_update(
+            let update = if selected.candidate.target_type == "Episode" {
+                let db = self.database().await?;
+                let result = decisions::import_episode(
+                    db.pool(),
+                    source_import,
+                    decisions::EpisodePlacement {
+                        library: selected.library.id.clone(),
+                        file: media_file_id.clone(),
+                        target: selected.candidate.target_id.clone(),
+                        source: file.source_path.clone(),
+                        path: target_path_string.clone(),
+                        relative: relative_path.clone(),
+                        kind: match_type.into(),
+                    },
+                )
+                .await;
+                if result.is_ok() {
+                    self.close_review_issues(
+                        &media_file_id,
+                        "Episode",
+                        &selected.candidate.target_id,
+                    )
+                    .await;
+                }
+                result
+            } else {
+                self.apply_media_file_match_update(
                     auth_user,
                     &media_file_id,
                     &selected.library.id,
@@ -13048,7 +13120,8 @@ impl LibraryScanService {
                     None,
                 )
                 .await
-            {
+            };
+            if let Err(error) = update {
                 failed += 1;
                 let _ = self
                     .upsert_pending_file_match(
