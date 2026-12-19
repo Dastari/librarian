@@ -1,10 +1,11 @@
-import { useMutation } from "@apollo/client/react";
+import { useQuery, useMutation } from "@apollo/client/react";
 import { toast } from "glass-ux/toast";
 import { IconLink } from "@tabler/icons-react";
 import { useEffect, useState } from "react";
 
 import { Button, Dialog, EmptyState, Spinner, StatusChip } from "@/components/ui";
-import { MatchMediaFileDocument, type MatchMediaFileMutation } from "@/graphql/generated/graphql";
+import { SeriesMatcher } from "./SeriesMatcher";
+import { SearchMatchSeriesDocument, MatchMediaFileDocument, type MatchMediaFileMutation } from "@/graphql/generated/graphql";
 import { errorMessage } from "@/lib/graphql/errors";
 
 type Candidate = MatchMediaFileMutation["matchMediaFile"]["candidates"][number];
@@ -21,13 +22,17 @@ interface ManualMatchDialogProps {
  * Manual matches are never overwritten by later scans.
  */
 export function ManualMatchDialog({ file, libraryId, onClose, onMatched }: ManualMatchDialogProps) {
+  const { data: context, loading: checking, error } = useQuery(SearchMatchSeriesDocument, {
+    skip: !file, variables: { fileId: file?.id ?? "", query: "", online: false }, fetchPolicy: "no-cache",
+  });
+  const series = context?.searchMatchSeries;
   const [matchFile, { loading }] = useMutation(MatchMediaFileDocument);
   const [candidates, setCandidates] = useState<Candidate[] | null>(null);
   const [reason, setReason] = useState<string | null>(null);
   const [linking, setLinking] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!file) return;
+    if (!file || series !== null) return;
     setCandidates(null);
     setReason(null);
     let active = true;
@@ -39,7 +44,7 @@ export function ManualMatchDialog({ file, libraryId, onClose, onMatched }: Manua
       })
       .catch((error) => { if (active) setReason(errorMessage(error)); });
     return () => { active = false; };
-  }, [file, libraryId, matchFile]);
+  }, [file, libraryId, matchFile, series]);
 
   const link = async (candidate: Candidate) => {
     if (!file) return;
@@ -62,8 +67,10 @@ export function ManualMatchDialog({ file, libraryId, onClose, onMatched }: Manua
   };
 
   return (
-    <Dialog isOpen={Boolean(file)} onOpenChange={(open) => !open && onClose()} title="Match file" description={file ? file.path.split(/[\\/]/).pop() : undefined} size="md">
-      {loading && !candidates ? (
+    <Dialog isOpen={Boolean(file)} onOpenChange={(open) => !open && onClose()} title="Match file" description={file ? file.path.split(/[\\/]/).pop() : undefined} size={series ? "lg" : "md"}>
+      {error ? <p role="alert">{errorMessage(error)}</p> : file && series ? (
+        <SeriesMatcher key={file.id} fileId={file.id} suggestion={series.suggestion} onMatched={onMatched} />
+      ) : checking || (loading && !candidates) ? (
         <div className="grid h-40 place-items-center">
           <Spinner size={28} />
         </div>

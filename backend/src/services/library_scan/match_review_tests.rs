@@ -287,6 +287,83 @@ async fn tv_harness(auto_organize: bool) -> anyhow::Result<(Harness, Tvmaze)> {
     Ok((h, provider))
 }
 
+#[test]
+fn series_match_scopes_preview_and_applies_only_fresh_rows() -> anyhow::Result<()> {
+    on_big_stack("series-match", series_match_case)
+}
+
+async fn series_match_case() -> anyhow::Result<()> {
+    use serde_json::json;
+    let (h, _) = tv_harness(true).await?;
+    let show = h.show("Sample", Some(2020)).await?;
+    let first = h.episode(&show, 1, 1, "One").await?;
+    h.episode(&show, 1, 2, "Two").await?;
+    let path = h.write("Sample/Season 01/S01E01.mkv", b"one");
+    let file = h.known_file(&path, None, None).await?;
+    let sibling = h
+        .known_file(&h.write("Sample/S01E02.mkv", b"two"), None, None)
+        .await?;
+    h.known_file(&h.write("Sample Extra/S01E02.mkv", b"three"), None, None)
+        .await?;
+    let member = AuthUser {
+        user_id: h.library.user_id.clone(),
+        email: None,
+        role: Some("member".into()),
+    };
+    let stranger = AuthUser {
+        user_id: Uuid::new_v4().to_string(),
+        ..member.clone()
+    };
+    let query = r#"query Review($file:String!, $show:String!){
+      searchMatchSeries(fileId:$file, query:"sample", online:false){hits{showId}}
+      previewSeriesMatch(fileId:$file,showId:$show){rows{fileId revision episodeId} episodes{episodeId revision}}
+    }"#;
+    let vars = json!({"file":file.id,"show":show.id});
+    assert!(
+        h.scanner
+            .execute_graphql(&stranger, query, vars.clone())
+            .await
+            .is_err()
+    );
+    let data = h
+        .scanner
+        .execute_graphql(&member, query, vars.clone())
+        .await?;
+    assert_eq!(data["searchMatchSeries"]["hits"][0]["showId"], show.id);
+    let preview = &data["previewSeriesMatch"];
+    let mut rows = preview["rows"].as_array().unwrap().clone();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["episodeId"], first.id);
+    for (i, row) in rows.iter_mut().enumerate() {
+        row["episodeRevision"] = preview["episodes"][i]["revision"].clone();
+    }
+    rows[1]["revision"] = json!("expired");
+    let apply = r#"mutation Apply($file:String!, $show:String!, $rows:[SeriesMatchSelection!]!){
+      applySeriesMatch(fileId:$file,showId:$show,rows:$rows){success error}
+    }"#;
+    let args = json!({"file":file.id,"show":show.id,"rows":rows});
+    let result = h
+        .scanner
+        .execute_graphql(&member, apply, args.clone())
+        .await?;
+    assert_eq!(result["applySeriesMatch"][0]["success"], true, "{result}");
+    assert_eq!(result["applySeriesMatch"][1]["success"], false);
+    assert_eq!(
+        h.scanner.execute_graphql(&member, apply, args).await?["applySeriesMatch"][0]["success"],
+        false
+    );
+    assert_eq!(h.media_file_at(&path).await?.episode_id, Some(first.id));
+    assert!(
+        MediaFile::get(h.database.pool().pool(), &sibling.id)
+            .await?
+            .unwrap()
+            .episode_id
+            .is_none()
+    );
+    assert!(path.exists());
+    h.stop().await
+}
+
 async fn shows(h: &Harness) -> anyhow::Result<Vec<Show>> {
     Ok(Show::query(h.database.pool().pool())
         .fetch_all()

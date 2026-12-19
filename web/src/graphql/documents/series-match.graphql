@@ -1,0 +1,21 @@
+query SearchMatchSeries($fileId: String!, $query: String!, $online: Boolean!) {
+  searchMatchSeries(fileId: $fileId, query: $query, online: $online) {
+    suggestion
+    notices
+    hits { showId name year network country artwork tvmazeId tvdbId imdbId }
+  }
+}
+
+query PreviewSeriesMatch($fileId: String!, $showId: String!) {
+  previewSeriesMatch(fileId: $fileId, showId: $showId) {
+    folder
+    rows { fileId path revision episodeId reason excluded }
+    episodes { episodeId label revision }
+  }
+}
+
+mutation ApplySeriesMatch($fileId: String!, $showId: String!, $rows: [SeriesMatchSelection!]!) {
+  applySeriesMatch(fileId: $fileId, showId: $showId, rows: $rows) {
+    fileId success error
+  }
+}

@@ -266,6 +266,15 @@ pub struct LibraryScanMutations;
 #[graphql_orm::graphql_orm_root_fields]
 #[Object]
 impl LibraryScanMutations {
+    async fn apply_series_match(
+        &self,
+        ctx: &Context<'_>,
+        file_id: String,
+        show_id: String,
+        rows: Vec<crate::services::library_scan::series_match::Selection>,
+    ) -> async_graphql::Result<Vec<crate::services::library_scan::series_match::Outcome>> {
+        crate::services::library_scan::series_match::apply(ctx, file_id, show_id, rows).await
+    }
     #[graphql(name = "testTmdbConnection")]
     async fn test_tmdb_connection(
         &self,

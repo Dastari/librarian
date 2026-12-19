@@ -7667,6 +7667,7 @@ input MovieWhereInput {
 type Mutation {
   editMatches(libraryId: String!, links: [EpisodeDecisionInput!]!, rules: [SeriesRuleInput!]!): String!
   undoMatches(libraryId: String!, batchId: String!): String!
+	applySeriesMatch(fileId: String!, showId: String!, rows: [SeriesMatchSelection!]!): [SeriesMatchOutcome!]!
 	"""
 	Show one of the pictures the provider lists (`artworkOptions`) and lock it, so a metadata
 	refresh keeps it.
@@ -13055,6 +13056,8 @@ input QualityProfileWhereInput {
 
 type Query {
   matchReview(libraryId: String!): MatchReview!
+	searchMatchSeries(fileId: String!, query: String!, online: Boolean!): SeriesSearch
+	previewSeriesMatch(fileId: String!, showId: String!): SeriesPreview!
 	"""
 	True if no admin user exists yet (first-time setup required).
 	"""
@@ -16508,6 +16511,58 @@ input SeasonWhereInput {
 	Logical NOT of condition
 	"""
 	not: SeasonWhereInput
+}
+
+type SeriesEpisode {
+	episodeId: String!
+	label: String!
+	revision: String!
+}
+
+type SeriesFile {
+	fileId: String!
+	path: String!
+	revision: String!
+	episodeId: String
+	reason: String!
+	excluded: Boolean!
+}
+
+type SeriesHit {
+	showId: String
+	name: String!
+	year: Int
+	network: String
+	country: String
+	artwork: String
+	tvmazeId: Int
+	tvdbId: Int
+	imdbId: String
+}
+
+type SeriesMatchOutcome {
+	fileId: String!
+	success: Boolean!
+	error: String
+}
+
+input SeriesMatchSelection {
+	fileId: String!
+	revision: String!
+	episodeId: String!
+	episodeRevision: String!
+}
+
+type SeriesPreview {
+	folder: String!
+	rows: [SeriesFile!]!
+	episodes: [SeriesEpisode!]!
+}
+
+type SeriesSearch {
+	suggestion: String!
+	notices: [String!]!
+	hits: [SeriesHit!]!
 }
 
 type ServerRelease {
