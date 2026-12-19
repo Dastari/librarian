@@ -153,6 +153,43 @@ struct ProviderShow {
 
 const PROVIDER_SHOWS: &[ProviderShow] = &[
     ProviderShow {
+        id: 4,
+        name: "Crisis",
+        year: 2017,
+        episodes: &[
+            (1, 1),
+            (1, 2),
+            (1, 3),
+            (1, 4),
+            (1, 5),
+            (1, 6),
+            (1, 7),
+            (1, 8),
+            (1, 9),
+            (1, 10),
+        ],
+    },
+    ProviderShow {
+        id: 3,
+        name: "Crisis",
+        year: 2014,
+        episodes: &[
+            (1, 1),
+            (1, 2),
+            (1, 3),
+            (1, 4),
+            (1, 5),
+            (1, 6),
+            (1, 7),
+            (1, 8),
+            (1, 9),
+            (1, 10),
+            (1, 11),
+            (1, 12),
+            (1, 13),
+        ],
+    },
+    ProviderShow {
         id: 1,
         name: "Severance",
         year: 2022,
@@ -216,7 +253,7 @@ impl Tvmaze {
                     .map(|(season, number)| {
                         serde_json::json!({
                             "id": id * 1000 + season * 100 + number,
-                            "name": format!("Episode {number}"),
+                            "name": if id==3 && *number==13 {"World's Best Dad".to_string()}else{format!("Episode {number}")},
                             "season": season, "number": number, "type": "regular",
                             "airdate": format!("{}-03-{number:02}", show.year),
                         })
@@ -611,7 +648,10 @@ async fn provider_case() -> anyhow::Result<()> {
                 &mut None,
             )
             .await?;
-        assert!(retry.is_none(), "{retry:?}");
+        assert_eq!(
+            retry.and_then(|result| result.hold),
+            Some(MatchHold::Ambiguous)
+        );
     }
     assert_eq!(shows(&h).await?.len(), 1);
     h.stop().await
@@ -747,5 +787,47 @@ async fn large_case() -> anyhow::Result<()> {
     );
     assert_eq!(shows(&h).await?.len(), 42);
     assert_eq!(provider.searches.load(Ordering::SeqCst), 0);
+    h.stop().await
+}
+
+#[test]
+fn crisis_group_validates_coverage_before_import() -> anyhow::Result<()> {
+    on_big_stack("crisis-coverage", crisis_case)
+}
+
+async fn crisis_case() -> anyhow::Result<()> {
+    let (h, provider) = tv_harness(false).await?;
+    h.write("Crisis/Season 1/Crisis.S01E01.mkv", b"one");
+    h.write(
+        "Crisis/Season 1/Crisis.S01E13.World's.Best.Dad.mkv",
+        b"thirteen",
+    );
+    let run = h.scan().await?;
+    assert_counters_match_links(&h, &run).await?;
+    assert_eq!(run.matched_count, 2, "{run:?}");
+    assert_eq!(provider.searches.load(Ordering::SeqCst), 1);
+    let imported = shows(&h).await?;
+    assert_eq!(imported.len(), 1);
+    assert_eq!(imported[0].tvmaze_id, Some(3));
+    h.stop().await
+}
+
+#[test]
+fn tied_and_missing_episodes_never_import_a_show() -> anyhow::Result<()> {
+    on_big_stack("crisis-tie", tie_case)
+}
+
+async fn tie_case() -> anyhow::Result<()> {
+    let (h, provider) = tv_harness(false).await?;
+    h.write("Crisis.S01E01.mkv", b"one");
+    h.write("Severance.S01E99.mkv", b"missing");
+    for _ in 0..2 {
+        let run = h.scan().await?;
+        assert_counters_match_links(&h, &run).await?;
+        assert_eq!((run.matched_count, run.unmatched_count), (0, 2));
+        assert_eq!(issues(&h, "MATCH_AMBIGUOUS").await?.len(), 2);
+        assert!(shows(&h).await?.is_empty());
+        assert_eq!(provider.show_lookups.load(Ordering::SeqCst), 0);
+    }
     h.stop().await
 }
