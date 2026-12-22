@@ -104,7 +104,8 @@ function DuplicateDecision({ row, details, onChanged }: { row: IssueRow; details
 export function ScanIssueDetail({ row, actions, onChanged }: { row: IssueRow; actions: ActionSet<IssueRow>; onChanged: () => void }) {
   const severity = scanSeverity(row.severity);
   const details = issueDetails(row.detailsJson);
-  const duplicate = row.issueCode === "BYTE_IDENTICAL_DUPLICATE" && details !== null;
+  // Without both paths there is nothing to compare, so the message is shown instead.
+  const duplicate = row.issueCode === "BYTE_IDENTICAL_DUPLICATE" && Boolean(details?.keeperPath && details.duplicatePath);
   // A duplicate's choices are in its comparison, so the header keeps only the rest.
   const headerActions = duplicate ? withoutAction(actions, "trash-duplicate", "keep-best", "resolve") : actions;
   const item = row.mediaFile ? linkedItem(row.mediaFile) : null;

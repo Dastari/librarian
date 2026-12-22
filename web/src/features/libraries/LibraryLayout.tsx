@@ -9,9 +9,11 @@ import type { SpotlightArt } from "@/features/home/HomeSpotlight";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { LibraryFileCountDocument, type LibraryDetailQuery } from "@/graphql/generated/graphql";
 import { useLiveQuery as useQuery } from "@/lib/graphql/live/hooks";
+import { useIsAdmin } from "@/lib/auth/useSession";
 import { libraryType, type LibraryType } from "@/lib/library-types";
 import { cn } from "@/lib/utils";
 
+import { LibraryScanProgress } from "./LibraryScanProgress";
 import { LibraryIdentity } from "./LibraryIdentity";
 import { LibrarySettingsDialog } from "./LibrarySettingsDialog";
 import { useLibraryActions, useLibrarySettingsParam } from "./useLibraryActions";
@@ -52,6 +54,8 @@ export function LibraryLayout({ library }: { library: LibraryDetail }) {
   const files = useQuery(LibraryFileCountDocument, { variables: { libraryId: library.id } });
   const fileCount = files.data?.mediaFiles.pageInfo.totalCount;
   const views = libraryViews(library);
+  const isAdmin = useIsAdmin();
+  if (isAdmin) views.push({ key: "explorer", label: "Explorer", href: `/libraries/${library.id}/explorer` });
   const primaryCount = views.find((view) => view.count !== undefined)?.count ?? fileCount ?? 0;
   const pathname = useRouterState({ select: (state) => state.location.pathname });
   const navigate = useNavigate();
@@ -63,7 +67,8 @@ export function LibraryLayout({ library }: { library: LibraryDetail }) {
   const flow = useRouterState({ select: (state) => state.matches.some((match) => match.routeId === "/_app/libraries/$libraryId/recommended") });
   const [art, setArt] = useState<SpotlightArt | null>(null);
   const settings = useLibrarySettingsParam();
-  const scanningLibrary = useMemo(() => ({ ...library, scanning: library.scanning || scan.running }), [library, scan.running]);
+  const scanQueued = scan.latestRun?.status === "QUEUED" && !library.scanning;
+  const scanningLibrary = useMemo(() => ({ ...library, scanning: library.scanning || scan.running, scanQueued }), [library, scan.running, scanQueued]);
   const actions = useLibraryActions<typeof scanningLibrary>({ settings: settings.open, open: false });
 
   const viewSwitch = views.length > 1 ? (
@@ -99,6 +104,7 @@ export function LibraryLayout({ library }: { library: LibraryDetail }) {
             </span>
           )}
         />
+        {scan.latestRun?.status === "RUNNING" && <LibraryScanProgress run={scan.latestRun} />}
         {/* On its own line it keeps its own width rather than stretching across the page. */}
         {(narrow || switchBelow) && viewSwitch ? <div className="max-w-full self-start">{viewSwitch}</div> : null}
       </div>

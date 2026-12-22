@@ -523,9 +523,9 @@ When this section conflicts with older Q&A answers below, this section wins.
   - `Metadata`
   - `Ollama` (optional method slot; pipeline must work without it)
 - Scan flow:
-  - Guard against concurrent scan per library (`scanning` flag + in-process lock)
+  - Guard against concurrent scan per library (`scanning` flag); repeated requests for one library join the run already queued or running
   - Walk library path and insert missing media files
-  - Queue ffprobe analysis jobs (worker-limited)
+  - Queue ffprobe analysis jobs (worker-limited); what does not fit in the queue waits until matching is done
   - Run `matchMediaFile` for each discovered file
   - If no local wanted/entity match is found, attempt provider lookup/create (movies via TMDB, shows via TVMaze), then re-match/link
   - Matching should prefer explicit `wanted` gaps when multiple candidates are plausible
@@ -4008,3 +4008,9 @@ episodes and updates dates and names. It never enrols anything (Q175), never wri
 for an unchanged episode. The show's monitoring choice (Q176) decides whether a new episode is hunted.
 
 Scans of one library are never queued twice (`library_scan/queue.rs`): a request that arrives while one waits joins it.
+
+### Q181: What does Explorer show in a library?
+**Answer:** Administrators can browse a library's local or SMB folders through `browseDirectory`, including entries the
+scanner has not indexed. It is read-only. Search covers the folder on screen and hidden entries are opt-in. Navigation
+stops at the library's root, and a missing folder is reported as unavailable instead of showing its nearest existing
+parent. Properties link to the catalogue record when the library and path match. The Files view still lists indexed media.

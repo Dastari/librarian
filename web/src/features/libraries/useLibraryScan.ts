@@ -5,7 +5,13 @@ import { toast } from "glass-ux/toast";
 import { LibraryScanStateDocument, ScanLibraryDocument } from "@/graphql/generated/graphql";
 import { errorMessage } from "@/lib/graphql/errors";
 
-/** Latest scan run for a library plus a `scan()` action; live-updates from the run subscription. */
+/** A watch event can queue a second run while the current walk is still active. */
+export function activeScan<T extends { status: string; libraryId: string }>(runs: T[], libraryId: string) {
+  const current = runs.filter((run) => run.libraryId === libraryId);
+  return current.find((run) => run.status === "RUNNING") ?? current.find((run) => run.status === "QUEUED") ?? null;
+}
+
+/** Active scan run for a library plus a `scan()` action; live-updates from the run subscription. */
 export function useLibraryScan(libraryId: string) {
   const state = useQuery(LibraryScanStateDocument, { variables: { libraryId } });
   const [scanLibrary, { loading }] = useMutation(ScanLibraryDocument);
@@ -22,7 +28,7 @@ export function useLibraryScan(libraryId: string) {
     }
   };
 
-  const latestRun = state.data?.libraryScanRuns.edges[0]?.node ?? null;
-  const running = latestRun?.status === "RUNNING" || latestRun?.status === "QUEUED";
+  const latestRun = activeScan(state.data?.libraryScanRuns.edges.map(({ node }) => node) ?? [], libraryId);
+  const running = latestRun !== null;
   return { latestRun, running, unresolvedIssues: state.data?.libraryScanIssues.pageInfo.totalCount ?? 0, scan, scanning: loading };
 }

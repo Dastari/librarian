@@ -108,7 +108,7 @@ query LibraryUnmatchedCount($libraryId: String!) {
 }
 
 query LibraryScanState($libraryId: String!) {
-  libraryScanRuns(where: { libraryId: { eq: $libraryId } }, orderBy: [{ createdAt: DESC }], page: { limit: 1, offset: 0 }) {
+  libraryScanRuns(where: { libraryId: { eq: $libraryId }, status: { inList: ["RUNNING", "QUEUED"] } }, orderBy: [{ createdAt: DESC }], page: { limit: 2, offset: 0 }) {
     edges {
       node {
         ...LibraryScanRunFields

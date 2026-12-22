@@ -2,6 +2,7 @@
 import { parse } from "graphql";
 import { describe, expect, it } from "vitest";
 import {
+  LibraryDetailDocument, LibraryMoviesDocument, LibraryShowsDocument, LibraryScanStateDocument,
   ActiveDownloadCountDocument, BackupOverviewDocument, ContentStatusesDocument, EntityMovieGetDocument,
   EntityMovieListDocument, EntitySeasonListDocument, EntitySeasonChangedDocument, LibrariesOverviewDocument, LibraryFileCountDocument, LiveTorrentsDocument, MovieDetailDocument, ShowEpisodesDocument,
 } from "@/graphql/generated/graphql";
@@ -9,6 +10,12 @@ import { apolloLiveSource, queryDependencies, topicDocuments } from "../document
 
 const topics = (document: Parameters<typeof queryDependencies>[0]) => queryDependencies(document).map((dependency) => dependency.topic);
 describe("generated live dependencies", () => {
+  it("refreshes library counts, title lists and progress as scans publish records", () => {
+    expect(topics(LibraryDetailDocument)).toEqual(expect.arrayContaining(["Show", "Movie"]));
+    expect(topics(LibraryShowsDocument)).toContain("Show");
+    expect(topics(LibraryMoviesDocument)).toContain("Movie");
+    expect(topics(LibraryScanStateDocument)).toEqual(expect.arrayContaining(["LibraryScanRun", "LibraryScanIssue"]));
+  });
   it("subscribes backup snapshots through their real root fields", () => {
     expect(topics(BackupOverviewDocument)).toEqual(["Backup"]);
   });
