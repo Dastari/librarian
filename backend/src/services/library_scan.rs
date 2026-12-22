@@ -472,6 +472,54 @@ struct AuthorizedTorrentImport {
     kind: ImportSourceKind,
 }
 
+/// A file an import put in the library, under the name it has there.
+struct ReadyFile {
+    media_file_id: String,
+    name: String,
+}
+
+impl ReadyFile {
+    fn new(media_file_id: &str, path: &str) -> Self {
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        Self {
+            media_file_id: media_file_id.to_string(),
+            name: name
+                .rsplit_once('.')
+                .map_or(name, |(stem, _)| stem)
+                .to_string(),
+        }
+    }
+}
+
+/// The title and message of a "ready" notification, or nothing when no file was imported.
+fn ready_text(release: Option<&str>, ready: &[ReadyFile]) -> Option<(String, String)> {
+    const LISTED: usize = 10;
+    let first = ready.first()?;
+    if ready.len() == 1 {
+        return Some((
+            format!("{} is ready", first.name),
+            "Downloaded and added to your library.".to_string(),
+        ));
+    }
+    let source = release
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&first.name);
+    let mut names = ready
+        .iter()
+        .take(LISTED)
+        .map(|file| file.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if ready.len() > LISTED {
+        names.push_str(&format!(" and {} more", ready.len() - LISTED));
+    }
+    Some((
+        format!("{} files from {source} are ready", ready.len()),
+        format!("Downloaded and added to your library: {names}."),
+    ))
+}
+
 /// A concrete import target derived from the recorded torrent linkage.
 #[derive(Debug, Clone)]
 struct LinkedImportTarget {
@@ -12746,6 +12794,7 @@ impl LibraryScanService {
 
         let mut library_cache: HashMap<String, LibraryRow> = HashMap::new();
         let mut imported_files: HashMap<String, String> = HashMap::new();
+        let mut ready: Vec<ReadyFile> = Vec::new();
         let mut ambiguous_reasons: Vec<String> = Vec::new();
 
         for import in &import_files {
@@ -13269,6 +13318,7 @@ impl LibraryScanService {
             )
             .await?;
             processed += 1;
+            ready.push(ReadyFile::new(&media_file_id, &target_path_string));
             messages.push(format!(
                 "Imported '{}' to '{}'",
                 file.source_path, target_path_string
@@ -13383,6 +13433,8 @@ impl LibraryScanService {
         )
         .await?;
 
+        self.notify_ready(&owner_id, import, torrent_library_id.as_deref(), &ready)
+            .await;
         if status == "needs_review" {
             self.notify_import_review(
                 &owner_id,
@@ -16183,6 +16235,50 @@ impl LibraryScanService {
                         .unwrap_or(0) as i32,
                 ))
             }))
+    }
+
+    /// Say that a download is in the library and can be played (Q182). One notification an import,
+    /// however many files it brought.
+    async fn notify_ready(
+        &self,
+        owner_id: &str,
+        import: &AuthorizedTorrentImport,
+        library_id: Option<&str>,
+        ready: &[ReadyFile],
+    ) {
+        use crate::graphql::entities::{CreateNotificationInput, Notification};
+        let Some((title, message)) = ready_text(import.link.name.as_deref(), ready) else {
+            return;
+        };
+        let Ok(database) = self.database().await else {
+            return;
+        };
+        let created = Notification::insert(
+            database.pool(),
+            CreateNotificationInput {
+                user_id: owner_id.to_string(),
+                notification_type: "SUCCESS".to_string(),
+                category: "import".to_string(),
+                title,
+                message,
+                library_id: library_id.map(ToString::to_string),
+                torrent_id: (import.kind == ImportSourceKind::Torrent).then(|| import.id.clone()),
+                media_file_id: match ready {
+                    [only] => Some(only.media_file_id.clone()),
+                    _ => None,
+                },
+                pending_match_id: None,
+                action_type: Some(crate::services::email::READY_ACTION.to_string()),
+                action_data: None,
+                read_at: None,
+                resolved_at: None,
+                resolution: None,
+            },
+        )
+        .await;
+        if let Err(error) = created {
+            warn!(source_id = %import.info_hash, error = %error, "Could not say that an import is ready");
+        }
     }
 
     async fn notify_import_review(

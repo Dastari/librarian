@@ -191,6 +191,14 @@ pub struct OllamaConnectionResult {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, SimpleObject)]
+#[graphql(name = "SendTestEmailResult", rename_fields = "camelCase")]
+pub struct SendTestEmailResult {
+    /// Where it went; null when it was not sent.
+    pub sent_to: Option<String>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, InputObject)]
 #[graphql(name = "TestLlmParserInput")]
 #[graphql(rename_fields = "camelCase")]
@@ -799,6 +807,43 @@ impl LibraryScanMutations {
                     success: false,
                     models: Vec::new(),
                     error: Some(error.to_string()),
+                },
+            },
+        )
+    }
+
+    /// Email the caller, at their account's address, with the key and sender given or the saved
+    /// ones. Nothing is saved.
+    #[graphql(name = "sendTestEmail")]
+    async fn send_test_email(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(name = "apiKey")] api_key: Option<String>,
+        sender: Option<String>,
+    ) -> async_graphql::Result<SendTestEmailResult> {
+        let user_id = ctx.require_admin()?.user_id.clone();
+        let db = ctx.data::<crate::db::Database>()?;
+        let services = ctx.data_unchecked::<std::sync::Arc<crate::services::ServicesManager>>();
+        let address = crate::graphql::entities::User::get(db.pool(), &user_id)
+            .await?
+            .and_then(|user| user.email)
+            .map(|email| email.trim().to_string())
+            .filter(|email| !email.is_empty());
+        let Some(address) = address else {
+            return Ok(SendTestEmailResult {
+                sent_to: None,
+                error: Some("Add an email address to your account first".to_string()),
+            });
+        };
+        Ok(
+            match crate::services::email::send_test(services, api_key, sender, &address).await {
+                Ok(()) => SendTestEmailResult {
+                    sent_to: Some(address),
+                    error: None,
+                },
+                Err(error) => SendTestEmailResult {
+                    sent_to: None,
+                    error: Some(format!("{error:#}")),
                 },
             },
         )

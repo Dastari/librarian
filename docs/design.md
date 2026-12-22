@@ -4014,3 +4014,11 @@ Scans of one library are never queued twice (`library_scan/queue.rs`): a request
 scanner has not indexed. It is read-only. Search covers the folder on screen and hidden entries are opt-in. Navigation
 stops at the library's root, and a missing folder is reported as unavailable instead of showing its nearest existing
 parent. Properties link to the catalogue record when the library and path match. The Files view still lists indexed media.
+
+### Q182: How are people told about downloads by email?
+**Answer:** Administrators set it up in Settings → Notifications: an SMTP2GO key, stored encrypted and never shown again
+(`EmailSettings`), a sender address, and whether to email about downloads that are ready, things that need attention, or
+both. It is off until then. The in-app notification stays the record; email (`services/email.rs`) is a digest of those
+still unread after a minute, at most one every 10 minutes per person, sent to the address on their own account. Turning
+it on starts from that moment. Failures are retried with growing gaps for up to 24 hours and shown on the settings page.
+An import that added files writes one "ready" notification to the owner of the download.

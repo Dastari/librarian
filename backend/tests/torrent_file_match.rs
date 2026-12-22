@@ -1308,6 +1308,72 @@ async fn the_jev_key_is_stored_encrypted_and_cannot_be_read_back() {
     app.shutdown().await;
 }
 
+/// The email key gets the same treatment, and what the worker keeps for itself is not shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_email_key_is_stored_encrypted_and_cannot_be_read_back() {
+    let app = TestApp::start().await;
+    let mut admin = app.admin_client().await;
+    const SECRET: &str = "api-NOTAREALKEY0123456789";
+    let created = admin
+        .query(
+            r#"mutation C($input: CreateEmailSettingsInput!) {
+                createEmailSettings(input: $input) { success error emailSettings { id sender hasApiKey notifyReady } }
+            }"#,
+            json!({ "input": { "enabled": false, "sender": "library@example.test", "apiKey": SECRET,
+                "hasApiKey": false, "notifyReady": true, "notifyAttention": true } }),
+        )
+        .await;
+    let row = &created["createEmailSettings"]["emailSettings"];
+    assert_eq!(row["hasApiKey"], true, "{created}");
+    let id = row["id"].as_str().unwrap().to_string();
+
+    for field in ["apiKey", "deliveryState"] {
+        let refused = admin
+            .post(
+                &format!("query Q($id: String!) {{ emailSettings(id: $id) {{ {field} }} }}"),
+                json!({ "id": id }),
+            )
+            .await;
+        assert!(refused.body["errors"].is_array(), "{}", refused.body);
+        assert!(!refused.body.to_string().contains(SECRET));
+    }
+
+    let database = app.services.get_database().await.expect("database");
+    let stored = librarian::graphql::entities::EmailSettings::query(database.pool().pool())
+        .fetch_all()
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(stored.api_key.starts_with("v2:"), "not an envelope");
+    assert!(!stored.api_key.contains(SECRET));
+
+    let updated = admin
+        .query(
+            r#"mutation U($id: String!, $input: UpdateEmailSettingsInput!) {
+                updateEmailSettings(id: $id, input: $input) { success emailSettings { sender hasApiKey } }
+            }"#,
+            json!({ "id": id, "input": { "sender": "other@example.test" } }),
+        )
+        .await;
+    assert_eq!(
+        updated["updateEmailSettings"]["emailSettings"]["hasApiKey"], true,
+        "{updated}"
+    );
+    let cleared = admin
+        .query(
+            r#"mutation U($id: String!, $input: UpdateEmailSettingsInput!) {
+                updateEmailSettings(id: $id, input: $input) { success emailSettings { hasApiKey } }
+            }"#,
+            json!({ "id": id, "input": { "apiKey": "" } }),
+        )
+        .await;
+    assert_eq!(
+        cleared["updateEmailSettings"]["emailSettings"]["hasApiKey"], false,
+        "{cleared}"
+    );
+    app.shutdown().await;
+}
+
 async fn placed_chapter_ids(admin: &mut GqlClient, book: &str) -> Vec<String> {
     let found = admin
         .query(

@@ -2610,6 +2610,17 @@ input CreateDirectoryInput {
 	path: String!
 }
 
+input CreateEmailSettingsInput {
+	enabled: Boolean!
+	sender: String!
+	notifyReady: Boolean!
+	notifyAttention: Boolean!
+	apiKey: String!
+	hasApiKey: Boolean!
+	lastSentAt: String
+	lastError: String
+}
+
 input CreateEpisodeInput {
 	showId: String!
 	season: Int!
@@ -3802,6 +3813,23 @@ type DeleteDevicesResult {
 """
 Result of bulk delete by Where filter
 """
+type DeleteEmailSettingsRowsResult {
+	success: Boolean!
+	"""
+	Failures after commit; success and count still describe the committed write.
+	"""
+	notificationErrors: [NotificationError!]
+	error: String
+	"""
+	Application refusal code, or the safe database error category.
+	"""
+	errorCode: String
+	deletedCount: Int!
+}
+
+"""
+Result of bulk delete by Where filter
+"""
 type DeleteEpisodesResult {
 	success: Boolean!
 	"""
@@ -4710,6 +4738,126 @@ type DownloadsMovePlan {
 	"""
 	blocked: String
 	canApply: Boolean!
+}
+
+"""
+How notifications are emailed (Q182), through SMTP2GO. There is one row at most.
+"""
+type EmailSettings {
+	"""
+	Id
+	"""
+	id: String!
+	"""
+	Enabled
+	"""
+	enabled: Boolean!
+	"""
+	The address mail comes from, verified with SMTP2GO. "Name <address>" also works.
+	"""
+	sender: String!
+	"""
+	Email when a download is in the library and can be played.
+	"""
+	notifyReady: Boolean!
+	"""
+	Email warnings, errors and anything that waits for a decision.
+	"""
+	notifyAttention: Boolean!
+	"""
+	Whether a key is stored, since the key itself can't be read. Set by the write transform.
+	"""
+	hasApiKey: Boolean!
+	"""
+	Last Sent At
+	"""
+	lastSentAt: String
+	"""
+	Why the last email could not be sent; empty once one is.
+	"""
+	lastError: String
+	"""
+	Created At
+	"""
+	createdAt: String!
+	"""
+	Updated At
+	"""
+	updatedAt: String!
+}
+
+"""
+Subscription change event for this entity.
+"""
+type EmailSettingsChangedEvent {
+	action: ChangeAction!
+	changeKind: ChangeKind!
+	id: String!
+	sourceEntity: String
+	sourceId: String
+	path: [String!]!
+	emailSettings: EmailSettings
+}
+
+"""
+Connection containing edges and page info
+"""
+type EmailSettingsConnection {
+	"""
+	The edges in this connection
+	"""
+	edges: [EmailSettingsEdge!]!
+	"""
+	Pagination information
+	"""
+	pageInfo: PageInfo!
+}
+
+"""
+Edge containing a node and cursor
+"""
+type EmailSettingsEdge {
+	"""
+	The item at the end of the edge
+	"""
+	node: EmailSettings!
+	"""
+	A cursor for pagination
+	"""
+	cursor: String!
+}
+
+input EmailSettingsOrderByInput {
+	createdAt: OrderDirection
+	updatedAt: OrderDirection
+}
+
+"""
+Mutation result for this entity.
+"""
+type EmailSettingsResult {
+	success: Boolean!
+	error: String
+	emailSettings: EmailSettings
+}
+
+input EmailSettingsWhereInput {
+	id: StringFilter
+	enabled: BoolFilter
+	createdAt: DateFilter
+	updatedAt: DateFilter
+	"""
+	Logical AND of conditions
+	"""
+	and: [EmailSettingsWhereInput!]
+	"""
+	Logical OR of conditions
+	"""
+	or: [EmailSettingsWhereInput!]
+	"""
+	Logical NOT of condition
+	"""
+	not: EmailSettingsWhereInput
 }
 
 type Episode {
@@ -7760,6 +7908,11 @@ type Mutation {
 	Check a Jev key, the one given or the saved one, without saving anything.
 	"""
 	testJevConnection(apiKey: String): OllamaConnectionResult!
+	"""
+	Email the caller, at their account's address, with the key and sender given or the saved
+	ones. Nothing is saved.
+	"""
+	sendTestEmail(apiKey: String, sender: String): SendTestEmailResult!
 	testOllamaConnection(input: TestOllamaConnectionInput!): OllamaConnectionResult!
 	testLlmParser(input: TestLlmParserInput!): LlmParserTestResult!
 	"""
@@ -10461,6 +10614,59 @@ type Mutation {
 		"""
 		where: MatchingAssistantWhereInput
 	): DeleteMatchingAssistantsResult!
+	"""
+	Create one EmailSettings record
+	"""
+	createEmailSettings(
+		"""
+		Input
+		"""
+		input: CreateEmailSettingsInput!
+	): EmailSettingsResult!
+	"""
+	Update one EmailSettings record
+	"""
+	updateEmailSettings(
+		"""
+		Id
+		"""
+		id: String!,
+		"""
+		Input
+		"""
+		input: UpdateEmailSettingsInput!
+	): EmailSettingsResult!
+	"""
+	Delete one EmailSettings record
+	"""
+	deleteEmailSettings(
+		"""
+		Id
+		"""
+		id: String!
+	): EmailSettingsResult!
+	"""
+	Update matching EmailSettings records
+	"""
+	updateEmailSettingsRows(
+		"""
+		Where
+		"""
+		where: EmailSettingsWhereInput,
+		"""
+		Input
+		"""
+		input: UpdateEmailSettingsInput!
+	): UpdateEmailSettingsRowsResult!
+	"""
+	Delete matching EmailSettings records
+	"""
+	deleteEmailSettingsRows(
+		"""
+		Where
+		"""
+		where: EmailSettingsWhereInput
+	): DeleteEmailSettingsRowsResult!
 	"""
 	Create one IdentificationEvent record
 	"""
@@ -14595,6 +14801,32 @@ type Query {
 		id: String!
 	): MatchingAssistant
 	"""
+	List EmailSettings records
+	"""
+	emailSettingsRows(
+		"""
+		Where
+		"""
+		where: EmailSettingsWhereInput,
+		"""
+		Order by
+		"""
+		orderBy: [EmailSettingsOrderByInput!],
+		"""
+		Page
+		"""
+		page: PageInput
+	): EmailSettingsConnection!
+	"""
+	Read one EmailSettings record
+	"""
+	emailSettings(
+		"""
+		Id
+		"""
+		id: String!
+	): EmailSettings
+	"""
 	List IdentificationEvent records
 	"""
 	identificationEvents(
@@ -16578,6 +16810,14 @@ input SeasonWhereInput {
 	Logical NOT of condition
 	"""
 	not: SeasonWhereInput
+}
+
+type SendTestEmailResult {
+	"""
+	Where it went; null when it was not sent.
+	"""
+	sentTo: String
+	error: String
 }
 
 type SeriesEpisode {
@@ -18688,6 +18928,23 @@ type Subscription {
 		keys: [String!]
 	): MatchingAssistantChangedEvent!
 	"""
+	Observe changes to EmailSettings records Payload selections support persisted subscribable scalars only; relation/computed/custom selections are rejected. Subscriber authority is rechecked on an event-independent jittered timer: definite denial ends with FORBIDDEN and host failures with SUBSCRIPTION_CONTINUITY_LOST. Per-event denials silently suppress events. Select exactly one root occurrence per operation. Refresh authorized queries for richer data.
+	"""
+	emailSettingsChanged(
+		"""
+		Filter
+		"""
+		filter: SubscriptionFilterInput,
+		"""
+		Exact complete primary key to observe
+		"""
+		key: String,
+		"""
+		Complete primary keys to observe, at most Database::subscription_key_limit (default 500); duplicates are ignored, an empty list matches nothing, and it cannot be combined with key
+		"""
+		keys: [String!]
+	): EmailSettingsChangedEvent!
+	"""
 	Observe changes to IdentificationEvent records Payload selections support persisted subscribable scalars only; relation/computed/custom selections are rejected. Subscriber authority is rechecked on an event-independent jittered timer: definite denial ends with FORBIDDEN and host failures with SUBSCRIPTION_CONTINUITY_LOST. Per-event denials silently suppress events. Select exactly one root occurrence per operation. Refresh authorized queries for richer data.
 	"""
 	identificationEventChanged(
@@ -20778,6 +21035,34 @@ input UpdateDeviceInput {
 Result of bulk update by Where filter
 """
 type UpdateDevicesResult {
+	success: Boolean!
+	"""
+	Failures after commit; success and count still describe the committed write.
+	"""
+	notificationErrors: [NotificationError!]
+	error: String
+	"""
+	Application refusal code, or the safe database error category.
+	"""
+	errorCode: String
+	affectedCount: Int!
+}
+
+input UpdateEmailSettingsInput {
+	enabled: Boolean
+	sender: String
+	notifyReady: Boolean
+	notifyAttention: Boolean
+	apiKey: String
+	hasApiKey: Boolean
+	lastSentAt: String
+	lastError: String
+}
+
+"""
+Result of bulk update by Where filter
+"""
+type UpdateEmailSettingsRowsResult {
 	success: Boolean!
 	"""
 	Failures after commit; success and count still describe the committed write.

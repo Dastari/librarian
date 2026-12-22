@@ -300,6 +300,12 @@
     "changed": "matchingAssistantChanged"
   },
   {
+    "entity": "EmailSettings",
+    "list": "emailSettingsRows",
+    "get": "emailSettings",
+    "changed": "emailSettingsChanged"
+  },
+  {
     "entity": "IdentificationEvent",
     "list": "identificationEvents",
     "get": "identificationEvent",

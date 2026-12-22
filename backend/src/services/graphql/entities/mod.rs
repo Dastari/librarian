@@ -52,6 +52,7 @@ pub mod playback_progress;
 pub mod playback_session;
 
 // Download entities
+pub mod email_settings;
 pub mod identification;
 pub mod matching_assistant;
 pub mod pending_file_match;
@@ -105,6 +106,7 @@ pub use collection::*;
 pub use common::*;
 pub use credit::*;
 pub use device::*;
+pub use email_settings::*;
 pub use episode::*;
 pub use identification::*;
 pub use invite_token::*;

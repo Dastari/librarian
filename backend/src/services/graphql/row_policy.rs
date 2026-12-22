@@ -207,9 +207,8 @@ impl OwnershipRowPolicy {
             | "QualityProfile" | "ReleaseBlocklist" => ScopeClass::Shared,
             "Source" | "InviteToken" | "PasswordResetToken" | "RefreshToken" | "AppSetting"
             | "AppLog" | "UsenetServer" | "ScheduleSyncState" | "MetadataCache"
-            | "MatchingAssistant" | "NetworkServer" | "TorrentContents" | "StorageVolume" => {
-                ScopeClass::Admin
-            }
+            | "MatchingAssistant" | "EmailSettings" | "NetworkServer" | "TorrentContents"
+            | "StorageVolume" => ScopeClass::Admin,
             _ => return None,
         })
     }

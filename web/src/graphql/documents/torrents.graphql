@@ -271,6 +271,13 @@ query TorrentMatchPreview($infoHash: String!) {
   }
 }
 
+mutation SendTestEmail($apiKey: String, $sender: String) {
+  sendTestEmail(apiKey: $apiKey, sender: $sender) {
+    sentTo
+    error
+  }
+}
+
 mutation TestJevConnection($apiKey: String) {
   testJevConnection(apiKey: $apiKey) {
     success

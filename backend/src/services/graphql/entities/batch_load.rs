@@ -73,6 +73,7 @@ impl_string_pk_batch_load!(
     super::Track,
     super::UsenetDownload,
     super::UsenetServer,
+    super::EmailSettings,
     super::MatchingAssistant,
     super::IdentificationEvent,
     super::IdentifiedItem,
