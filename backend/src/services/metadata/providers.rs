@@ -2918,7 +2918,8 @@ impl MetadataService {
                 "genres": details.genres, "director": details.director, "castNames": details.cast_names,
                 "productionCountries": details.production_countries, "spokenLanguages": details.spoken_languages,
                 "tmdbRating": rating, "tmdbVoteCount": details.vote_count,
-                "posterUrl": details.poster_url, "backdropUrl": details.backdrop_url,
+                // No artwork here: the input has no such fields and refuses the whole film.
+                // `cache_movie_artwork` stores it once the film exists.
                 "collectionId": details.collection_id, "collectionName": details.collection_name,
                 "collectionPosterUrl": details.collection_poster_url, "releaseDate": details.release_date,
                 "certification": details.certification, "monitored": options.monitored,
