@@ -105,7 +105,7 @@ Development branches and PRs must stay strictly separated from host deployment:
 3. **Run release validation:** Follow [`docs/release-validation.md`](docs/release-validation.md) and record truthful statuses (`PASS`, `FAIL`, `PENDING_CLEAN_HOST`, `PENDING_INTEGRATION`, `UNVERIFIED_HARDWARE`).
 4. **Tag and publish (`.github/workflows/release.yml`):**
    - **Pre-release / test tag** (`vX.Y.Z-dev.1`, `vX.Y.Z-rc.1`): builds portable Linux and Windows binaries plus `SHA256SUMS` as a GitHub pre-release (no Docker image).
-   - **Production tag** (`vX.Y.Z`): builds portable Linux and Windows binaries, `SHA256SUMS`, and the multi-arch Docker image (`ghcr.io/dastari/librarian`).
+   - **Production tag** (`vX.Y.Z`): builds portable Linux and Windows binaries, `SHA256SUMS`, and the Docker image for amd64 and arm64, each built and started on a runner of its own platform (`ghcr.io/dastari/librarian`).
 
 ### Post-release verification and follow-ups
 

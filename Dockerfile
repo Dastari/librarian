@@ -53,6 +53,10 @@ COPY vendor/rust_cast /vendor/rust_cast
 COPY vendor/async-graphql /vendor/async-graphql
 COPY vendor/graphql-orm-macros /vendor/graphql-orm-macros
 
+# The release profile's full LTO in one codegen unit needs more memory than a 16 GB machine has.
+ENV CARGO_PROFILE_RELEASE_LTO=thin
+ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+
 # Create a dummy main.rs to build dependencies
 RUN mkdir src && echo "fn main() {}" > src/main.rs
 
@@ -107,7 +111,7 @@ EXPOSE 6881/udp
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
-    CMD curl -f http://localhost:3000/healthz || exit 1
+    CMD curl -f http://localhost:3000/api/healthz || exit 1
 
 # Run the binary
 CMD ["/app/librarian"]
