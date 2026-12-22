@@ -20,8 +20,53 @@ use syn::{DeriveInput, Field};
 #[cfg(test)]
 mod order_expression_tests {
     use super::{
-        rewrite_named_order_parameters, validate_graphql_order_name, validate_order_expression,
+        DeriveInput, generate_graphql_entity, rewrite_named_order_parameters,
+        validate_graphql_order_name, validate_order_expression,
     };
+
+    #[test]
+    fn unbound_orders_emit_one_sql_renderer() {
+        for backend in crate::backend::enabled_backends() {
+            let backend = backend.name();
+            let mut input: DeriveInput = syn::parse_str(&format!(
+                r#"
+                #[graphql_entity(table = "items", plural = "Items", backend = "{backend}")]
+                #[graphql_orm(order_expression(name = "Rank", expression = "score + 1"))]
+                struct Item {{
+                    #[primary_key]
+                    #[sortable]
+                    id: String,
+                    #[sortable]
+                    score: i32,
+                }}
+                "#
+            ))
+            .unwrap();
+            let generated = generate_graphql_entity(&input).unwrap().to_string();
+            assert!(generated.contains("fn to_sql_order"));
+            assert!(generated.contains("fn referenced_fields"));
+            assert!(
+                !generated.contains("fn to_sort_expression"),
+                "unbound sorts should inherit all three DatabaseOrderBy renderers on {backend}"
+            );
+
+            // No derived scalar or relation count can mask a missing provider guard.
+            input.attrs.push(syn::parse_quote! {
+                #[graphql_orm(order_expression(
+                    name = "Distance",
+                    expression = "score - :target",
+                    parameters = "rank_parameters"
+                ))]
+            });
+            let bound = generate_graphql_entity(&input).unwrap().to_string();
+            assert_eq!(
+                bound.matches("fn to_sort_expression").count(),
+                3,
+                "{backend}"
+            );
+            assert!(bound.contains("rank_parameters (ctx)"), "{backend}");
+        }
+    }
 
     #[test]
     fn accepts_one_server_defined_expression() {
@@ -283,6 +328,38 @@ mod generated_identifier_tests {
 mod object_visibility_tests {
     use super::*;
     use syn::parse::Parser;
+
+    #[test]
+    fn hidden_source_pair_checks_every_backend() {
+        for backend in crate::backend::enabled_backends() {
+            let backend = backend.name();
+            let policy = if backend == "mssql" {
+                r#", schema_policy = "external_writable""#
+            } else {
+                ""
+            };
+            let input: syn::DeriveInput = syn::parse_str(&format!(r#"
+                #[graphql_entity(backend = "{backend}", table = "entries", plural = "Entries"{policy})]
+                struct Entry {{
+                    #[primary_key] #[sortable] id: i32,
+                    target_id: i32,
+                    #[graphql(skip)] #[graphql_orm(read = false, subscribe = false)]
+                    partition: String,
+                    #[graphql(skip)] #[graphql_orm(read = false)]
+                    #[relation(target = "Parent", from = ["target_id", "partition"], to = ["id", "tenant"],
+                               propagate_change = "up", emit_fk = false,
+                               hidden_source_key(from = "partition", to = "tenant"))]
+                    parent: Option<Parent>,
+                }}
+            "#)).unwrap();
+            let tokens = generate_entity_impl(&input, false, false)
+                .unwrap()
+                .to_string();
+            assert!(tokens.contains("RelationKeyVisibility :: Internal"));
+            assert!(tokens.contains("PROPAGATION_COLUMNS"));
+            assert!(tokens.contains("generated_propagation_column"));
+        }
+    }
 
     #[test]
     fn unreadable_relation_keys_and_changed_keys_are_rejected_on_every_backend() {

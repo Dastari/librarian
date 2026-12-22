@@ -1,7 +1,7 @@
 # Vendored macro package (no source changes)
 
-Source: graphql-orm 0.343.1, workspace tag `workspace-2026.12.18.1`, revision
-`e00cd89b`, `crates/graphql-orm-macros`. The MIT license is included.
+Source: graphql-orm 0.351.0, workspace tag `workspace-2026.12.21.1`, revision
+`1e61f58d`, `crates/graphql-orm-macros`. The MIT license is included.
 Runtime/storage/backup crates use the same tag.
 
 The Rust source is upstream's, unchanged. Only the manifest differs: it expands

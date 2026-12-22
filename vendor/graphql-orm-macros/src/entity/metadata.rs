@@ -107,6 +107,9 @@ pub(crate) struct EntityMetadata {
     /// hook may acknowledge a request without writing, naming an existing
     /// row's key, and `<Entity>Result` gains `replayed` (#1618).
     pub(crate) create_acknowledge: Option<proc_macro2::Span>,
+    /// Application-owned, authorized create receipt output type.
+    pub(crate) create_receipt: Option<syn::Path>,
+    pub(crate) external_create_receipt: bool,
     /// `changed_companions = ["ProjectionType", ...]`: same-table read-only
     /// companion projections that receive trusted `Changed` witnesses from
     /// this writable entity's generated writes. Codegen-only; never enters
@@ -179,6 +182,8 @@ pub(crate) struct TransientInputMetadata {
     /// Generated mutations that carry this transient input argument.
     pub(crate) on: TransientInputOperations,
     pub(crate) on_span: proc_macro2::Span,
+    /// Async preparation for an ordinary SQLite create before writer acquisition.
+    pub(crate) prepare_create: Option<syn::Path>,
     pub(crate) required: bool,
     /// Largest accepted request value, in bytes.
     pub(crate) max_bytes: usize,
@@ -435,6 +440,7 @@ pub(crate) struct FieldMetadata {
     /// `server_only_key(from = "...", to = "...")` pairs: complete-tuple join
     /// members whose columns have no GraphQL surface.
     pub(crate) relation_server_only_keys: Vec<RelationServerOnlyKey>,
+    pub(crate) relation_hidden_source_keys: Vec<RelationServerOnlyKey>,
     /// `internal_key(from = "...", to = "...", side = "source" | "target" | "both")`
     /// pairs: complete-tuple join members that stay internal on at least one side
     /// while the other side (or target repository writes / non-read surfaces) keeps
@@ -667,6 +673,7 @@ impl Default for FieldMetadata {
             relation_filter: false,
             relation_order_aggregate: None,
             relation_server_only_keys: Vec::new(),
+            relation_hidden_source_keys: Vec::new(),
             relation_internal_keys: Vec::new(),
             skip_db: false,
             skip_input: false,

@@ -99,6 +99,7 @@ struct AutoDownloadRuntime {
     recommend_handle: tokio::task::JoinHandle<()>,
     capacity_handle: tokio::task::JoinHandle<()>,
     usenet_handle: tokio::task::JoinHandle<()>,
+    email_handle: tokio::task::JoinHandle<()>,
 }
 
 impl AutoDownloadRuntime {
@@ -113,6 +114,7 @@ impl AutoDownloadRuntime {
             ("recommend", self.recommend_handle),
             ("storage_capacity", self.capacity_handle),
             ("usenet", self.usenet_handle),
+            ("email", self.email_handle),
         ];
         let join_futs = workers.into_iter().map(|(worker_name, handle)| async move {
             let abort_handle = handle.abort_handle();
@@ -316,6 +318,19 @@ impl Service for AutoDownloadService {
             .await;
         });
 
+        // Notification email (Q182): runs whether or not automatic downloading is on.
+        let manager_email = self.manager.clone();
+        let token_email = cancel_token.clone();
+        let email_handle = tokio::spawn(async move {
+            crate::services::email::run_loop(
+                manager_email,
+                token_email,
+                rhythm.startup_delay,
+                rhythm.tick,
+            )
+            .await;
+        });
+
         let manager_retry = self.manager.clone();
         let retry_sweep_interval = self.config.retry_sweep_interval_minutes;
         let default_retry_after = self.config.default_retry_after_minutes;
@@ -343,6 +358,7 @@ impl Service for AutoDownloadService {
             recommend_handle,
             capacity_handle,
             usenet_handle,
+            email_handle,
         }));
 
         info!(
@@ -376,6 +392,7 @@ impl Service for AutoDownloadService {
             || runtime.recommend_handle.is_finished()
             || runtime.capacity_handle.is_finished()
             || runtime.usenet_handle.is_finished()
+            || runtime.email_handle.is_finished()
         {
             return Ok(ServiceHealth::degraded(
                 "one or more auto-download workers exited unexpectedly",

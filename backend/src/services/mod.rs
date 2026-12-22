@@ -40,6 +40,7 @@ pub mod backup_recovery;
 pub mod bootstrap_defaults;
 pub mod cast;
 pub mod database;
+pub mod email;
 pub mod extract;
 pub mod feed_catalogue;
 pub mod graphql;

@@ -192,6 +192,7 @@ pub(crate) fn entity_metadata() -> Vec<&'static graphql_orm::graphql::orm::Entit
         <CastSetting as Entity>::metadata(),
         <UsenetServer as Entity>::metadata(),
         <MatchingAssistant as Entity>::metadata(),
+        <EmailSettings as Entity>::metadata(),
         <IdentificationEvent as Entity>::metadata(),
         <IdentifiedItem as Entity>::metadata(),
         <UsenetDownload as Entity>::metadata(),
@@ -1436,6 +1437,14 @@ impl WriteInputTransform for AppWriteInputTransform {
                     .encrypt_source_credentials(ctx, std::mem::take(&mut input.api_key))
                     .await?;
             }
+            if entity_name == "EmailSettings"
+                && let Some(input) = input.downcast_mut::<CreateEmailSettingsInput>()
+            {
+                input.has_api_key = !input.api_key.trim().is_empty();
+                input.api_key = self
+                    .encrypt_source_credentials(ctx, input.api_key.trim().to_string())
+                    .await?;
+            }
             Ok(())
         })
     }
@@ -1542,6 +1551,16 @@ impl WriteInputTransform for AppWriteInputTransform {
                 // Whether a key is stored follows the key itself, and nothing else can claim it.
                 input.has_api_key = None;
                 if let Some(key) = input.api_key.take() {
+                    input.has_api_key = Some(!key.is_empty());
+                    input.api_key = Some(self.encrypt_source_credentials(ctx, key).await?);
+                }
+            }
+            if entity_name == "EmailSettings"
+                && let Some(input) = input.downcast_mut::<UpdateEmailSettingsInput>()
+            {
+                input.has_api_key = None;
+                if let Some(key) = input.api_key.take() {
+                    let key = key.trim().to_string();
                     input.has_api_key = Some(!key.is_empty());
                     input.api_key = Some(self.encrypt_source_credentials(ctx, key).await?);
                 }
@@ -3414,7 +3433,17 @@ impl AppMutationHook {
             .map_err(Self::db_error)?;
         }
         if let Some(id) = active_chapter {
-            Self::set_chapter_media_file(tx, id, Some(&after.id)).await?;
+            // In a book cut into parts, the chapter a file names can start in an earlier part. Any
+            // other change to the file, its analysis for one, must not pull that chapter back.
+            let placed = old == active_chapter
+                && tx
+                    .find_by_id::<Chapter>(&id.to_string())
+                    .await
+                    .map_err(Self::db_error)?
+                    .is_some_and(|chapter| chapter.media_file_id.is_some());
+            if !placed {
+                Self::set_chapter_media_file(tx, id, Some(&after.id)).await?;
+            }
         }
         Ok(())
     }

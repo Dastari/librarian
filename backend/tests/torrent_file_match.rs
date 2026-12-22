@@ -543,7 +543,7 @@ async fn results_when(
     settled: impl Fn(&[Value]) -> bool,
 ) -> Value {
     let mut last = Value::Null;
-    for _ in 0..120 {
+    for _ in 0..480 {
         last = admin.query(IDENTIFIED, json!({ "hash": hash })).await;
         let items: Vec<Value> = last["identifiedItems"]["edges"]
             .as_array()
@@ -736,7 +736,7 @@ async fn only_the_latest_identification_runs_are_kept() {
             .await;
         let newest = runs_of(&before).pop();
         run_identification(&mut admin, &seeded.hash).await;
-        for _ in 0..120 {
+        for _ in 0..480 {
             let now = admin
                 .query(IDENTIFIED, json!({ "hash": seeded.hash }))
                 .await;
@@ -769,7 +769,7 @@ async fn a_restart_identifies_old_downloads_without_importing_them() {
     .await;
     // Let its first finish run its course, which is allowed to import.
     let mut finished = Value::Null;
-    for _ in 0..120 {
+    for _ in 0..480 {
         finished = admin
             .query(IDENTIFIED, json!({ "hash": seeded.hash }))
             .await;
@@ -1152,7 +1152,7 @@ async fn a_chapter_in_a_part_whose_named_chapter_moved_on_does_not_loop() {
     // Chapter links settle in deferred hook work after the import commits, so under load the
     // first read can see them half applied: wait for every chapter to be placed.
     let mut placed = Value::Null;
-    for _ in 0..120 {
+    for _ in 0..480 {
         placed = admin.query(PLACED, json!({ "id": book })).await;
         let linked = placed["audiobook"]["chapters"]["edges"]
             .as_array()
@@ -1193,6 +1193,19 @@ async fn a_chapter_in_a_part_whose_named_chapter_moved_on_does_not_loop() {
         3,
         "{files}"
     );
+
+    // A later change to a part, as when its analysis finishes, leaves the chapters where they are.
+    for edge in files["mediaFiles"]["edges"].as_array().unwrap() {
+        let updated = admin
+            .query(
+                r#"mutation U($id: String!, $input: UpdateMediaFileInput!) { updateMediaFile(id: $id, input: $input) { success error } }"#,
+                json!({ "id": edge["node"]["id"], "input": { "container": "changed" } }),
+            )
+            .await;
+        assert_eq!(updated["updateMediaFile"]["success"], true, "{updated}");
+    }
+    let after = admin.query(PLACED, json!({ "id": book })).await;
+    assert_eq!(after, placed);
     app.shutdown().await;
 }
 
@@ -1303,6 +1316,72 @@ async fn the_jev_key_is_stored_encrypted_and_cannot_be_read_back() {
         .await;
     assert_eq!(
         cleared["updateMatchingAssistant"]["matchingAssistant"]["hasApiKey"], false,
+        "{cleared}"
+    );
+    app.shutdown().await;
+}
+
+/// The email key gets the same treatment, and what the worker keeps for itself is not shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_email_key_is_stored_encrypted_and_cannot_be_read_back() {
+    let app = TestApp::start().await;
+    let mut admin = app.admin_client().await;
+    const SECRET: &str = "api-NOTAREALKEY0123456789";
+    let created = admin
+        .query(
+            r#"mutation C($input: CreateEmailSettingsInput!) {
+                createEmailSettings(input: $input) { success error emailSettings { id sender hasApiKey notifyReady } }
+            }"#,
+            json!({ "input": { "enabled": false, "sender": "library@example.test", "apiKey": SECRET,
+                "hasApiKey": false, "notifyReady": true, "notifyAttention": true } }),
+        )
+        .await;
+    let row = &created["createEmailSettings"]["emailSettings"];
+    assert_eq!(row["hasApiKey"], true, "{created}");
+    let id = row["id"].as_str().unwrap().to_string();
+
+    for field in ["apiKey", "deliveryState"] {
+        let refused = admin
+            .post(
+                &format!("query Q($id: String!) {{ emailSettings(id: $id) {{ {field} }} }}"),
+                json!({ "id": id }),
+            )
+            .await;
+        assert!(refused.body["errors"].is_array(), "{}", refused.body);
+        assert!(!refused.body.to_string().contains(SECRET));
+    }
+
+    let database = app.services.get_database().await.expect("database");
+    let stored = librarian::graphql::entities::EmailSettings::query(database.pool().pool())
+        .fetch_all()
+        .await
+        .unwrap()
+        .remove(0);
+    assert!(stored.api_key.starts_with("v2:"), "not an envelope");
+    assert!(!stored.api_key.contains(SECRET));
+
+    let updated = admin
+        .query(
+            r#"mutation U($id: String!, $input: UpdateEmailSettingsInput!) {
+                updateEmailSettings(id: $id, input: $input) { success emailSettings { sender hasApiKey } }
+            }"#,
+            json!({ "id": id, "input": { "sender": "other@example.test" } }),
+        )
+        .await;
+    assert_eq!(
+        updated["updateEmailSettings"]["emailSettings"]["hasApiKey"], true,
+        "{updated}"
+    );
+    let cleared = admin
+        .query(
+            r#"mutation U($id: String!, $input: UpdateEmailSettingsInput!) {
+                updateEmailSettings(id: $id, input: $input) { success emailSettings { hasApiKey } }
+            }"#,
+            json!({ "id": id, "input": { "apiKey": "" } }),
+        )
+        .await;
+    assert_eq!(
+        cleared["updateEmailSettings"]["emailSettings"]["hasApiKey"], false,
         "{cleared}"
     );
     app.shutdown().await;

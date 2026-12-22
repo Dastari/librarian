@@ -347,7 +347,7 @@ dependencies = [
  "futures-lite",
  "parking",
  "polling",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "slab",
  "windows-sys 0.101.0",
 ]
@@ -1247,7 +1247,7 @@ dependencies = [
  "document-features",
  "mio",
  "parking_lot 0.12.5",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "signal-hook",
  "signal-hook-mio",
  "winapi",
@@ -1695,7 +1695,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1894,7 +1894,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2364,8 +2364,8 @@ dependencies = [
 
 [[package]]
 name = "graphql-orm"
-version = "0.343.1"
-source = "git+https://github.com/Dastari/graphql-orm.git?tag=workspace-2026.12.18.1#e00cd89b58ba00bffdce842724e01126d9ea111e"
+version = "0.351.0"
+source = "git+https://github.com/Dastari/graphql-orm.git?tag=workspace-2026.12.21.1#1e61f58d4b3f095133ed0db212341dc41f61ecb2"
 dependencies = [
  "async-graphql",
  "base64 0.22.1",
@@ -2390,7 +2390,7 @@ dependencies = [
 [[package]]
 name = "graphql-orm-backup"
 version = "0.45.4"
-source = "git+https://github.com/Dastari/graphql-orm.git?tag=workspace-2026.12.18.1#e00cd89b58ba00bffdce842724e01126d9ea111e"
+source = "git+https://github.com/Dastari/graphql-orm.git?tag=workspace-2026.12.21.1#1e61f58d4b3f095133ed0db212341dc41f61ecb2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2410,7 +2410,7 @@ dependencies = [
 
 [[package]]
 name = "graphql-orm-macros"
-version = "0.343.1"
+version = "0.351.0"
 dependencies = [
  "convert_case 0.7.1",
  "proc-macro2",
@@ -2422,7 +2422,7 @@ dependencies = [
 [[package]]
 name = "graphql-orm-operation-catalog"
 version = "0.25.0"
-source = "git+https://github.com/Dastari/graphql-orm.git?tag=workspace-2026.12.18.1#e00cd89b58ba00bffdce842724e01126d9ea111e"
+source = "git+https://github.com/Dastari/graphql-orm.git?tag=workspace-2026.12.21.1#1e61f58d4b3f095133ed0db212341dc41f61ecb2"
 dependencies = [
  "serde",
  "serde_json",
@@ -2432,13 +2432,13 @@ dependencies = [
 [[package]]
 name = "graphql-orm-storage"
 version = "0.36.0"
-source = "git+https://github.com/Dastari/graphql-orm.git?tag=workspace-2026.12.18.1#e00cd89b58ba00bffdce842724e01126d9ea111e"
+source = "git+https://github.com/Dastari/graphql-orm.git?tag=workspace-2026.12.21.1#1e61f58d4b3f095133ed0db212341dc41f61ecb2"
 dependencies = [
  "async-trait",
  "bytes",
  "futures-core",
  "futures-util",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3368,7 +3368,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "librarian"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "aes-gcm",
  "agql-auth",
@@ -3827,7 +3827,7 @@ checksum = "6ad15f50a17d7e86af5786f050dac3c624d55d4a0ce932af5252d5c74fc87248"
 dependencies = [
  "libc",
  "neli",
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4354,7 +4354,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -5113,7 +5113,7 @@ dependencies = [
  "concurrent-queue",
  "hermit-abi",
  "pin-project-lite",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "windows-sys 0.101.0",
 ]
 
@@ -5456,7 +5456,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6068,15 +6068,15 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.6"
+version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 dependencies = [
  "bitflags 2.13.2",
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6135,7 +6135,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7118,8 +7118,8 @@ dependencies = [
  "fastrand",
  "getrandom 0.4.4",
  "once_cell",
- "rustix 1.1.6",
- "windows-sys 0.61.2",
+ "rustix 1.1.7",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7139,7 +7139,7 @@ checksum = "9048a889effe34a5cddee0af7f53285198b16dca3be510858d38dfdb3e62a04e"
 dependencies = [
  "bitflags 2.13.2",
  "parking_lot 0.12.5",
- "rustix 1.1.6",
+ "rustix 1.1.7",
  "signal-hook",
  "windows-sys 0.101.0",
 ]
@@ -8194,7 +8194,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

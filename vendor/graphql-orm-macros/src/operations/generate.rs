@@ -178,6 +178,24 @@ fn generate_graphql_operations_unfiltered(
         struct_name.span(),
         "graphql_entity",
     )?;
+    if entity_meta.external_create_receipt && backend != BackendKind::Mssql {
+        return Err(syn::Error::new(
+            struct_name.span(),
+            "external_create_receipt requires SQL Server",
+        ));
+    }
+    let prepare_create = entity_meta
+        .transient_input
+        .as_ref()
+        .and_then(|arg| arg.prepare_create.as_ref().map(|path| (path, arg.required)));
+    if let Some((path, _)) = prepare_create
+        && backend != BackendKind::Sqlite
+    {
+        return Err(syn::Error::new_spanned(
+            path,
+            "prepare_create requires SQLite",
+        ));
+    }
     let schema_policy_read_only = matches!(
         entity_meta.schema_policy.as_deref(),
         Some("external_read_only")
@@ -751,6 +769,11 @@ fn generate_graphql_operations_unfiltered(
     let graphql_create_input = quote::format_ident!("GraphQLCreate{}Input", struct_name);
     let graphql_update_input = quote::format_ident!("GraphQLUpdate{}Input", struct_name);
     let result_type = quote::format_ident!("{}Result", struct_name);
+    let create_result_type = if entity_meta.create_receipt.is_some() {
+        quote::format_ident!("Create{}ReceiptResult", struct_name)
+    } else {
+        result_type.clone()
+    };
     let changed_event = quote::format_ident!("{}ChangedEvent", struct_name);
 
     // GraphQL type names remain PascalCase; public fields follow crate naming features.
@@ -1060,7 +1083,7 @@ fn generate_graphql_operations_unfiltered(
         shared_create_fields,
         update_input_checks,
         upsert_unsigned_checks,
-        create_temporal_checks,
+        create_input_checks,
         upsert_temporal_checks,
         repository_create_temporal_checks,
         create_client_supplied,
@@ -1104,6 +1127,7 @@ fn generate_graphql_operations_unfiltered(
         serde_rename_all,
         auto_generated_pk,
         mssql_identity_pk,
+        external_create_receipt: entity_meta.external_create_receipt,
         pk_field: &pk_field,
         pk_type_ty: &pk_type_ty,
         pk_column,
@@ -1434,7 +1458,10 @@ fn generate_graphql_operations_unfiltered(
         &delete_many_mutation_name,
         &delete_many_scopes,
         composite_graphql_writes,
-        has_propagation,
+        has_propagation
+            && (generates_standard_write_surface
+                || composite_repository_mutations
+                || entity_meta.append_only),
         &entity_meta.changed_companions,
     );
     generated_write_config.extend(
@@ -1564,6 +1591,7 @@ fn generate_graphql_operations_unfiltered(
         &pk_field,
         pk_is_bytes,
         queue_changed_event_is_async,
+        has_propagation,
     );
     // A committed create does not grant permission to disclose the resulting row.
     // Keep ordinary and append-only GraphQL creates on the same release contract.
@@ -1672,7 +1700,13 @@ fn generate_graphql_operations_unfiltered(
             authenticated_directive: &authenticated_directive,
             input_arg_name: &input_arg_name,
             input_arg_description: &create_input_arg_description,
-            result_type: &result_type,
+            result_type: &create_result_type,
+            create_receipt: entity_meta.create_receipt.as_ref(),
+            external_create_receipt: entity_meta.external_create_receipt,
+            transient_required: entity_meta
+                .transient_input
+                .as_ref()
+                .is_some_and(|arg| arg.required),
             create_scope_arguments: &create_scope_arguments,
             create_key_type: &key_type,
             backend_marker: &backend_marker,
@@ -1680,7 +1714,7 @@ fn generate_graphql_operations_unfiltered(
             create_client_supplied: &create_client_supplied,
             created_key_init: &created_key_init,
             insert_sql: &insert_sql,
-            pre_transform_checks: &graphql_input_checks(&create_temporal_checks),
+            pre_transform_checks: &graphql_input_checks(&create_input_checks),
             post_transform_checks: &graphql_input_checks(&repository_create_temporal_checks),
             prepend_pk_bind: &prepend_pk_bind,
             insert_binds_graphql: &insert_binds_graphql,
@@ -1717,6 +1751,7 @@ fn generate_graphql_operations_unfiltered(
             transient_argument: &create_transient_argument,
             transient_store: &create_transient_store,
             has_transient_input: create_has_transient,
+            prepare_create,
         });
 
     let generated_subscription_surface =
@@ -1874,6 +1909,7 @@ fn generate_graphql_operations_unfiltered(
         schema_policy_read_only,
         &pk_id_for_entity,
         queue_changed_event_is_async,
+        has_propagation,
     );
     if entity_meta.aggregate_source && !entity_meta.aggregate {
         return Err(syn::Error::new_spanned(
@@ -1963,6 +1999,7 @@ fn generate_graphql_operations_unfiltered(
         create_mutation_name: &create_mutation_name,
         create_operation_description: &create_operation_description,
         result_type: &result_type,
+        create_result_type: &create_result_type,
         create_operation_authorization: &create_operation_authorization,
         subscription_name: &subscription_name,
         subscription_operation_description: &subscription_operation_description,
