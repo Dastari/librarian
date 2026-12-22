@@ -3919,8 +3919,8 @@ changed to answer it: every area reads what the server already records.
   `WANTED` with every provider episode flagged wanted, so every gap in an imported library was hunted.
 - **Rescans preserve explicit choices.** Adding a show that is already in the library returns it untouched (mode,
   cutoff and flags) and only backfills episodes. A provider sync (add, refresh, artwork backfill) creates a newly
-  listed episode with `wanted = false` (`providers::new_episode_wanted_default`) and writes back each existing
-  episode's stored `wanted` unchanged; it never writes `autoDownloadMode` or `monitorFrom`.
+  listed episode with `wanted = false` (`providers::new_episode_wanted_default`) and leaves each existing
+  episode's stored `wanted` alone; it never writes `autoDownloadMode` or `monitorFrom`.
 - **`addTvShow` defaults to `NONE`** when no mode is given (it used to default to `ALL`).
 - **Existing intent is never reset.** Titles enrolled by the old behaviour stay as they are. Settings › Downloads ›
   Monitored titles lists every monitored title with what it would search for (Q177); an administrator unticks the
@@ -3980,3 +3980,31 @@ and every other setting are unaffected; the scheduler only reads the setting. A 
 therefore leaves automatic downloads exactly as they were. Not covered: an offline backup restore (it writes rows
 below the entity layer and reproduces the state that was backed up) and the small window between the recheck and
 the write inside `confirm_scope`.
+
+### Q178: When does a file count as a film of the library, and what if the film already has one?
+**Answer:** Only its title links it; looking alike never does (`library_scan/film_match.rs`).
+- **The title is what stands before the year.** Words after it are release detail even when the word list does not
+  know them ("The Judge 2014 TiTAN"). Underscores are spaces, "Net, The" is "The Net", and "(HD)" and a copy's "(1)"
+  are dropped.
+- **Score.** Titles are compared without case, accents, punctuation or a leading article, with "II", "Two" and
+  "Part 2" alike. The same title scores 1.0 with the same year, 0.9 when a year is unknown, 0.85 one year apart and
+  0.55 otherwise. One title inside the other, or nearly all the same words, scores 0.85 only with the same year.
+  Anything else stays at 0.6 or below, under the 0.7 needed to link. The same score judges provider results.
+- **Two films of one name** and a file without a year: held as `MATCH_AMBIGUOUS`, unless one provider film is three
+  times as popular as the next.
+- **A film or episode holds one file.** A second copy is held as `MATCH_DUPLICATE_COPY` and names the file already
+  there. Before this, two copies took the title from each other on every scan and the loser was still counted as
+  matched. A film's file that no longer exists, or one linked automatically to a film its name does not carry, gives
+  way. Choosing a film's copy by hand (Match) replaces the other; an episode's file must be unmatched first.
+
+### Q179: May a search for an episode take a release that names no episode?
+**Answer:** No. It must state the season and episode, a broadcast date ("Show 2026 12 25") or a running number ("Show
+- 1071"). A search for "Harry Potter S01E01" also returns film collections, and only this tells them apart.
+
+### Q180: How do episodes announced after a show was added arrive?
+**Answer:** The hourly guide job reads the episode list of shows that have not ended: every 12 hours, or every 3
+within two days of an episode's air date, at most 40 shows a run (`MetadataService::refresh_airing_shows`). It adds new
+episodes and updates dates and names. It never enrols anything (Q175), never writes a locked field, and writes nothing
+for an unchanged episode. The show's monitoring choice (Q176) decides whether a new episode is hunted.
+
+Scans of one library are never queued twice (`library_scan/queue.rs`): a request that arrives while one waits joins it.

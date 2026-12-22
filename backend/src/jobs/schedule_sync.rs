@@ -110,6 +110,10 @@ impl Service for ScheduleSyncService {
                     _ = token.cancelled() => break,
                     _ = backfill_show_artwork(&manager) => {}
                 }
+                tokio::select! {
+                    _ = token.cancelled() => break,
+                    _ = refresh_airing_shows(&manager) => {}
+                }
             }
         });
         *runtime = Some((cancel, task));
@@ -138,6 +142,32 @@ impl Service for ScheduleSyncService {
                 ServiceHealth::degraded("schedule_sync worker is not running")
             },
         )
+    }
+}
+
+/// Shows per hourly run whose episode list is read again: one TVMaze request each.
+const EPISODE_REFRESH_PER_RUN: usize = 40;
+
+async fn refresh_airing_shows(manager: &Arc<ServicesManager>) {
+    let Some(database) = manager.get_database().await else {
+        return;
+    };
+    let metadata = crate::services::metadata::providers::MetadataService::new_default(
+        database.pool().clone(),
+        manager.clone(),
+    );
+    match metadata.refresh_airing_shows(EPISODE_REFRESH_PER_RUN).await {
+        Ok(0) => {}
+        Ok(shows) => {
+            tracing::info!(
+                service = "schedule_sync",
+                shows,
+                "Refreshed the episodes of airing shows"
+            )
+        }
+        Err(error) => {
+            tracing::warn!(service = "schedule_sync", error = %error, "Episode refresh failed; retrying next run")
+        }
     }
 }
 

@@ -286,10 +286,22 @@ impl Expectation {
         }
     }
 
-    /// The same check for what music and books can only be judged by from the title text: whether
-    /// `title` names this album. Kept apart from [`Self::mismatch`] because it needs the raw title,
-    /// not the parse.
+    /// The same check for what can only be judged from the title text, not the parse: whether
+    /// `title` names this album, and whether a title without a season and episode says which
+    /// episode it is some other way. A search for "Harry Potter S01E01" also returns the films,
+    /// and nothing else about "Harry Potter Collection 1080p" gives them away (design.md Q179).
     pub fn title_mismatch(&self, title: &str, strict: bool) -> Option<String> {
+        if let Self::Episode { season, episode } = self {
+            // A strict check has already turned down a title without a season and episode.
+            let unnamed = !strict
+                && crate::services::quality::scoring::parse_release(title)
+                    .episodes
+                    .is_empty()
+                && !names_an_episode(title);
+            return unnamed.then(|| {
+                format!("does not say which episode it is, wanted S{season:02}E{episode:02}")
+            });
+        }
         let Self::Album { artist, name } = self else {
             return None;
         };
@@ -310,10 +322,53 @@ impl Expectation {
     }
 }
 
+/// Whether a title without a season and episode still points at one: a broadcast date
+/// ("Show.2026.12.25") or a running number set apart the way releases do ("Show - 1071", "Ep 12").
+fn names_an_episode(title: &str) -> bool {
+    static NAMED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i)\b(?:19|20)\d{2}[ ._-](?:0[1-9]|1[0-2])[ ._-](?:0[1-9]|[12]\d|3[01])\b|[ ._]-[ ._]\d{1,4}(?:v\d)?(?:[ ._\[(]|$)|\b(?:e|ep|episode)[ ._]?\d{1,4}\b",
+        )
+        .expect("episode naming pattern")
+    });
+    NAMED.is_match(title)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::services::quality::scoring::parse_release;
+
+    #[test]
+    fn a_search_for_an_episode_never_takes_a_title_that_names_none() {
+        let wanted = Expectation::Episode {
+            season: 1,
+            episode: 1,
+        };
+        let turned_down = |title: &str| {
+            let parsed = parse_release(title);
+            wanted
+                .mismatch(&parsed, false)
+                .or_else(|| wanted.title_mismatch(title, false))
+                .is_some()
+        };
+        for film in [
+            "Harry Potter Complete Collection 1080p BluRay x264-GRP",
+            "Harry.Potter.2001.1080p.BluRay.x264-GRP",
+            "Harry Potter 1-8 Collection 2001-2011 1080p",
+            "Harry Potter 1080p WEB H264-GRP",
+        ] {
+            assert!(turned_down(film), "{film}");
+        }
+        for episode in [
+            "Harry.Potter.S01E01.1080p.WEB.H264-GRP",
+            "Harry.Potter.2026.12.25.1080p.WEB.H264-GRP",
+            "[Group] Harry Potter - 01 [1080p]",
+            "Harry Potter Ep 1 1080p",
+        ] {
+            assert!(!turned_down(episode), "{episode}");
+        }
+    }
 
     fn at(text: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(text)

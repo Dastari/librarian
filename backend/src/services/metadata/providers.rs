@@ -770,6 +770,18 @@ pub struct AddAudiobookOptions {
     pub monitor_type: AutoDownloadMode,
 }
 
+/// How long a show's episode list may go unread, or `None` for one that is over. The days around an
+/// episode are when its date and name move.
+fn episode_refresh_interval(status: Option<&str>, airs_soon: bool) -> Option<chrono::Duration> {
+    if airs_soon {
+        return Some(chrono::Duration::hours(3));
+    }
+    let over = status.is_some_and(|status| {
+        ["ended", "canceled", "cancelled"].contains(&status.trim().to_ascii_lowercase().as_str())
+    });
+    (!over).then(|| chrono::Duration::hours(12))
+}
+
 /// The `wanted` flag of an episode a provider sync creates. Always `false`: importing or
 /// refreshing metadata never enrols anything for automatic download (design.md Q175).
 pub(crate) fn new_episode_wanted_default() -> bool {
@@ -3701,6 +3713,72 @@ impl MetadataService {
         Ok(processed)
     }
 
+    /// Bring the episodes of shows still being made up to date with TVMaze: new episodes, moved air
+    /// dates and names announced late. Without this a show's list is whatever it was the day it was
+    /// added, and an episode announced later is never hunted (design.md Q180). At most `limit` shows
+    /// per call, the longest unread first. Returns how many were read.
+    pub async fn refresh_airing_shows(&self, limit: usize) -> Result<usize> {
+        static READ: LazyLock<std::sync::Mutex<HashMap<String, chrono::DateTime<chrono::Utc>>>> =
+            LazyLock::new(Default::default);
+        let now = chrono::Utc::now();
+        let near = Episode::query(self.db.pool())
+            .filter(EpisodeWhereInput {
+                air_date: Some(graphql_orm::graphql::filters::DateFilter {
+                    gte: Some((now - chrono::Duration::days(2)).date_naive().to_string()),
+                    lte: Some((now + chrono::Duration::days(2)).date_naive().to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .fetch_all()
+            .await?
+            .into_iter()
+            .map(|episode| episode.show_id)
+            .collect::<HashSet<_>>();
+        let read = READ.lock().map(|read| read.clone()).unwrap_or_default();
+        let mut due: Vec<_> = Show::query(self.db.pool())
+            .fetch_all()
+            .await?
+            .into_iter()
+            .filter(|show| show.tvmaze_id.is_some())
+            .filter_map(|show| {
+                let last = read.get(&show.id).copied();
+                let wait =
+                    episode_refresh_interval(show.status.as_deref(), near.contains(&show.id))?;
+                last.is_none_or(|last| now - last >= wait).then_some((
+                    !near.contains(&show.id),
+                    last,
+                    show,
+                ))
+            })
+            .collect();
+        due.sort_by_key(|(later, last, _)| (*later, *last));
+
+        let mut done = 0;
+        for (_, _, show) in due.into_iter().take(limit) {
+            // A show TVMaze cannot answer for waits its turn again rather than blocking the rest.
+            if let Ok(mut read) = READ.lock() {
+                read.insert(show.id.clone(), now);
+            }
+            let auth_user = AuthUser {
+                user_id: show.user_id.clone(),
+                email: None,
+                role: Some("admin".to_string()),
+            };
+            let tvmaze_id = show.tvmaze_id.unwrap_or_default() as u32;
+            match self
+                .sync_show_episodes_from_tvmaze(&auth_user, &show.id, tvmaze_id)
+                .await
+            {
+                Ok(()) => done += 1,
+                Err(error) => {
+                    warn!(show_id = %show.id, error = %error, "Could not refresh the episodes of a show")
+                }
+            }
+        }
+        Ok(done)
+    }
+
     /// Sync episodes for a show from TVMaze using generated Episode mutations.
     ///
     /// Monitoring intent is never decided here (design.md Q175): an episode the provider lists
@@ -3716,6 +3794,16 @@ impl MetadataService {
         let wanted_default = new_episode_wanted_default();
         let tvmaze = self.get_tvmaze_client().await?;
         let episodes = tvmaze.get_episodes(tvmaze_id).await?;
+        let stored = Episode::query(self.db.pool())
+            .filter(EpisodeWhereInput {
+                show_id: Some(StringFilter {
+                    eq: Some(show_id.to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .fetch_all()
+            .await?;
 
         for ep in episodes {
             // Unnumbered specials remain in the public guide; they cannot be
@@ -3726,38 +3814,14 @@ impl MetadataService {
             let season = ep.season as i32;
             let episode_number = ep.number as i32;
             let tvmaze_ep_id = Some(ep.id as i32);
-            let existing = self
-                .execute_query(
-                    auth_user,
-                    r#"query EpisodeByIdentity($where: EpisodeWhereInput, $page: PageInput) {
-                        Episodes: episodes(where: $where, page: $page) {
-                            Edges: edges { Node: node { Id: id Wanted: wanted } }
-                        }
-                    }"#,
-                    serde_json::json!({
-                        "where": {
-                            "showId": { "eq": show_id },
-                            "or": [
-                                { "tvmazeId": { "eq": ep.id as i32 } },
-                                {
-                                    "and": [
-                                        { "season": { "eq": season } },
-                                        { "episode": { "eq": episode_number } }
-                                    ]
-                                }
-                            ]
-                        },
-                        "page": { "limit": 1, "offset": 0 }
-                    }),
-                )
-                .await?;
-
-            let existing_edge = existing
-                .get("Episodes")
-                .and_then(|v| v.get("Edges"))
-                .and_then(|v| v.as_array())
-                .and_then(|edges| edges.first())
-                .and_then(|edge| edge.get("Node"));
+            let existing = stored
+                .iter()
+                .find(|stored| stored.tvmaze_id == tvmaze_ep_id)
+                .or_else(|| {
+                    stored
+                        .iter()
+                        .find(|stored| stored.season == season && stored.episode == episode_number)
+                });
 
             let title = Some(ep.name.clone());
             let overview = ep.clean_summary();
@@ -3767,15 +3831,51 @@ impl MetadataService {
                 .as_ref()
                 .and_then(|image| image.original.clone().or_else(|| image.medium.clone()));
 
-            if let Some(node) = existing_edge {
-                let existing_id = node
-                    .get("Id")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow::anyhow!("Episode id missing in existing lookup"))?;
-                let existing_wanted = node
-                    .get("Wanted")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(wanted_default);
+            if let Some(existing) = existing {
+                // Shows are read again on a schedule: writing what is already stored would tell
+                // every open page that every episode changed. A field a person locked is theirs.
+                let mut changes = serde_json::Map::new();
+                let mut change = |field: &str, changed: bool, value: serde_json::Value| {
+                    if changed {
+                        changes.insert(field.to_string(), value);
+                    }
+                };
+                change("season", existing.season != season, season.into());
+                change(
+                    "episode",
+                    existing.episode != episode_number,
+                    episode_number.into(),
+                );
+                change("title", existing.title != title, title.into());
+                change("overview", existing.overview != overview, overview.into());
+                change(
+                    "airDate",
+                    existing.air_date != ep.airdate,
+                    ep.airdate.into(),
+                );
+                change(
+                    "airStamp",
+                    existing.air_stamp != ep.air_stamp,
+                    ep.air_stamp.into(),
+                );
+                change("runtime", existing.runtime != runtime, runtime.into());
+                change(
+                    "stillUrl",
+                    existing.still_url != still_url,
+                    still_url.into(),
+                );
+                change(
+                    "tvmazeId",
+                    existing.tvmaze_id != tvmaze_ep_id,
+                    tvmaze_ep_id.into(),
+                );
+                let input = write_rules::without_locked_fields(
+                    serde_json::Value::Object(changes),
+                    existing.locked_fields.as_deref().unwrap_or_default(),
+                );
+                if input.as_object().is_none_or(|input| input.is_empty()) {
+                    continue;
+                }
 
                 let updated = self
                     .execute_mutation(
@@ -3787,20 +3887,8 @@ impl MetadataService {
                             }
                         }"#,
                         serde_json::json!({
-                            "id": existing_id,
-                            "input": {
-                                "showId": show_id,
-                                "season": season,
-                                "episode": episode_number,
-                                "title": title,
-                                "overview": overview,
-                                "airDate": ep.airdate,
-                                "airStamp": ep.air_stamp,
-                                "runtime": runtime,
-                                "stillUrl": still_url,
-                                "tvmazeId": tvmaze_ep_id,
-                                "wanted": existing_wanted
-                            }
+                            "id": existing.id,
+                            "input": input
                         }),
                     )
                     .await?;
