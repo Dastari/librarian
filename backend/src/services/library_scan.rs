@@ -7042,26 +7042,25 @@ impl LibraryScanService {
     }
 
     fn parse_year_hint(s: &str) -> Option<i32> {
-        let year_re = Regex::new(r"\b(19\d{2}|20\d{2})\b").ok()?;
-        year_re
-            .captures(s)
+        static YEAR: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"\b(19\d{2}|20\d{2})\b").expect("valid pattern")
+        });
+        YEAR.captures(s)
             .and_then(|c| c.get(1))
             .and_then(|m| m.as_str().parse::<i32>().ok())
     }
 
     fn parse_movie_year_hint(file_name: &str, parent_name: &str) -> Option<i32> {
         // Strongest signal: explicit bracketed year, usually "(1990)" or "[1990]".
-        let bracket_year_re = Regex::new(r"[\[\(](19\d{2}|20\d{2})[\]\)]").ok();
-        if let Some(re) = &bracket_year_re {
-            if let Some(year) = re
-                .captures(file_name)
-                .and_then(|c| c.get(1))
-                .and_then(|m| m.as_str().parse::<i32>().ok())
-            {
-                return Some(year);
-            }
-            if let Some(year) = re
-                .captures(parent_name)
+        static BRACKETED: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"[\[\(](19\d{2}|20\d{2})[\]\)]").expect("valid pattern")
+        });
+        static YEAR: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"\b(19\d{2}|20\d{2})\b").expect("valid pattern")
+        });
+        for name in [file_name, parent_name] {
+            if let Some(year) = BRACKETED
+                .captures(name)
                 .and_then(|c| c.get(1))
                 .and_then(|m| m.as_str().parse::<i32>().ok())
             {
@@ -7069,10 +7068,9 @@ impl LibraryScanService {
             }
         }
 
-        let year_re = Regex::new(r"\b(19\d{2}|20\d{2})\b").ok()?;
         let combined = format!("{} {}", file_name, parent_name);
         let current_year = Utc::now().year();
-        let mut all_years: Vec<i32> = year_re
+        let mut all_years: Vec<i32> = YEAR
             .captures_iter(&combined)
             .filter_map(|c| c.get(1))
             .filter_map(|m| m.as_str().parse::<i32>().ok())
@@ -7088,43 +7086,47 @@ impl LibraryScanService {
         }
 
         // Fallback to last seen year if everything looked implausible.
-        year_re
-            .captures_iter(&combined)
+        YEAR.captures_iter(&combined)
             .filter_map(|c| c.get(1))
             .filter_map(|m| m.as_str().parse::<i32>().ok())
             .last()
     }
 
     fn strip_release_tokens(s: &str) -> String {
+        // Compiled once: this runs for every file of a library.
+        static GROUPS: std::sync::LazyLock<[Regex; 2]> = std::sync::LazyLock::new(|| {
+            [r"(?i)(?:-[a-z0-9]{2,})+$", r"(?i)(?:\s+-\s*[a-z0-9]{2,})+$"]
+                .map(|pattern| Regex::new(pattern).expect("valid release group pattern"))
+        });
+        static TOKENS: std::sync::LazyLock<Vec<Regex>> = std::sync::LazyLock::new(|| {
+            [
+                r"(?i)\[[a-z]{2,3}\]",
+                r"(?i)^\s*\[[^\]]+\]\s*",
+                r"(?i)\b(2160p|1080p|960p|720p|576p|480p|360p|4k|uhd)\b",
+                r"(?i)\b(x[ ._-]?264|x[ ._-]?265|h[ ._-]?264|h[ ._-]?265|hevc|av1|xvid|10bit|8bit)\b",
+                r"(?i)\b(bluray|blu-ray|brrip|bdrip|webrip|web-dl|hdtv|dvdrip|dvdscr|vhsrip|hdrip|cam|web|sdr|hdr10\+?|hdr|dovi|dv|telesync|telecine|hdts|hdcam|ts|tc)\b",
+                r"(?i)\b(ddp\s*\.?\s*5\s*\.?\s*1|dd\s*\.?\s*5\s*\.?\s*1|aac\s*\.?\s*5\s*\.?\s*1|ddpa\s*\.?\s*5\s*\.?\s*1)\b",
+                r"(?i)\b(atmos|truehd|dts[- ]?x|dts-hd|dts|ddp?a?\d*|aac\d*|ac3|flac|ma|6ch)\b",
+                r"(?i)\b(proper|repack|internal|extended|unrated|remux|sample|hybrid|screener|read|readnfo|nfo|hq|shq|hc|v[2-9])\b",
+                r"(?i)\b(collective|pirates|syncup)\b",
+                r"(?i)\b(hive|cm8|nhd)\b",
+                r"(?i)\b(directors?\s+cut|theatrical\s+cut|extended\s+edition|edition|cut)\b",
+                r"(?i)\b(amzn|atvp|hmax|webios|nf|dsnp|pcok|ptv|it|retail|korsub|rosubbed)\b",
+                r"(?i)\b(new\s+source)\b",
+                r"(?i)\b(eng|english|multi|multilang)\b",
+                r"(?i)\b[1-9]\s*[\. ]\s*[0-9]\b",
+            ]
+            .into_iter()
+            .map(|pattern| Regex::new(pattern).expect("valid release token pattern"))
+            .collect()
+        });
         let mut out = s.to_string();
-        if let Ok(re) = Regex::new(r"(?i)(?:-[a-z0-9]{2,})+$") {
-            out = re.replace(&out, "").to_string();
-        }
-        if let Ok(re) = Regex::new(r"(?i)(?:\s+-\s*[a-z0-9]{2,})+$") {
+        for re in GROUPS.iter() {
             out = re.replace(&out, "").to_string();
         }
         out = out.replace(['.', '_'], " ");
-        let patterns = [
-            r"(?i)\[[a-z]{2,3}\]",
-            r"(?i)^\s*\[[^\]]+\]\s*",
-            r"(?i)\b(2160p|1080p|960p|720p|576p|480p|360p|4k|uhd)\b",
-            r"(?i)\b(x[ ._-]?264|x[ ._-]?265|h[ ._-]?264|h[ ._-]?265|hevc|av1|xvid|10bit|8bit)\b",
-            r"(?i)\b(bluray|blu-ray|brrip|bdrip|webrip|web-dl|hdtv|dvdrip|dvdscr|vhsrip|hdrip|cam|web|sdr|hdr10\+?|hdr|dovi|dv|telesync|telecine|hdts|hdcam|ts|tc)\b",
-            r"(?i)\b(ddp\s*\.?\s*5\s*\.?\s*1|dd\s*\.?\s*5\s*\.?\s*1|aac\s*\.?\s*5\s*\.?\s*1|ddpa\s*\.?\s*5\s*\.?\s*1)\b",
-            r"(?i)\b(atmos|truehd|dts[- ]?x|dts-hd|dts|ddp?a?\d*|aac\d*|ac3|flac|ma|6ch)\b",
-            r"(?i)\b(proper|repack|internal|extended|unrated|remux|sample|hybrid|screener|read|readnfo|nfo|hq|shq|hc|v[2-9])\b",
-            r"(?i)\b(collective|pirates|syncup)\b",
-            r"(?i)\b(hive|cm8|nhd)\b",
-            r"(?i)\b(directors?\s+cut|theatrical\s+cut|extended\s+edition|edition|cut)\b",
-            r"(?i)\b(amzn|atvp|hmax|webios|nf|dsnp|pcok|ptv|it|retail|korsub|rosubbed)\b",
-            r"(?i)\b(new\s+source)\b",
-            r"(?i)\b(eng|english|multi|multilang)\b",
-            r"(?i)\b[1-9]\s*[\. ]\s*[0-9]\b",
-        ];
-        for pattern in patterns {
-            if let Ok(re) = Regex::new(pattern) {
-                out = re.replace_all(&out, " ").to_string();
-            }
+        for re in TOKENS.iter() {
+            out = re.replace_all(&out, " ").to_string();
         }
         out.replace(['.', '_', '-', '[', ']', '(', ')'], " ")
             .split_whitespace()
@@ -7141,14 +7143,12 @@ impl LibraryScanService {
             .unwrap_or(path);
         // An underscore counts as part of a word, which would hide the year beside it.
         let raw_file_name = &raw_file_name.replace('_', " ");
-        let without_group = Regex::new(r"-[A-Za-z0-9]{2,}$")
-            .ok()
-            .map(|re| re.replace(raw_file_name, "").to_string())
-            .unwrap_or_else(|| raw_file_name.to_string());
-        let file_name = Regex::new(r"^\s*\[[^\]]+\]\s*")
-            .ok()
-            .map(|re| re.replace(&without_group, "").to_string())
-            .unwrap_or(without_group);
+        static GROUP: std::sync::LazyLock<Regex> =
+            std::sync::LazyLock::new(|| Regex::new(r"-[A-Za-z0-9]{2,}$").expect("valid pattern"));
+        static TAG: std::sync::LazyLock<Regex> =
+            std::sync::LazyLock::new(|| Regex::new(r"^\s*\[[^\]]+\]\s*").expect("valid pattern"));
+        let without_group = GROUP.replace(raw_file_name, "");
+        let file_name = TAG.replace(&without_group, "").to_string();
         let parent_name = Path::new(path)
             .parent()
             .and_then(|p| p.file_name())
@@ -7170,27 +7170,25 @@ impl LibraryScanService {
             .and_then(|n| n.to_str())
             .unwrap_or(path);
         let cleaned = file_name.replace(['.', '_', '-'], " ");
-        let season_episode_re = Regex::new(r"(?i)s(\d{1,2})e(\d{1,3})|(\d{1,2})x(\d{1,3})").ok();
+        static SEASON_EPISODE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"(?i)s(\d{1,2})e(\d{1,3})|(\d{1,2})x(\d{1,3})").expect("valid pattern")
+        });
 
-        let (season, episode, title_part) = if let Some(re) = season_episode_re {
-            if let Some(c) = re.captures(&cleaned) {
-                let season = c
-                    .get(1)
-                    .or_else(|| c.get(3))
-                    .and_then(|m| m.as_str().parse::<i32>().ok());
-                let episode = c
-                    .get(2)
-                    .or_else(|| c.get(4))
-                    .and_then(|m| m.as_str().parse::<i32>().ok());
-                let idx = c.get(0).map(|m| m.start()).unwrap_or(cleaned.len());
-                (season, episode, cleaned[..idx].trim().to_string())
-            } else if let Some((season, episode)) = Self::episode_in_season_folder(path, &cleaned) {
-                // "Show/Season 02/05 - Title.mkv": the name before the number is the episode
-                // title, not the show, so the show comes from the folders.
-                (Some(season), Some(episode), String::new())
-            } else {
-                (None, None, cleaned)
-            }
+        let (season, episode, title_part) = if let Some(c) = SEASON_EPISODE.captures(&cleaned) {
+            let season = c
+                .get(1)
+                .or_else(|| c.get(3))
+                .and_then(|m| m.as_str().parse::<i32>().ok());
+            let episode = c
+                .get(2)
+                .or_else(|| c.get(4))
+                .and_then(|m| m.as_str().parse::<i32>().ok());
+            let idx = c.get(0).map(|m| m.start()).unwrap_or(cleaned.len());
+            (season, episode, cleaned[..idx].trim().to_string())
+        } else if let Some((season, episode)) = Self::episode_in_season_folder(path, &cleaned) {
+            // "Show/Season 02/05 - Title.mkv": the name before the number is the episode
+            // title, not the show, so the show comes from the folders.
+            (Some(season), Some(episode), String::new())
         } else {
             (None, None, cleaned)
         };
@@ -14288,8 +14286,11 @@ impl LibraryScanService {
     /// Pull a season number out of a release name (`...S03...`, `Season 3`).
     fn parse_season_from_release_name(name: &str) -> Option<i32> {
         let cleaned = name.replace(['.', '_'], " ");
-        let re = Regex::new(r"(?i)\bs(?:eason)?\s*0*(\d{1,2})\b").ok()?;
-        re.captures(&cleaned)
+        static SEASON: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+            Regex::new(r"(?i)\bs(?:eason)?\s*0*(\d{1,2})\b").expect("valid pattern")
+        });
+        SEASON
+            .captures(&cleaned)
             .and_then(|caps| caps.get(1))
             .and_then(|value| value.as_str().parse::<i32>().ok())
     }
@@ -19730,6 +19731,21 @@ mod tests {
         assert_eq!(hint.show_name.as_deref(), Some("Chicago Fire"));
         assert_eq!(hint.season, Some(14));
         assert_eq!(hint.episode, Some(8));
+    }
+
+    /// The match review page and every scan read the name of each file. Compiling the patterns for
+    /// each one took a minute and a half on a library of 4,000.
+    #[test]
+    fn names_of_a_large_library_are_parsed_quickly() {
+        let started = std::time::Instant::now();
+        for n in 0..4_000 {
+            let hint = LibraryScanService::parse_episode_hint(&format!(
+                "/tv/Some Show {n}/Season 01/Some.Show.S01E05.1080p.WEB.h264-GRP.mkv"
+            ));
+            assert_eq!((hint.season, hint.episode), (Some(1), Some(5)));
+        }
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(30), "{took:?}");
     }
 
     #[test]
