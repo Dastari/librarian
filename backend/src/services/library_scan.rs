@@ -6197,6 +6197,7 @@ impl LibraryScanService {
         } else {
             graphql_entity_operations as f64 / scanned_count as f64
         };
+        self.scan_queue.lock().await.finishing(library_id);
         self.update_scan_run(
             scan_run_id,
             UpdateLibraryScanRunInput {
@@ -6390,6 +6391,7 @@ impl LibraryScanService {
                         e
                     );
                 }
+                self.scan_queue.lock().await.finishing(&job.library_id);
                 let cleanup = async {
                     if let Ok(auth_user) = self.system_auth_user(None).await {
                         let _ = self
