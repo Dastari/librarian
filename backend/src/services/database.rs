@@ -3433,7 +3433,17 @@ impl AppMutationHook {
             .map_err(Self::db_error)?;
         }
         if let Some(id) = active_chapter {
-            Self::set_chapter_media_file(tx, id, Some(&after.id)).await?;
+            // In a book cut into parts, the chapter a file names can start in an earlier part. Any
+            // other change to the file, its analysis for one, must not pull that chapter back.
+            let placed = old == active_chapter
+                && tx
+                    .find_by_id::<Chapter>(&id.to_string())
+                    .await
+                    .map_err(Self::db_error)?
+                    .is_some_and(|chapter| chapter.media_file_id.is_some());
+            if !placed {
+                Self::set_chapter_media_file(tx, id, Some(&after.id)).await?;
+            }
         }
         Ok(())
     }

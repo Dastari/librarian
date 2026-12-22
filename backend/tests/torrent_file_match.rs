@@ -1193,6 +1193,19 @@ async fn a_chapter_in_a_part_whose_named_chapter_moved_on_does_not_loop() {
         3,
         "{files}"
     );
+
+    // A later change to a part, as when its analysis finishes, leaves the chapters where they are.
+    for edge in files["mediaFiles"]["edges"].as_array().unwrap() {
+        let updated = admin
+            .query(
+                r#"mutation U($id: String!, $input: UpdateMediaFileInput!) { updateMediaFile(id: $id, input: $input) { success error } }"#,
+                json!({ "id": edge["node"]["id"], "input": { "container": "changed" } }),
+            )
+            .await;
+        assert_eq!(updated["updateMediaFile"]["success"], true, "{updated}");
+    }
+    let after = admin.query(PLACED, json!({ "id": book })).await;
+    assert_eq!(after, placed);
     app.shutdown().await;
 }
 
