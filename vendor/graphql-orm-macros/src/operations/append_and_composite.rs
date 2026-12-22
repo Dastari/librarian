@@ -17,6 +17,8 @@ pub(super) struct AppendOnlySurfaceInput<'a> {
     pub(super) sql_table_name: &'a str,
     pub(super) select_columns_sql: &'a str,
     pub(super) primary_key_fields: &'a [PrimaryKeyField],
+    pub(super) pk_type_ty: &'a syn::Type,
+    pub(super) mssql_identity_pk: bool,
     pub(super) backend_marker: &'a proc_macro2::TokenStream,
     pub(super) has_composite_primary_key: bool,
     pub(super) mutations_disabled: bool,
@@ -76,6 +78,8 @@ pub(super) fn emit_append_only_surface(
         sql_table_name,
         select_columns_sql,
         primary_key_fields,
+        pk_type_ty,
+        mssql_identity_pk,
         backend_marker,
         has_composite_primary_key,
         mutations_disabled,
@@ -177,7 +181,9 @@ pub(super) fn emit_append_only_surface(
             }
         };
         let has_propagation = !propagation_blocks.is_empty();
-        let queue_changed_event_is_async = has_search_write_maintenance || has_propagation;
+        let has_companions = !entity_meta.changed_companions.is_empty();
+        let queue_changed_event_is_async =
+            has_search_write_maintenance || has_propagation || has_companions;
         let append_queue_changed_event_method =
             super::repository_extensions::emit_queue_changed_event_method(
                 backend_marker,
@@ -204,7 +210,9 @@ pub(super) fn emit_append_only_surface(
                 has_propagation,
                 is_repository_entity,
                 changed_replay,
+                &entity_meta.changed_companions,
             );
+
         let append_queue_change_future =
             super::repository_extensions::queue_changed_event_future_expr(
                 queue_changed_event_is_async,
@@ -265,6 +273,20 @@ pub(super) fn emit_append_only_surface(
         let append_select_sql = select_for_mode(StaticRowLockMode::None);
         let append_select_created_sql = select_for_mode(StaticRowLockMode::CreatedRowReadback);
         let append_select_for_update_sql = select_for_mode(StaticRowLockMode::ForUpdate);
+        let mssql_identity_append_impl = if mssql_identity_pk {
+            quote! {
+                const __GOM_MSSQL_IDENTITY: bool = true;
+
+                fn __gom_identity_key_from_i64(
+                    value: i64,
+                ) -> ::graphql_orm::Result<(::std::vec::Vec<::graphql_orm::graphql::orm::SqlValue>, ::std::string::String)> {
+                    let key = ::graphql_orm::__private::repository_write::__convert_mssql_identity::<#pk_type_ty>(value)?;
+                    ::std::result::Result::Ok((Self::__gom_key_values(&key), key.to_string()))
+                }
+            }
+        } else {
+            quote! {}
+        };
         quote! {
             #[derive(Clone, Debug)]
             pub struct #create_input { #(#create_input_fields)* }
@@ -335,6 +357,7 @@ pub(super) fn emit_append_only_surface(
                 const __GOM_SELECT_BY_KEY_SQL: &'static str = #append_select_sql;
                 const __GOM_SELECT_BY_KEY_CREATED_SQL: &'static str = #append_select_created_sql;
                 const __GOM_SELECT_BY_KEY_FOR_UPDATE_SQL: &'static str = #append_select_for_update_sql;
+                #mssql_identity_append_impl
                 const __GOM_CREATE_FIELDS: &'static [::graphql_orm::graphql::orm::GeneratedCreateField<#create_input>] = Self::__GOM_CREATE_FIELDS;
                 const __GOM_CREATE_MUTATION_FIELDS: &'static [&'static str] = &[#(#create_mutation_field_literals),*];
 
@@ -439,6 +462,7 @@ pub(super) struct CompositeMutationSurfaceInput<'a> {
     pub(super) has_propagation: bool,
     pub(super) is_repository_entity: bool,
     pub(super) changed_replay: bool,
+    pub(super) changed_companions: &'a [(syn::Path, proc_macro2::Span)],
     pub(super) upsert_helper_methods: &'a proc_macro2::TokenStream,
     pub(super) upsert_repository_method: &'a proc_macro2::TokenStream,
     pub(super) upsert_insert_columns: &'a [String],
@@ -484,6 +508,7 @@ pub(super) fn emit_composite_mutation_surface(
         has_propagation,
         is_repository_entity,
         changed_replay,
+        changed_companions,
         upsert_helper_methods,
         upsert_repository_method,
         upsert_insert_columns,
@@ -555,7 +580,9 @@ pub(super) fn emit_composite_mutation_surface(
                 )
             }
         };
-        let queue_changed_event_is_async = has_search_write_maintenance || has_propagation;
+        let has_companions = !changed_companions.is_empty();
+        let queue_changed_event_is_async =
+            has_search_write_maintenance || has_propagation || has_companions;
         let composite_queue_changed_event_method =
             super::repository_extensions::emit_queue_changed_event_method(
                 backend_marker,
@@ -582,6 +609,16 @@ pub(super) fn emit_composite_mutation_surface(
                 has_propagation,
                 is_repository_entity,
                 changed_replay,
+                changed_companions,
+            );
+
+        let composite_queue_change_with_before =
+            super::repository_extensions::queue_change_with_before_override(
+                has_propagation,
+                has_companions,
+                backend_marker,
+                quote! { __gom_queue_change_with_before },
+                Some(quote! { __gom_composite_note_relation_write }),
             );
         let composite_queue_change_future =
             super::repository_extensions::queue_changed_event_future_expr(
@@ -873,7 +910,10 @@ pub(super) fn emit_composite_mutation_surface(
                 ) -> impl ::std::future::Future<Output = ::graphql_orm::Result<()>> + ::std::marker::Send + 'a {
                     #composite_queue_change_future
                 }
+
+                #composite_queue_change_with_before
             }
+
 
             impl ::graphql_orm::graphql::orm::MutationContextInsert<#backend_marker> for #struct_name {
                 type CreateInput = #create_input;

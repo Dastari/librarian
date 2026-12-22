@@ -16,7 +16,7 @@ ignored = ["graphql-orm-macros"]
 default = ["sqlite"]
 sqlite = ["sqlx/sqlite", "graphql-orm/sqlite"]
 embed-frontend = ["rust-embed"]
-# Tooling only: same patched proc-macro package as the ORM's dependency.
+# Tooling only: unifies the export feature with the ORM's own proc-macro dependency.
 schema-export-only = ["dep:graphql-orm-macros", "graphql-orm-macros/schema-export-only"]
 
 [dependencies]
@@ -25,7 +25,7 @@ axum = { version = "0.8.9", features = ["macros", "ws", "multipart"] }
 tower-http = { version = "0.7.1", features = ["cors", "trace", "fs", "compression-gzip"] }
 
 # Async runtime
-tokio = { version = "1.54.2", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }
 tokio-stream = "0.1.19"
 tokio-util = { version = "0.7.20", features = ["io", "io-util"] }
 
@@ -64,14 +64,14 @@ walkdir = "3.1.1"
 smb2 = "0.44.0"
 # Change notification for libraries on this machine (inotify on Linux); shares use SMB2
 # CHANGE_NOTIFY through smb2 (docs/design.md Q115).
-notify = { version = "9.0.0", default-features = false }
+notify = { version = "9.0.1", default-features = false }
 
 # GraphQL ORM
-# Optional direct edge unifies this host proc-macro feature with the git patch below.
-graphql-orm-macros = { path = "../vendor/graphql-orm-macros", version = "=0.336.0", default-features = false, optional = true }
-graphql-orm = { git = "https://github.com/Dastari/graphql-orm.git", tag = "workspace-2026.12.16.3", version = "0.336.0", default-features = false }
-graphql-orm-storage = { git = "https://github.com/Dastari/graphql-orm.git", tag = "workspace-2026.12.16.3", version = "0.36.0", default-features = false, features = ["local"] }
-graphql-orm-backup = { git = "https://github.com/Dastari/graphql-orm.git", tag = "workspace-2026.12.16.3", version = "0.45.4", default-features = false, features = ["local"] }
+# Optional direct edge: turns on schema-export-only for the ORM's own proc-macro dependency.
+graphql-orm-macros = { path = "../vendor/graphql-orm-macros", version = "=0.343.1", default-features = false, optional = true }
+graphql-orm = { git = "https://github.com/Dastari/graphql-orm.git", tag = "workspace-2026.12.18.1", version = "0.343.1", default-features = false }
+graphql-orm-storage = { git = "https://github.com/Dastari/graphql-orm.git", tag = "workspace-2026.12.18.1", version = "0.36.0", default-features = false, features = ["local"] }
+graphql-orm-backup = { git = "https://github.com/Dastari/graphql-orm.git", tag = "workspace-2026.12.18.1", version = "0.45.4", default-features = false, features = ["local"] }
 
 # Utilities
 regex = "1.13.2"
@@ -125,7 +125,7 @@ crc32fast = "1.5.4"
 md5 = { package = "md-5", version = "0.11.0" }
 
 # XML parsing for RSS feeds and Torznab responses
-quick-xml = "0.42.0"
+quick-xml = "0.43.0"
 
 # HTML parsing for indexer scraping
 scraper = "0.29.0"
@@ -139,7 +139,7 @@ rand = "0.10.5"
 rust_cast = { version = "0.21.0", path = "../vendor/rust_cast", features = ["thread_safe"] }
 
 # mDNS device discovery
-mdns-sd = "0.23.0"
+mdns-sd = "0.23.1"
 flume = "0.12.0"
 
 # UPnP port forwarding
@@ -150,13 +150,13 @@ socket2 = "0.6.7"
 urlencoding = "2.1.3"
 strsim = "0.11.1"
 image = { version = "0.25.10", features = ["jpeg", "png", "webp"] }
-libc = "0.2.191"
+libc = "0.2.192"
 
 # Archive extraction (docs/design.md "Archive Extraction").
 # Pure-Rust for zip/7z; `unrar` statically links the vendored RARLAB unrar
 # C++ source, so no external `unrar`/`7z`/`unzip` binary is required.
-zip = { version = "9.9.0", default-features = false, features = ["deflate", "deflate64", "bzip2", "zstd", "lzma", "xz", "time"] }
-sevenz-rust2 = { version = "0.28.0", default-features = false, features = ["util", "compress", "aes256", "bzip2", "ppmd"] }
+zip = { version = "9.10.0", default-features = false, features = ["deflate", "deflate64", "bzip2", "zstd", "lzma", "xz", "time"] }
+sevenz-rust2 = { version = "0.29.0", default-features = false, features = ["util", "compress", "aes256", "bzip2", "ppmd"] }
 unrar = "0.5.8"
 
 [target.'cfg(windows)'.dependencies]
@@ -184,7 +184,7 @@ tower = { version = "0.5.3", features = ["util"] }
 async-graphql = { path = "../vendor/async-graphql" }
 
 [patch."https://github.com/Dastari/graphql-orm.git"]
-# Tooling only: the schema-export-only feature; see vendor/graphql-orm-macros/PATCH.md.
+# Kept in the tree for the export-only build and the recovery rehearsal; see vendor/graphql-orm-macros/PATCH.md.
 graphql-orm-macros = { path = "../vendor/graphql-orm-macros" }
 
 # The live backend is a debug build. SMB signing and encryption run in these crates, and unoptimised

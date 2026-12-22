@@ -225,6 +225,8 @@ pub(super) fn emit_generated_write_config(
     delete_many_mutation_name: &str,
     delete_many_scopes: &proc_macro2::TokenStream,
     requires_entity_policy: bool,
+    has_propagation: bool,
+    changed_companions: &[(syn::Path, proc_macro2::Span)],
 ) -> proc_macro2::TokenStream {
     // The entity's generated write configuration: what request admission
     // reads instead of taking it from each resolver.
@@ -268,10 +270,39 @@ pub(super) fn emit_generated_write_config(
                 const __GOM_REQUIRES_ENTITY_POLICY: bool = true;
             }
         });
+        // Committed relation transitions (#255): record each write before
+        // its `After` hooks run.
+        let record_source = has_propagation.then(|| {
+            quote! {
+                Self::__gom_record_relation_write(hook_ctx, action, before, after)?;
+            }
+        });
+        let record_companions = changed_companions.iter().map(|(projection, _)| quote! {
+            ::graphql_orm::__private::repository_write::__record_companion_write::<Self, #projection, #backend_marker>(
+                hook_ctx, action, before, after, changed_columns,
+            )?;
+        });
+        let note_relation_write = (has_propagation || !changed_companions.is_empty()).then(|| {
+            quote! {
+                #[allow(unused_variables)]
+                fn __gom_note_relation_write(
+                    hook_ctx: &mut ::graphql_orm::graphql::orm::MutationContext<'_, #backend_marker>,
+                    action: ::graphql_orm::graphql::orm::ChangeAction,
+                    before: ::std::option::Option<&Self>,
+                    after: ::std::option::Option<&Self>,
+                    changed_columns: ::std::option::Option<&[&'static str]>,
+                ) -> ::graphql_orm::Result<()> {
+                    #record_source
+                    #(#record_companions)*
+                    ::std::result::Result::Ok(())
+                }
+            }
+        });
         quote! {
             impl ::graphql_orm::graphql::orm::GeneratedWriteConfig for #struct_name {
                 type Backend = #backend_marker;
                 #requires_entity_policy
+                #note_relation_write
 
                 fn __gom_write_operation(
                     kind: ::graphql_orm::graphql::orm::GeneratedWriteKind,
@@ -1003,6 +1034,14 @@ pub(super) fn emit_operation_metadata_and_federation(
         resolver_federation_keys
             .push(quote! { &[::graphql_orm::graphql::federation::NODE_ID_FIELD] });
     }
+    let backend_marker = crate::backend::backend_marker_tokens(backend);
+    let trusted_changed_source = if entity_meta.changed_source_companion.is_some() {
+        quote! {
+            <Self as ::graphql_orm::graphql::subscriptions::__ChangedCompanionTarget<#backend_marker>>::TRUSTED_CHANGED_SOURCE
+        }
+    } else {
+        quote! { false }
+    };
     let operation_metadata_impl = quote! {
         #[doc(hidden)]
         impl #struct_name {
@@ -1022,6 +1061,7 @@ pub(super) fn emit_operation_metadata_and_federation(
             pub const __GOM_QUERIES_OPTED_OUT: bool = #queries_opted_out;
             pub const __GOM_MUTATIONS_OPTED_OUT: bool = #mutations_opted_out;
             pub const __GOM_SUBSCRIPTIONS_OPTED_OUT: bool = #subscriptions_opted_out;
+            pub const __GOM_TRUSTED_CHANGED_SOURCE: bool = #trusted_changed_source;
         }
 
         #generated_write_config

@@ -30,10 +30,10 @@ pub struct RefreshToken {
     pub user_id: String,
 
     /// SHA-256 of the refresh token. Private, with a trusted (Rust-only) filter so the
-    /// credential store finds a token with one indexed read. `trusted_filter` keeps it out of
+    /// credential store finds a token with one indexed read. The repository filter keeps it out of
     /// the GraphQL `RefreshTokenWhereInput` (and it is never an output or order field), so no
     /// API caller can match on it; see vendor/graphql-orm-macros/PATCH.md.
-    #[graphql_orm(private, trusted_filter)]
+    #[graphql_orm(private, filter = "repository")]
     #[filterable(type = "string")]
     pub token_hash: String,
 

@@ -11,7 +11,7 @@ use super::field_attrs::{
 };
 use super::helpers::{primary_key_default_sort, render_default_sort};
 use super::sql_types::rust_type_to_sql_type;
-use super::visibility::{has_graphql_complex, has_graphql_object_skip, scalar_output_is_readable};
+use super::visibility::{has_graphql_complex, scalar_output_is_readable};
 use crate::backend::{BackendKind, backend_quote_identifier_path};
 #[cfg(feature = "sqlite")]
 use quote::quote;
@@ -291,6 +291,8 @@ mod object_visibility_tests {
             for attribute in [
                 "#[graphql_orm(private)]",
                 "#[graphql_orm(read = false)]",
+                "#[graphql(skip)]",
+                "#[graphql(skip_output)]",
                 "#[input_only]",
             ] {
                 let input: DeriveInput = syn::parse_str(&format!(r#"
@@ -552,9 +554,14 @@ mod object_visibility_tests {
                             related: Option<Box<Record>>,
                         }}
                     "#, backend = backend.name())).unwrap();
-                    let tokens = generate_entity_impl(&input, metadata_only, false)
-                        .unwrap()
-                        .to_string();
+                    let result = generate_entity_impl(&input, metadata_only, false);
+                    if !metadata_only
+                        && (attribute.contains("visible") || attribute.contains("guard"))
+                    {
+                        assert!(result.unwrap_err().to_string().contains("ORM-owned"));
+                        continue;
+                    }
+                    let tokens = result.unwrap().to_string();
                     let relation = tokens.split("RelationMetadata {").nth(1).unwrap();
                     let expected = metadata_only && delegated;
                     assert!(
@@ -571,15 +578,8 @@ mod object_visibility_tests {
     }
 
     #[test]
-    fn scalar_output_metadata_follows_ownership_and_effective_flags() {
+    fn only_delegated_objects_support_graphql_output_restrictions() {
         for (attribute, delegated_readable) in [
-            ("", true),
-            ("#[graphql(skip)]", false),
-            ("#[graphql(skip = true)]", false),
-            ("#[graphql(skip = false)]", true),
-            ("#[graphql(skip_output)]", false),
-            ("#[graphql(skip_output = true)]", false),
-            ("#[graphql(skip_output = false)]", true),
             ("#[graphql(flatten)]", false),
             ("#[graphql(flatten = false)]", true),
             ("#[graphql(visible = false)]", false),
@@ -588,16 +588,6 @@ mod object_visibility_tests {
             ("#[graphql(guard = \"Guard\")]", false),
             ("#[graphql(inaccessible)]", false),
             ("#[graphql(inaccessible = false)]", true),
-            (
-                "#[graphql(derived(name = \"alias\", into = \"String\"))]",
-                true,
-            ),
-            (
-                "#[graphql(skip, derived(name = \"alias\", into = \"String\"))]",
-                false,
-            ),
-            ("#[serde(skip_serializing)]", true),
-            ("#[graphql(skip_input, secret)]", true),
         ] {
             let field = syn::Field::parse_named
                 .parse_str(&format!("{attribute} value: String"))
@@ -608,12 +598,144 @@ mod object_visibility_tests {
                 delegated_readable,
                 "{attribute}"
             );
-            assert!(
-                scalar_output_is_readable(&field, &metadata, true, &[]),
+            for backend in crate::backend::enabled_backends() {
+                let mut input: DeriveInput = syn::parse_str(&format!(
+                    r#"
+                    #[graphql_entity(backend = "{}", table = "records", plural = "Records")]
+                    struct Record {{
+                        #[primary_key] id: i64,
+                        {attribute} value: String,
+                    }}
+                    "#,
+                    backend.name()
+                ))
+                .unwrap();
+                let err = generate_graphql_entity(&input).expect_err(attribute);
+                assert!(err.to_string().contains("ORM-owned"), "{err}");
+                input.attrs.push(syn::parse_quote!(#[graphql(complex)]));
+                generate_graphql_entity(&input).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn owned_graphql_options_are_specific_to_structs_and_fields() {
+        for backend in crate::backend::enabled_backends() {
+            let backend = backend.name();
+            for object_fields in [None, Some(quote::quote!(#[graphql_orm(object_fields)]))] {
+                let valid: DeriveInput = syn::parse_quote! {
+                    #[graphql_entity(backend = #backend, table = "records", plural = "Records")]
+                    #object_fields
+                    #[graphql(rename_fields = "snake_case")]
+                    struct Record {
+                        #[primary_key] id: i64,
+                        #[graphql(name = "label", skip_output = false)] value: String,
+                        #[graphql(skip)] hidden: String,
+                        #[graphql(skip_output)] write_only: String,
+                    }
+                };
+                generate_graphql_entity(&valid).unwrap();
+
+                let invalid: DeriveInput = syn::parse_quote! {
+                    #[graphql_entity(backend = #backend, table = "records", plural = "Records")]
+                    #object_fields
+                    #[graphql(name = "Alias", skip, skip_output)]
+                    #[graphql(complex = true, r#guard = "Guard", future_object(flag))]
+                    struct Record {
+                        #[primary_key] id: i64,
+                        #[graphql(skip_output, rename_fields = "camelCase", r#future_field)]
+                        #[graphql(directive = scopes::apply(vec!["read"]))]
+                        write_only: String,
+                    }
+                };
+                let errors = generate_graphql_entity(&invalid).unwrap_err();
+                let messages: Vec<_> = errors.into_iter().map(|e| e.to_string()).collect();
+                let expected = [
+                    "name",
+                    "skip",
+                    "skip_output",
+                    "complex",
+                    "guard",
+                    "future_object",
+                    "rename_fields",
+                    "future_field",
+                    "directive",
+                ];
+                assert_eq!(messages.len(), expected.len(), "{messages:?}");
+                for (message, option) in messages.iter().zip(expected) {
+                    assert!(
+                        message.contains(&format!("#[graphql({option})]")),
+                        "{message}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn owned_options_cannot_bypass_field_parsing() {
+        for backend in crate::backend::enabled_backends() {
+            let backend = backend.name();
+            let input: DeriveInput = syn::parse_quote! {
+                #[graphql_entity(backend = #backend, table = "records", plural = "Records")]
+                struct Record {
+                    #[primary_key] id: i64,
+                    #[graphql(r#skip_output, skip_input, derived(name = "alias"), owned)]
+                    #[r#graphql(skip)]
+                    value: String,
+                    #[graphql(skip, cache_control(private), future::option)]
+                    #[relation(target = "Record", from = "id", to = "id", emit_fk = false)]
+                    related: Option<Box<Record>>,
+                }
+            };
+            let errors = generate_graphql_entity(&input).unwrap_err();
+            let messages: Vec<_> = errors.into_iter().map(|e| e.to_string()).collect();
+            assert_eq!(messages.len(), 7, "{messages:?}");
+            assert!(messages[0].contains("without raw identifiers"));
+            assert!(messages[4].contains("without raw identifiers"));
+            assert!(messages[5].contains("cache_control"));
+            assert!(messages[6].contains("future"));
+        }
+    }
+
+    #[test]
+    fn scalar_output_metadata_follows_ownership_and_effective_flags() {
+        for (attribute, delegated_readable, owned_readable) in [
+            ("", true, true),
+            ("#[graphql(skip)]", false, false),
+            ("#[graphql(skip = true)]", false, false),
+            ("#[graphql(skip = false)]", true, true),
+            ("#[graphql(skip_output)]", false, false),
+            ("#[graphql(skip_output = true)]", false, false),
+            ("#[graphql(skip_output = false)]", true, true),
+            (
+                "#[graphql(derived(name = \"alias\", into = \"String\"))]",
+                true,
+                true,
+            ),
+            (
+                "#[graphql(skip, derived(name = \"alias\", into = \"String\"))]",
+                false,
+                false,
+            ),
+            ("#[serde(skip_serializing)]", true, true),
+            ("#[graphql(skip_input, secret)]", true, true),
+        ] {
+            let field = syn::Field::parse_named
+                .parse_str(&format!("{attribute} value: String"))
+                .unwrap();
+            let metadata = parse_field_metadata(&field).unwrap();
+            assert_eq!(
+                scalar_output_is_readable(&field, &metadata, false, &[]),
+                delegated_readable,
                 "{attribute}"
             );
-            // This shared predicate also describes relation implementation fields.
-            assert!(metadata.graphql_readable(), "{attribute}");
+            assert_eq!(
+                scalar_output_is_readable(&field, &metadata, true, &[]),
+                owned_readable,
+                "{attribute}"
+            );
+            assert_eq!(metadata.graphql_readable(), owned_readable, "{attribute}");
         }
         let field: syn::Field = syn::parse_quote!(value: String);
         let metadata = parse_field_metadata(&field).unwrap();
@@ -654,12 +776,18 @@ mod object_visibility_tests {
             ("#[graphql(skip = true)]", true),
             ("#[graphql(skip = false)]", false),
             ("#[graphql(visible = false, skip)]", true),
+            ("#[graphql(skip_output)]", true),
+            ("#[graphql(skip_output = true)]", true),
+            ("#[graphql(skip_output = false)]", false),
             ("#[graphql(visible = false)]", false),
         ] {
             let field: syn::Field = syn::Field::parse_named
                 .parse_str(&format!("{attribute} hidden: String"))
                 .unwrap();
-            assert_eq!(has_graphql_object_skip(&field), skipped);
+            assert_eq!(
+                parse_field_metadata(&field).unwrap().graphql_object_skip,
+                skipped
+            );
         }
     }
 
@@ -1045,7 +1173,7 @@ mod attribute_composition_tests {
         let meta = parse_field_metadata(&field).unwrap();
         // `skip = false` keeps the legacy input exclusion (skip_false_compat_ui).
         assert!(meta.graphql_skip && meta.skip_input);
-        assert!(!has_graphql_object_skip(&field));
+        assert!(!meta.graphql_object_skip);
         assert_eq!(meta.serde_name, None);
     }
 
@@ -1932,7 +2060,13 @@ mod scalar_object_tests {
             let err = generate_graphql_entity(&input)
                 .expect_err("plain GraphQLEntity search_relation must fail closed");
             assert!(
-                err.to_string().contains("search_relation"),
+                err.to_string().contains(
+                    if field_attr.contains("visible") || field_attr.contains("guard") {
+                        "ORM-owned"
+                    } else {
+                        "search_relation"
+                    }
+                ),
                 "unexpected error for plain GraphQLEntity `{field_attr}`: {err}"
             );
         }
@@ -2361,93 +2495,289 @@ mod scalar_object_tests {
     }
 
     #[test]
-    fn trusted_filter_skips_graphql_input_and_rejects_invalid_combinations() {
-        let valid: DeriveInput = syn::parse_str(
+    fn private_and_unreadable_predicate_exposure_separates_repository_from_graphql() {
+        use super::super::metadata::PredicateExposure;
+
+        let parse = |field_src: &str| -> syn::Result<super::super::metadata::FieldMetadata> {
+            let field: syn::Field =
+                syn::parse::Parser::parse_str(syn::Field::parse_named, field_src).unwrap();
+            super::super::field_attrs::parse_field_metadata(&field)
+        };
+
+        // Issue #215 reproducer: read=false + graphql(skip) + filterable -> RepositoryOnly.
+        let meta = parse(
             r#"
-            #[graphql_entity(table = "tokens", plural = "Tokens")]
-            struct Token {
-                #[primary_key]
-                #[sortable]
-                #[filterable(type = "string")]
-                id: String,
-                #[graphql_orm(private, trusted_filter)]
-                #[filterable(type = "string")]
-                token_hash: String,
-            }
+            #[graphql(skip)]
+            #[graphql_orm(read = false, order = false, subscribe = false)]
+            #[filterable(type = "string")]
+            source_tag: String
             "#,
         )
         .unwrap();
-        let generated = generate_graphql_entity(&valid).unwrap().to_string();
-        assert!(
-            !generated.contains("compile_error"),
-            "valid trusted_filter must expand cleanly: {generated}"
+        assert_eq!(meta.filter_exposure(), PredicateExposure::RepositoryOnly);
+        assert_eq!(meta.order_exposure(), PredicateExposure::Disabled);
+
+        // Derive-owned read=false + filterable + sortable -> RepositoryOnly for both.
+        let meta = parse(
+            r#"
+            #[graphql_orm(read = false)]
+            #[filterable(type = "string")]
+            #[sortable]
+            custody_key: String
+            "#,
+        )
+        .unwrap();
+        assert_eq!(meta.filter_exposure(), PredicateExposure::RepositoryOnly);
+        assert_eq!(meta.order_exposure(), PredicateExposure::RepositoryOnly);
+
+        // Explicit private + filter="repository" / order="repository" -> RepositoryOnly.
+        let meta = parse(
+            r#"
+            #[graphql_orm(private, filter = "repository", order = "repository")]
+            #[filterable(type = "string")]
+            #[sortable]
+            partition: String
+            "#,
+        )
+        .unwrap();
+        assert_eq!(meta.filter_exposure(), PredicateExposure::RepositoryOnly);
+        assert_eq!(meta.order_exposure(), PredicateExposure::RepositoryOnly);
+
+        // Readable field with explicit filter="repository" / order="repository" -> RepositoryOnly.
+        let meta = parse(
+            r#"
+            #[graphql_orm(filter = "repository", order = "repository")]
+            #[filterable(type = "string")]
+            #[sortable]
+            label: String
+            "#,
+        )
+        .unwrap();
+        assert_eq!(meta.filter_exposure(), PredicateExposure::RepositoryOnly);
+        assert_eq!(meta.order_exposure(), PredicateExposure::RepositoryOnly);
+
+        // Unreadable field with explicit filter="public" / order="public" -> Public.
+        let meta = parse(
+            r#"
+            #[graphql_orm(read = false, filter = "public", order = "public")]
+            #[filterable(type = "string")]
+            #[sortable]
+            token: String
+            "#,
+        )
+        .unwrap();
+        assert_eq!(meta.filter_exposure(), PredicateExposure::Public);
+        assert_eq!(meta.order_exposure(), PredicateExposure::Public);
+
+        // Diagnostics: private + public, missing filterable/sortable, invalid values.
+        for (src, expected) in [
+            (
+                r#"#[graphql_orm(private, filter = "public")] #[filterable(type = "string")] x: String"#,
+                "private fields cannot declare filter = \"public\"",
+            ),
+            (
+                r#"#[graphql_orm(private, order = "public")] #[sortable] x: String"#,
+                "private fields cannot declare order = \"public\"",
+            ),
+            (
+                r#"#[graphql_orm(filter = "repository")] x: String"#,
+                "require #[filterable]",
+            ),
+            (
+                r#"#[graphql_orm(order = "repository")] x: String"#,
+                "require #[sortable]",
+            ),
+            (
+                r#"#[graphql_orm(filter = "internal")] #[filterable(type = "string")] x: String"#,
+                "filter must be a boolean, \"public\", or \"repository\"",
+            ),
+            (
+                r#"#[graphql_orm(order = "internal")] #[sortable] x: String"#,
+                "order must be a boolean, \"public\", or \"repository\"",
+            ),
+        ] {
+            let err = parse(src).err().expect("expected parse error");
+            assert!(
+                err.to_string().contains(expected),
+                "expected `{expected}` in `{err}` for `{src}`"
+            );
+        }
+
+        // Across all enabled backends, repository-only filter/order fields stay absent from
+        // GeneratedInputFields::FIELDS while remaining public Rust struct fields.
+        for backend in crate::backend::enabled_backends() {
+            let backend = backend.name();
+            let input: DeriveInput = syn::parse_str(&format!(
+                r#"
+                #[graphql_entity(backend = "{backend}", table = "records", plural = "Records")]
+                struct Record {{
+                    #[primary_key]
+                    #[filterable(type = "string")]
+                    #[sortable]
+                    id: String,
+                    #[graphql(skip)]
+                    #[graphql_orm(read = false, order = false, subscribe = false)]
+                    #[filterable(type = "string")]
+                    source_tag: String,
+                    #[graphql_orm(private, filter = "repository", order = "repository")]
+                    #[filterable(type = "string")]
+                    #[sortable]
+                    private_part: String,
+                }}
+                "#
+            ))
+            .unwrap();
+            let generated = generate_graphql_entity(&input).unwrap().to_string();
+            assert!(generated.contains("pub source_tag :"));
+            assert!(generated.contains("pub private_part :"));
+            assert!(
+                generated.contains("source_tag : :: std :: default :: Default :: default ()"),
+                "source_tag must be skipped in GraphQL InputType::parse on {backend}"
+            );
+            assert!(
+                generated.contains("private_part : :: std :: default :: Default :: default ()"),
+                "private_part must be skipped in GraphQL InputType::parse on {backend}"
+            );
+            assert!(
+                !generated.contains("InputField { name : \"sourceTag\""),
+                "sourceTag must not appear in GraphQL InputFields on {backend}"
+            );
+            assert!(
+                !generated.contains("InputField { name : \"privatePart\""),
+                "privatePart must not appear in GraphQL InputFields on {backend}"
+            );
+        }
+    }
+
+    #[test]
+    fn predicate_exposure_is_order_independent_for_enum_text_private_and_graphql_skip() {
+        use super::super::metadata::PredicateExposure;
+
+        let parse = |field_src: &str| -> syn::Result<super::super::metadata::FieldMetadata> {
+            let field: syn::Field =
+                syn::parse::Parser::parse_str(syn::Field::parse_named, field_src).unwrap();
+            super::super::field_attrs::parse_field_metadata(&field)
+        };
+
+        // M1: enum_text + filter = "repository" + #[filterable(type = "enum")] in any order.
+        for src in [
+            r#"#[graphql_orm(filter = "repository", enum_text)] #[filterable(type = "enum")] status: Stage"#,
+            r#"#[graphql_orm(enum_text, filter = "repository")] #[filterable(type = "enum")] status: Stage"#,
+            r#"#[filterable(type = "enum")] #[graphql_orm(filter = "repository", enum_text)] status: Stage"#,
+        ] {
+            let meta =
+                parse(src).unwrap_or_else(|err| panic!("unexpected error for `{src}`: {err}"));
+            assert_eq!(
+                meta.filter_exposure(),
+                PredicateExposure::RepositoryOnly,
+                "expected RepositoryOnly for `{src}`"
+            );
+        }
+
+        // L2 & L3: `private` defaults to Disabled and is order-independent with filter/order.
+        let bare_private = parse(
+            r#"
+            #[graphql_orm(private)]
+            #[filterable(type = "string")]
+            #[sortable]
+            secret: String
+            "#,
+        )
+        .unwrap();
+        assert_eq!(bare_private.filter_exposure(), PredicateExposure::Disabled);
+        assert_eq!(bare_private.order_exposure(), PredicateExposure::Disabled);
+
+        for src in [
+            r#"#[graphql_orm(filter = "repository", private)] #[filterable(type = "string")] x: String"#,
+            r#"#[graphql_orm(private, filter = "repository")] #[filterable(type = "string")] x: String"#,
+            r#"#[graphql_orm(filter = "repository")] #[graphql_orm(private)] #[filterable(type = "string")] x: String"#,
+        ] {
+            let meta =
+                parse(src).unwrap_or_else(|err| panic!("unexpected error for `{src}`: {err}"));
+            assert_eq!(
+                meta.filter_exposure(),
+                PredicateExposure::RepositoryOnly,
+                "expected RepositoryOnly for `{src}`"
+            );
+        }
+
+        for src in [
+            r#"#[graphql_orm(order = "repository", private)] #[sortable] x: String"#,
+            r#"#[graphql_orm(private, order = "repository")] #[sortable] x: String"#,
+            r#"#[graphql_orm(order = "repository")] #[graphql_orm(private)] #[sortable] x: String"#,
+        ] {
+            let meta =
+                parse(src).unwrap_or_else(|err| panic!("unexpected error for `{src}`: {err}"));
+            assert_eq!(
+                meta.order_exposure(),
+                PredicateExposure::RepositoryOnly,
+                "expected RepositoryOnly for `{src}`"
+            );
+        }
+
+        for (src, expected) in [
+            (
+                r#"#[graphql_orm(filter = "public", private)] #[filterable(type = "string")] x: String"#,
+                "private fields cannot declare filter = \"public\"",
+            ),
+            (
+                r#"#[graphql_orm(order = "public", private)] #[sortable] x: String"#,
+                "private fields cannot declare order = \"public\"",
+            ),
+        ] {
+            let err = parse(src).err().expect("expected private+public refusal");
+            assert!(
+                err.to_string().contains(expected),
+                "expected `{expected}` in `{err}` for `{src}`"
+            );
+        }
+
+        // M3: #[graphql(skip)] alone (without read = false) defaults to RepositoryOnly,
+        // while #[graphql(skip = false)] stays Public and explicit public opt-in works.
+        let skip_only = parse(
+            r#"
+            #[graphql(skip)]
+            #[filterable(type = "string")]
+            #[sortable]
+            skip_only_tag: String
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            skip_only.filter_exposure(),
+            PredicateExposure::RepositoryOnly
         );
-        assert!(
-            generated.contains("pub token_hash : :: core :: option :: Option < :: graphql_orm :: graphql :: filters :: StringFilter >"),
-            "trusted_filter must keep the Rust WhereInput field: {generated}"
-        );
-        let input_fields_start = generated
-            .find("impl :: graphql_orm :: graphql :: input_object :: GeneratedInputFields for TokenWhereInput")
-            .expect("TokenWhereInput GeneratedInputFields impl emitted");
-        let input_fields_end = generated[input_fields_start..]
-            .find("impl :: graphql_orm :: async_graphql :: InputType for TokenWhereInput")
-            .expect("TokenWhereInput InputType impl emitted")
-            + input_fields_start;
-        let where_schema_fields = &generated[input_fields_start..input_fields_end];
-        assert!(
-            where_schema_fields.contains("name : \"id\""),
-            "public filter fields must remain in TokenWhereInput schema metadata: {where_schema_fields}"
-        );
-        assert!(
-            !where_schema_fields.contains("\"tokenHash\""),
-            "trusted_filter must omit tokenHash from TokenWhereInput schema metadata: {where_schema_fields}"
-        );
-        assert!(
-            generated.contains("token_hash : :: std :: default :: Default :: default ()"),
-            "GraphQL InputType::parse must default-initialize trusted_filter fields: {generated}"
-        );
-        assert!(
-            generated.contains("is_filterable : false"),
-            "trusted_filter must not advertise the private field as publicly filterable"
+        assert_eq!(
+            skip_only.order_exposure(),
+            PredicateExposure::RepositoryOnly
         );
 
-        let non_private: DeriveInput = syn::parse_str(
+        let skip_false = parse(
             r#"
-            #[graphql_entity(table = "tokens", plural = "Tokens")]
-            struct Token {
-                #[primary_key]
-                id: String,
-                #[graphql_orm(trusted_filter)]
-                #[filterable(type = "string")]
-                token_hash: String,
-            }
+            #[graphql(skip = false)]
+            #[filterable(type = "string")]
+            #[sortable]
+            public_tag: String
             "#,
         )
         .unwrap();
-        let err = generate_graphql_entity(&non_private).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("trusted_filter is only valid on private fields"),
-            "unexpected error: {err}"
-        );
+        assert_eq!(skip_false.filter_exposure(), PredicateExposure::Public);
+        assert_eq!(skip_false.order_exposure(), PredicateExposure::Public);
 
-        let non_filterable: DeriveInput = syn::parse_str(
+        let skip_with_public = parse(
             r#"
-            #[graphql_entity(table = "tokens", plural = "Tokens")]
-            struct Token {
-                #[primary_key]
-                id: String,
-                #[graphql_orm(private, trusted_filter)]
-                token_hash: String,
-            }
+            #[graphql(skip)]
+            #[graphql_orm(filter = "public", order = "public")]
+            #[filterable(type = "string")]
+            #[sortable]
+            explicit_public_tag: String
             "#,
         )
         .unwrap();
-        let err = generate_graphql_entity(&non_filterable).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("trusted_filter requires #[filterable"),
-            "unexpected error: {err}"
+        assert_eq!(
+            skip_with_public.filter_exposure(),
+            PredicateExposure::Public
         );
+        assert_eq!(skip_with_public.order_exposure(), PredicateExposure::Public);
     }
 }

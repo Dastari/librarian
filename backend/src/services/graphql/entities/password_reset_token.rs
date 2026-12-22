@@ -50,7 +50,7 @@ pub struct PasswordResetToken {
     /// When a newer reset link or account action invalidated this link before use.
     /// Private with a trusted filter so `ResetLinkStore` can update/consume atomically
     /// without widening the public GraphQL schema.
-    #[graphql_orm(private, trusted_filter)]
+    #[graphql_orm(private, filter = "repository")]
     #[filterable(type = "date")]
     pub invalidated_at: Option<String>,
 
