@@ -41,6 +41,7 @@ impl_string_pk_batch_load!(
     super::LibraryScanRun,
     super::LibraryPreference,
     super::ListEntry,
+    super::MatchDecision,
     super::MediaChapter,
     super::MediaFile,
     super::MetadataCache,

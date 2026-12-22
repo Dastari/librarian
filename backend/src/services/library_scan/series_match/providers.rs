@@ -1,4 +1,5 @@
 // Only public provider data enters this bounded cache. Never cache a local library result.
+use crate::services::http_client::{OutboundHttpProfile, outbound_client_builder};
 use async_graphql::SimpleObject;
 use reqwest::{Client, RequestBuilder};
 use serde_json::{Value, json};
@@ -239,7 +240,10 @@ impl Cache {
     }
 }
 pub async fn online(q: &str) -> (Vec<SeriesHit>, Vec<String>) {
-    let Ok(client) = Client::builder().timeout(Duration::from_secs(6)).build() else {
+    let Ok(client) = outbound_client_builder(OutboundHttpProfile::Metadata)
+        .timeout(Duration::from_secs(6))
+        .build()
+    else {
         return (vec![], vec!["Online search unavailable".into()]);
     };
     let key = std::env::var("TVDB_API_KEY")
@@ -249,7 +253,7 @@ pub async fn online(q: &str) -> (Vec<SeriesHit>, Vec<String>) {
     let direct = async {
         let k = key.ok_or("licensed API key not configured")?;
         // A login body must never follow a redirect to another host.
-        let direct = Client::builder()
+        let direct = outbound_client_builder(OutboundHttpProfile::Metadata)
             .timeout(Duration::from_secs(6))
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -320,7 +324,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = Client::new();
+        let client = outbound_client_builder(OutboundHttpProfile::Metadata)
+            .build()
+            .unwrap();
         let mut cache = Cache::default();
         let by_slug = cache
             .search(
@@ -355,7 +361,9 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let mut cache = Cache::default();
-        let client = Client::new();
+        let client = outbound_client_builder(OutboundHttpProfile::Metadata)
+            .build()
+            .unwrap();
         let q = "https://thetvdb.com/series/42";
         assert_eq!(tvdb_id("tvdb:42"), Some(42));
         assert_eq!(tvdb_id("https://example.org/42"), None);
