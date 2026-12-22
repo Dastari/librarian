@@ -30,6 +30,7 @@ Exit 0 means counts agree and the structural checks found no suspect links. Exit
 | EXISTING_LINK | A persisted target is present |
 | MATCH_AMBIGUOUS | A tie or conflicting series identity requires review |
 | MATCH_LOW_CONFIDENCE | A candidate fell below the matching threshold |
+| MATCH_DUPLICATE_COPY | The film or episode already has another file |
 | MATCH_MISSING_HINT | Missing title or numbering information |
 | MATCH_MISSING_EPISODE | Selected series lacks a matching episode |
 | TMDB_NOT_CONFIGURED | Movie provider unavailable by configuration |
