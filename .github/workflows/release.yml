@@ -4,22 +4,29 @@ on:
   push:
     tags:
       - 'v*'
+  # A manual run builds everything and pushes a sha- image, but publishes no release.
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Tag to build (e.g., v1.0.0)'
-        required: false
-        default: 'latest'
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  build-and-push:
+  # One job per platform on a runner of that platform. Emulating arm64 on an amd64 runner ran out
+  # of memory in the final link after hours, which left releases without an image.
+  build-image:
     # Pre-release tags (v0.3.3-dev.1, v0.4.0-rc.1) are test builds: binaries only, no image.
     if: ${{ !(startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-')) }}
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
     permissions:
       contents: read
       packages: write
@@ -43,24 +50,109 @@ jobs:
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=ref,event=tag
-            type=raw,value=latest,enable=${{ github.ref == format('refs/tags/{0}', github.event.inputs.tag) || startsWith(github.ref, 'refs/tags/v') }}
-            type=sha,prefix=sha-
 
-      - name: Build and push Docker image
+      # Image names must be lower case; the repository name is not.
+      - name: Name the image
+        run: echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      # Pushed without a tag: build-and-push tags both platforms together once both exist.
+      - name: Build and push by digest
+        id: build
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
         with:
           context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: linux/${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          platforms: linux/amd64,linux/arm64
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=image-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
+
+      - name: Start the image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker run -d --name librarian -p 3000:3000 \
+            -e JWT_SECRET="$(openssl rand -hex 32)" \
+            -e LIBRARIAN_SOURCE_CREDENTIAL_KEY="$(openssl rand -base64 32)" \
+            "${IMAGE}@${DIGEST}"
+          for _ in $(seq 60); do
+            if curl -fsS http://localhost:3000/healthz; then exit 0; fi
+            sleep 1
+          done
+          docker logs librarian
+          exit 1
+
+      - name: Record digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: image-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  build-and-push:
+    needs: build-image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: image-digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata for Docker
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=tag
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
+            type=sha,prefix=sha-
+
+      - name: Tag both platforms as one image
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          IMAGE="${REGISTRY}/${GITHUB_REPOSITORY,,}"
+          args=()
+          while IFS= read -r tag; do
+            if [ -n "$tag" ]; then args+=(-t "$tag"); fi
+          done <<< "$TAGS"
+          sources=()
+          for digest in "${RUNNER_TEMP}"/digests/*; do
+            sources+=("${IMAGE}@sha256:$(basename "$digest")")
+          done
+          if [ "${#sources[@]}" -ne 2 ]; then echo "Expected two platforms, found ${#sources[@]}"; exit 1; fi
+          docker buildx imagetools create "${args[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "$(head -n1 <<< "$TAGS")"
 
   build-distro-linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     permissions:
       contents: read
 
@@ -115,6 +207,7 @@ jobs:
 
   build-windows-server:
     runs-on: windows-latest
+    timeout-minutes: 120
     permissions:
       contents: read
 
@@ -178,7 +271,7 @@ jobs:
       ${{ always() && startsWith(github.ref, 'refs/tags/v')
       && needs.build-distro-linux.result == 'success'
       && needs.build-windows-server.result == 'success'
-      && (needs.build-and-push.result == 'success' || needs.build-and-push.result == 'skipped') }}
+      && (needs.build-and-push.result == 'success' || contains(github.ref_name, '-')) }}
     permissions:
       contents: write
     env:
@@ -198,10 +291,18 @@ jobs:
             exit 1
           fi
 
-      - name: Download artifacts
+      # By name: everything under dist/ is published, and the image digests must not be.
+      - name: Download Linux build
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          path: dist
+          name: distro-linux
+          path: dist/distro-linux
+
+      - name: Download Windows build
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-server
+          path: dist/windows-server
 
       - name: Sign release manifest
         env:
