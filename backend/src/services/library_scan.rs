@@ -6197,6 +6197,7 @@ impl LibraryScanService {
         } else {
             graphql_entity_operations as f64 / scanned_count as f64
         };
+        self.scan_queue.lock().await.finishing(library_id);
         self.update_scan_run(
             scan_run_id,
             UpdateLibraryScanRunInput {
@@ -6390,6 +6391,7 @@ impl LibraryScanService {
                         e
                     );
                 }
+                self.scan_queue.lock().await.finishing(&job.library_id);
                 let cleanup = async {
                     if let Ok(auth_user) = self.system_auth_user(None).await {
                         let _ = self
@@ -15025,6 +15027,18 @@ impl LibraryScanService {
                 .end
                 .map(|end| (end - planned.start).max(0.0).round() as i32);
             if let Some(row) = existing.get(index) {
+                // A repeat import plans the same chapters. Clearing where they start in their file
+                // would lose it for good if that import then has nothing to place.
+                if row.media_file_id.is_some()
+                    && row.chapter_number == number
+                    && row.title.as_deref() == Some(planned.title.as_str())
+                    && row.start_time_secs == planned.start
+                    && row.end_time_secs == planned.end
+                    && row.duration_secs == duration
+                {
+                    ids.push(row.id.clone());
+                    continue;
+                }
                 let data = self
                     .execute_mutation(
                         auth_user,

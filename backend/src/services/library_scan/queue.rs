@@ -28,6 +28,14 @@ impl ScanQueue {
         Some(job.scan_run_id.clone())
     }
 
+    /// A running scan is about to be recorded as over, with tidying up still to do. Whoever asks
+    /// from now on wants another one, which waits for this one to be released.
+    pub(super) fn finishing(&mut self, library_id: &str) {
+        if let Some((_, joinable)) = self.active.get_mut(library_id) {
+            *joinable = false;
+        }
+    }
+
     /// Forget every running scan, for a worker that starts with none.
     pub(super) fn release_all(&mut self) {
         self.active.clear();
@@ -112,6 +120,29 @@ impl LibraryScanService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_request_after_a_scan_is_over_waits_for_a_new_one() {
+        let mut q = ScanQueue::default();
+        let job = |run: &str| ScanJob {
+            library_id: "tv".into(),
+            scan_run_id: run.into(),
+            scope: ScanScope::Full,
+        };
+        q.pending.push_back(job("first"));
+        q.claim().unwrap();
+        assert_eq!(
+            q.coalesce("tv", &ScanScope::Full).as_deref(),
+            Some("first"),
+            "a scan still under way answers a second request"
+        );
+        q.finishing("tv");
+        assert_eq!(q.coalesce("tv", &ScanScope::Full), None);
+        q.pending.push_back(job("second"));
+        assert!(q.claim().is_none(), "never two scans of one library");
+        q.active.remove("tv");
+        assert_eq!(q.claim().unwrap().scan_run_id, "second");
+    }
+
     #[test]
     fn a_full_request_upgrades_pending_changes_during_a_partial_walk() {
         let mut q = ScanQueue::default();

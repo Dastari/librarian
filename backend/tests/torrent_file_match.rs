@@ -1532,7 +1532,7 @@ async fn a_files_own_chapters_replace_the_listing_and_can_be_undone() {
         std::fs::remove_file(&meta).unwrap();
     })
     .await;
-    let (library_id, _) = library(&app, &mut admin, "books", "AUDIOBOOKS").await;
+    let (library_id, library_path) = library(&app, &mut admin, "books", "AUDIOBOOKS").await;
     let (book, _) = audiobook_with_chapters(&mut admin, &library_id, "The Long Way", 3).await;
     link_to_book(&mut admin, &seeded, &book, &library_id).await;
     let processed = process(&mut admin, &seeded).await;
@@ -1551,6 +1551,25 @@ async fn a_files_own_chapters_replace_the_listing_and_can_be_undone() {
     assert!(
         placed["audiobook"]["providerChapters"].is_string(),
         "kept for undoing: {placed}"
+    );
+
+    // Importing again when nothing can be copied: where the chapters start has to survive it.
+    let copied = files_under(&library_path);
+    assert_eq!(copied.len(), 1, "{copied:?}");
+    let folder = copied[0].parent().unwrap().to_path_buf();
+    let aside = library_path.with_extension("aside");
+    std::fs::rename(&folder, &aside).unwrap();
+    std::fs::write(&folder, "in the way").unwrap();
+    let again = process(&mut admin, &seeded).await;
+    assert_eq!(again["processSource"]["filesProcessed"], 0, "{again}");
+    std::fs::remove_file(&folder).unwrap();
+    std::fs::rename(&aside, &folder).unwrap();
+    let placed = admin.query(PLACED, json!({ "id": book })).await;
+    let after = placed["audiobook"]["chapters"]["edges"].as_array().unwrap();
+    assert_eq!(after[1]["node"]["fileOffsetSecs"], 120.0, "{placed}");
+    assert_eq!(
+        after[1]["node"]["mediaFileId"], rows[1]["node"]["mediaFileId"],
+        "{placed}"
     );
 
     let restored = admin
