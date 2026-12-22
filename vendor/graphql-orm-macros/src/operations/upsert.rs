@@ -545,6 +545,8 @@ pub(super) struct UpsertRepositoryInput<'a> {
     pub(super) upsert_change_binds_repo: &'a [proc_macro2::TokenStream],
     pub(super) repository_upsert_entity_id: &'a proc_macro2::TokenStream,
     pub(super) queue_changed_event_is_async: bool,
+    pub(super) has_propagation: bool,
+    pub(super) has_companions: bool,
 }
 
 pub(super) fn emit_upsert_repository_and_trait(
@@ -583,7 +585,16 @@ pub(super) fn emit_upsert_repository_and_trait(
         upsert_change_binds_repo,
         repository_upsert_entity_id,
         queue_changed_event_is_async,
+        has_propagation,
+        has_companions,
     } = input;
+    let queue_change_with_before = super::repository_extensions::queue_change_with_before_override(
+        has_propagation,
+        has_companions,
+        backend_marker,
+        quote! { __gom_upsert_queue_change_with_before },
+        Some(quote! { __gom_upsert_note_relation_write }),
+    );
     let queue_change_future = super::repository_extensions::queue_changed_event_future_expr(
         queue_changed_event_is_async,
         quote! { hook_ctx },
@@ -674,6 +685,7 @@ pub(super) fn emit_upsert_repository_and_trait(
                 const __GOM_UPSERT_INSERT_VALUES: &'static [&'static str] = &[#(#upsert_insert_value_literals),*];
                 const __GOM_UPSERT_CONFLICT_COLUMNS: &'static [&'static str] = &[#(#upsert_conflict_column_literals),*];
                 #upsert_bound_columns_const
+                const __GOM_UPSERT_EXPLICIT_COLUMNS: &'static [&'static str] = &[#(#upsert_update_columns),*];
                 const __GOM_UPSERT_UPDATE_COLUMNS: &'static [&'static str] = &[#(#upsert_update_column_literals),*];
                 const __GOM_UPSERT_MANAGED_VERSION_COLUMN: ::std::option::Option<&'static str> = #managed_version_column_option;
                 const __GOM_CREATE_FIELDS: &'static [::graphql_orm::graphql::orm::GeneratedCreateField<#create_input>] = Self::__GOM_CREATE_FIELDS;
@@ -753,6 +765,8 @@ pub(super) fn emit_upsert_repository_and_trait(
                 ) -> impl ::std::future::Future<Output = ::graphql_orm::Result<()>> + ::std::marker::Send + 'a {
                     #queue_change_future
                 }
+
+                #queue_change_with_before
             }
 
             impl ::graphql_orm::graphql::orm::MutationContextUpsert<#backend_marker> for #struct_name {

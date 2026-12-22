@@ -1,0 +1,16 @@
+query SeriesMatchReview($libraryId: String!) {
+  matchReview(libraryId: $libraryId) {
+    files { fileId path expected episodeId locked suspect }
+    rules { folder expected showId }
+    shows { showId name episodes { episodeId season episode } }
+    history { batchId actorId recordedAt subject reason prior result locked current }
+  }
+}
+
+mutation EditMatches($libraryId: String!, $links: [EpisodeDecisionInput!]!, $rules: [SeriesRuleInput!]!) {
+  editMatches(libraryId: $libraryId, links: $links, rules: $rules)
+}
+
+mutation UndoMatches($libraryId: String!, $batchId: String!) {
+  undoMatches(libraryId: $libraryId, batchId: $batchId)
+}

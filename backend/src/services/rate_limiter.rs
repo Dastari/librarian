@@ -127,6 +127,7 @@ impl RateLimitedClient {
             .get(url)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("HTTP request failed")
     }
 
@@ -145,6 +146,7 @@ impl RateLimitedClient {
             .query(query)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("HTTP request failed")
     }
 
@@ -167,6 +169,7 @@ impl RateLimitedClient {
             .query(query)
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("HTTP request failed")
     }
 
@@ -244,15 +247,17 @@ where
         match operation().await {
             Ok(result) => return Ok(result),
             Err(e) => {
+                // An error can quote the request, and some providers take their key in its address.
+                let error = crate::services::redact::redact_text(&format!("{e:#}"));
                 if attempts >= config.max_retries {
                     warn!(
                         operation = %operation_name,
                         attempts = attempts,
-                        error = %format!("{:#}", e),
-                        "Operation failed after max retries: operation='{}', attempts={}, error={:#}",
+                        error = %error,
+                        "Operation failed after max retries: operation='{}', attempts={}, error={}",
                         operation_name,
                         attempts,
-                        e
+                        error
                     );
                     return Err(e);
                 }
@@ -262,13 +267,13 @@ where
                 warn!(
                     operation = %operation_name,
                     attempt = attempts,
-                    error = %format!("{:#}", e),
+                    error = %error,
                     retry_in_ms = retry_ms,
-                    "Operation failed, retrying: operation='{}', attempt={}, retry_in_ms={}, error={:#}",
+                    "Operation failed, retrying: operation='{}', attempt={}, retry_in_ms={}, error={}",
                     operation_name,
                     attempts,
                     retry_ms,
-                    e
+                    error
                 );
                 tokio::time::sleep(duration).await;
             }

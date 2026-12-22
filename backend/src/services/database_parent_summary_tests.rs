@@ -727,8 +727,7 @@ async fn torrent_lifecycle_invalidates_old_new_typed_targets_without_changing_su
         vec![event(&first.id, Some("Torrent"))],
         "a torrent state change writes no track row"
     );
-    // A move: propagation only knows the new track, so the old one is written directly
-    // (the new one is also written, which is why it appears twice).
+    // A move reaches both tracks by propagation (graphql-orm 0.337), and the hook writes both.
     Torrent::update_by_id(
         &db,
         &torrent.id,
@@ -743,6 +742,7 @@ async fn torrent_lifecycle_invalidates_old_new_typed_targets_without_changing_su
         track_events(&mut events),
         expect(vec![
             event(&first.id, None),
+            event(&first.id, Some("Torrent")),
             event(&second.id, None),
             event(&second.id, Some("Torrent")),
         ])
@@ -803,7 +803,7 @@ async fn rss_library_status_reparent_and_delete_invalidate_surviving_libraries()
     .await
     .unwrap();
     assert_eq!(seen(), vec![event(&first.id, Some("RssFeed"))]);
-    // A move writes the old library directly; the new one is propagated and also written.
+    // A move reaches both libraries by propagation, and the hook writes both.
     RssFeed::update_by_id(
         &db,
         &feed.id,
@@ -818,6 +818,7 @@ async fn rss_library_status_reparent_and_delete_invalidate_surviving_libraries()
         seen(),
         expect(vec![
             event(&first.id, None),
+            event(&first.id, Some("RssFeed")),
             event(&second.id, None),
             event(&second.id, Some("RssFeed")),
         ])
@@ -890,7 +891,7 @@ async fn movie_collection_invalidation_uses_library_and_provider_key_and_old_new
     .await
     .unwrap();
     assert_eq!(seen(), vec![event(&first.id, Some("Movie"))]);
-    // Leaving a collection writes it directly; the new one is reached by propagation only.
+    // Leaving a collection writes it directly; propagation reaches the old and the new one.
     Movie::update_by_id(
         &db,
         &row.id,
@@ -905,6 +906,7 @@ async fn movie_collection_invalidation_uses_library_and_provider_key_and_old_new
         seen(),
         expect(vec![
             event(&first.id, None),
+            event(&first.id, Some("Movie")),
             event(&second.id, Some("Movie"))
         ])
     );
@@ -966,6 +968,7 @@ async fn pending_status_retarget_and_delete_invalidate_only_typed_old_new_target
         track_events(&mut events),
         expect(vec![
             event(&first.id, None),
+            event(&first.id, Some("PendingFileMatch")),
             event(&second.id, None),
             event(&second.id, Some("PendingFileMatch")),
         ])

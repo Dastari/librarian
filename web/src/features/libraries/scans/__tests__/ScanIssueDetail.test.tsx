@@ -1,4 +1,5 @@
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { ActionProvider } from "glass-ux/actions";
 import { TooltipProvider } from "glass-ux/tooltip";
 import type { ReactNode } from "react";
@@ -8,7 +9,9 @@ import { ScanIssueDetail } from "../ScanIssueDetail";
 import { useScanIssueActions } from "../useScanIssueActions";
 import type { IssueRow } from "../useScans";
 
-vi.mock("@apollo/client/react", () => ({ useMutation: () => [vi.fn()] }));
+const { mutate, toast } = vi.hoisted(() => ({ mutate: vi.fn(), toast: { success: vi.fn(), info: vi.fn() } }));
+vi.mock("@apollo/client/react", () => ({ useMutation: () => [mutate] }));
+vi.mock("glass-ux/toast", async (original) => ({ ...await original<typeof import("glass-ux/toast")>(), toast }));
 vi.mock("@/lib/graphql/live/hooks", () => ({ useLiveQuery: () => ({ data: { mediaFiles: { edges: [] } }, loading: false, refetch: vi.fn() }) }));
 
 const issue = (overrides: Partial<IssueRow>): IssueRow => ({
@@ -41,5 +44,25 @@ describe("scan issue dialog", () => {
     render(<Harness row={issue({ issueCode: "ANALYSIS_FAILED", stage: "ANALYSIS", detailsJson: null })} />, { wrapper });
     expect(screen.queryByRole("button", { name: "Keep this one" })).toBeNull();
     expect(screen.getAllByRole("button", { name: /Retry analysis|Mark resolved/ }).length).toBeGreaterThan(0);
+  });
+
+  it.each([true, false])("says whether a retry was really queued (%s)", async (queued) => {
+    vi.clearAllMocks();
+    const message = queued ? "Analysis retry queued." : "Analysis is already queued or the file is already analyzed.";
+    mutate.mockResolvedValue({ data: { retryScanIssue: { success: true, queued, message } } });
+    render(<Harness row={issue({ issueCode: "FFPROBE_TIMEOUT", stage: "ANALYSIS", detailsJson: null })} />, { wrapper });
+    await userEvent.click(screen.getByRole("button", { name: /Retry analysis/ }));
+    await waitFor(() => expect(queued ? toast.success : toast.info).toHaveBeenCalledWith(message));
+    expect(queued ? toast.info : toast.success).not.toHaveBeenCalled();
+  });
+
+  it.each([{ mediaFile: null }, { resolvedAt: "2026-11-03T10:00:00Z" }])("hides a retry that cannot work for %o", (overrides) => {
+    render(<Harness row={issue({ issueCode: "FFPROBE_TIMEOUT", stage: "ANALYSIS", detailsJson: null, ...overrides })} />, { wrapper });
+    expect(screen.queryByRole("button", { name: /Retry analysis/ })).toBeNull();
+  });
+
+  it("shows the message of a duplicate that names only one file", () => {
+    render(<Harness row={issue({ detailsJson: JSON.stringify({ size: 1000 }) })} />, { wrapper });
+    expect(screen.getByText("Two identical files")).toBeInTheDocument();
   });
 });

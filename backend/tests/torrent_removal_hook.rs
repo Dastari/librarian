@@ -96,6 +96,8 @@ async fn seed(app: &TestApp, admin: &mut GqlClient, names: &[&str]) -> Vec<Seede
         };
         let hash = handle.info_hash().as_string();
         let admin_id = admin.user_id.clone().expect("admin id");
+        // Mark the restored payload processed so startup and reconciliation cannot
+        // start a real import that clears the simulated in-flight guard.
         let created = admin
             .query(
                 CREATE_TORRENT,
@@ -105,6 +107,7 @@ async fn seed(app: &TestApp, admin: &mut GqlClient, names: &[&str]) -> Vec<Seede
                     "name": name,
                     "state": "paused",
                     "progress": 1.0,
+                    "postProcessStatus": "completed",
                     "totalBytes": 1,
                     "downloadedBytes": 1,
                     "uploadedBytes": 0,
@@ -147,29 +150,6 @@ async fn live_hashes(service: &TorrentService) -> Vec<String> {
         .into_iter()
         .map(|info| info.info_hash)
         .collect()
-}
-
-/// A seeded torrent is complete, so real post-processing can pick it up at any moment, and the
-/// guard then correctly refuses a delete that would remove its files. Retry until it has finished.
-async fn delete_once_import_finishes(
-    admin: &mut GqlClient,
-    mutation: &str,
-    field: &str,
-    variables: serde_json::Value,
-) {
-    let started = std::time::Instant::now();
-    loop {
-        let response = admin.post(mutation, variables.clone()).await;
-        if response.body["data"][field]["success"] == true {
-            return;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "delete still refused after 30s: {}",
-            response.body
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
 }
 
 async fn wait_for_live(service: &Arc<TorrentService>, hash: &str, present: bool) {
@@ -245,13 +225,8 @@ fn delete_with_the_flag_deletes_the_payload_too() {
         let item = &items[0];
 
         set_delete_files(&mut admin, &item.id, true).await;
-        delete_once_import_finishes(
-            &mut admin,
-            DELETE_TORRENT,
-            "deleteTorrent",
-            json!({ "id": item.id }),
-        )
-        .await;
+        let removed = admin.query(DELETE_TORRENT, json!({ "id": item.id })).await;
+        assert_eq!(removed["deleteTorrent"]["success"], true, "{removed}");
 
         wait_for_live(&service, &item.hash, false).await;
         common::wait_for(Duration::from_secs(30), "payload deleted", || async {
@@ -320,12 +295,9 @@ fn a_rolled_back_bulk_delete_leaves_every_torrent_running() {
             .await;
         set_delete_files(&mut admin, &items[0].id, true).await;
         set_delete_files(&mut admin, &items[1].id, true).await;
-        let refused = admin
-            .post(
-                DELETE_TORRENTS,
-                json!({ "where": { "state": { "eq": "paused" } } }),
-            )
-            .await;
+        // Runtime synchronization can change the state of either row during the test.
+        let selection = json!({ "where": { "id": { "inList": [items[0].id, items[1].id] } } });
+        let refused = admin.post(DELETE_TORRENTS, selection.clone()).await;
         // The bulk path reports a hook failure as a failed payload, without the reason.
         assert_eq!(
             refused.body["data"]["deleteTorrents"]["success"], false,
@@ -345,13 +317,8 @@ fn a_rolled_back_bulk_delete_leaves_every_torrent_running() {
         service
             .set_post_processing_for_test(&items[1].hash, false)
             .await;
-        delete_once_import_finishes(
-            &mut admin,
-            DELETE_TORRENTS,
-            "deleteTorrents",
-            json!({ "where": { "state": { "eq": "paused" } } }),
-        )
-        .await;
+        let removed = admin.query(DELETE_TORRENTS, selection).await;
+        assert_eq!(removed["deleteTorrents"]["success"], true, "{removed}");
         for item in &items {
             wait_for_live(&service, &item.hash, false).await;
             common::wait_for(Duration::from_secs(30), "payload deleted", || async {

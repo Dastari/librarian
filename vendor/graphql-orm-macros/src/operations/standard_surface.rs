@@ -456,6 +456,7 @@ pub(super) struct StandardWriteSurfaceInput<'a> {
     pub(super) has_propagation: bool,
     pub(super) is_repository_entity: bool,
     pub(super) changed_replay: bool,
+    pub(super) changed_companions: &'a [(syn::Path, proc_macro2::Span)],
     pub(super) pk_id_for_entity: &'a proc_macro2::TokenStream,
     pub(super) entity_name_lit: &'a str,
     pub(super) pk_type_ty: &'a syn::Type,
@@ -476,6 +477,7 @@ pub(super) struct StandardWriteSurfaceInput<'a> {
     pub(super) create_mutation_field_literals: &'a [syn::LitStr],
     pub(super) managed_version_column_option: &'a proc_macro2::TokenStream,
     pub(super) has_notify_handler: bool,
+    pub(super) mssql_identity_pk: bool,
     pub(super) pk_id_for_ref: &'a proc_macro2::TokenStream,
     pub(super) created_pk_init: &'a proc_macro2::TokenStream,
     pub(super) prepend_pk_bind: &'a proc_macro2::TokenStream,
@@ -544,6 +546,7 @@ pub(super) fn emit_standard_write_surface(
         has_propagation,
         is_repository_entity,
         changed_replay,
+        changed_companions,
         pk_id_for_entity,
         entity_name_lit,
         pk_type_ty,
@@ -564,6 +567,7 @@ pub(super) fn emit_standard_write_surface(
         create_mutation_field_literals,
         managed_version_column_option,
         has_notify_handler,
+        mssql_identity_pk,
         pk_id_for_ref,
         created_pk_init,
         prepend_pk_bind,
@@ -584,7 +588,9 @@ pub(super) fn emit_standard_write_surface(
         managed_version_helper_methods,
         dependent_deletes_impl,
     } = args;
-    let queue_changed_event_is_async = has_search_write_maintenance || has_propagation;
+    let has_companions = !changed_companions.is_empty();
+    let queue_changed_event_is_async =
+        has_search_write_maintenance || has_propagation || has_companions;
     let queue_changed_event_method = super::repository_extensions::emit_queue_changed_event_method(
         backend_marker,
         changed_event,
@@ -605,12 +611,21 @@ pub(super) fn emit_standard_write_surface(
         has_propagation,
         is_repository_entity,
         changed_replay,
+        changed_companions,
     );
+
     let queue_change_future = super::repository_extensions::queue_changed_event_future_expr(
         queue_changed_event_is_async,
         quote! { hook_ctx },
         quote! { action },
         quote! { entity },
+    );
+    let queue_change_with_before = super::repository_extensions::queue_change_with_before_override(
+        has_propagation,
+        has_companions,
+        backend_marker,
+        quote! { __gom_queue_change_with_before },
+        None,
     );
     let pk_sql = backend_render_identifier_path(backend, pk_column);
     let pk_placeholder = backend_placeholder(backend, 1);
@@ -636,6 +651,17 @@ pub(super) fn emit_standard_write_surface(
         None => String::new(),
     };
     let update_where_sql = format!("{update_where_base_sql}{managed_version_guard}");
+    let mssql_identity_repo_impl = if mssql_identity_pk {
+        quote! {
+            const __GOM_MSSQL_IDENTITY: bool = true;
+
+            fn __gom_identity_id_from_i64(value: i64) -> ::graphql_orm::Result<Self::Id> {
+                ::graphql_orm::__private::repository_write::__convert_mssql_identity::<Self::Id>(value)
+            }
+        }
+    } else {
+        quote! {}
+    };
     quote! {
         #operation_metadata_impl
 
@@ -1013,6 +1039,7 @@ pub(super) fn emit_standard_write_surface(
             const __GOM_CREATE_MUTATION_FIELDS: &'static [&'static str] = &[#(#create_mutation_field_literals),*];
             const __GOM_MANAGED_VERSION_COLUMN: ::std::option::Option<&'static str> = #managed_version_column_option;
             const __GOM_HAS_NOTIFY_HANDLER: bool = #has_notify_handler;
+            #mssql_identity_repo_impl
             const __GOM_CREATE_FIELDS: &'static [::graphql_orm::graphql::orm::GeneratedCreateField<#create_input>] = Self::__GOM_CREATE_FIELDS;
             const __GOM_UPDATE_FIELDS: &'static [::graphql_orm::graphql::orm::GeneratedUpdateField<#update_input>] = Self::__GOM_UPDATE_FIELDS;
 
@@ -1101,6 +1128,8 @@ pub(super) fn emit_standard_write_surface(
             ) -> impl ::std::future::Future<Output = ::graphql_orm::Result<()>> + ::std::marker::Send + 'a {
                 #queue_change_future
             }
+
+            #queue_change_with_before
         }
 
         impl ::graphql_orm::graphql::orm::MutationContextInsert<#backend_marker> for #struct_name {

@@ -133,7 +133,7 @@ impl WantedTitle {
 // ===========================================================================
 
 /// Accented Latin letters as releases spell them (`Shōgun` is `Shogun`, `Amélie` is `Amelie`).
-fn fold_accents(text: &str) -> String {
+pub(crate) fn fold_accents(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         let folded = match ch {

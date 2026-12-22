@@ -153,6 +153,43 @@ struct ProviderShow {
 
 const PROVIDER_SHOWS: &[ProviderShow] = &[
     ProviderShow {
+        id: 4,
+        name: "Crisis",
+        year: 2017,
+        episodes: &[
+            (1, 1),
+            (1, 2),
+            (1, 3),
+            (1, 4),
+            (1, 5),
+            (1, 6),
+            (1, 7),
+            (1, 8),
+            (1, 9),
+            (1, 10),
+        ],
+    },
+    ProviderShow {
+        id: 3,
+        name: "Crisis",
+        year: 2014,
+        episodes: &[
+            (1, 1),
+            (1, 2),
+            (1, 3),
+            (1, 4),
+            (1, 5),
+            (1, 6),
+            (1, 7),
+            (1, 8),
+            (1, 9),
+            (1, 10),
+            (1, 11),
+            (1, 12),
+            (1, 13),
+        ],
+    },
+    ProviderShow {
         id: 1,
         name: "Severance",
         year: 2022,
@@ -216,7 +253,7 @@ impl Tvmaze {
                     .map(|(season, number)| {
                         serde_json::json!({
                             "id": id * 1000 + season * 100 + number,
-                            "name": format!("Episode {number}"),
+                            "name": if id==3 && *number==13 {"World's Best Dad".to_string()}else{format!("Episode {number}")},
                             "season": season, "number": number, "type": "regular",
                             "airdate": format!("{}-03-{number:02}", show.year),
                         })
@@ -248,6 +285,123 @@ async fn tv_harness(auto_organize: bool) -> anyhow::Result<(Harness, Tvmaze)> {
     let url = provider.start().await;
     *h.scanner.test_tvmaze.lock().unwrap() = Some(Arc::new(TvMazeClient::with_test_url(url)));
     Ok((h, provider))
+}
+
+#[test]
+fn series_match_scopes_preview_rolls_back_stale_batches_and_undoes_folder_rule()
+-> anyhow::Result<()> {
+    on_big_stack("series-match", series_match_case)
+}
+
+async fn series_match_case() -> anyhow::Result<()> {
+    use serde_json::json;
+    let (h, _) = tv_harness(true).await?;
+    let show = h.show("Sample", Some(2020)).await?;
+    let first = h.episode(&show, 1, 1, "One").await?;
+    h.episode(&show, 1, 2, "Two").await?;
+    let path = h.write("Sample/Season 01/S01E01.mkv", b"one");
+    let file = h.known_file(&path, None, None).await?;
+    let sibling = h
+        .known_file(&h.write("Sample/S01E02.mkv", b"two"), None, None)
+        .await?;
+    h.known_file(&h.write("Sample Extra/S01E02.mkv", b"three"), None, None)
+        .await?;
+    let member = AuthUser {
+        user_id: h.library.user_id.clone(),
+        email: None,
+        role: Some("member".into()),
+    };
+    let stranger = AuthUser {
+        user_id: Uuid::new_v4().to_string(),
+        ..member.clone()
+    };
+    let query = r#"query Review($file:String!, $show:String!){
+      searchMatchSeries(fileId:$file, query:"sample", online:false){hits{showId}}
+      previewSeriesMatch(fileId:$file,showId:$show){folderRevision rows{fileId revision episodeId} episodes{episodeId revision}}
+    }"#;
+    let vars = json!({"file":file.id,"show":show.id});
+    assert!(
+        h.scanner
+            .execute_graphql(&stranger, query, vars.clone())
+            .await
+            .is_err()
+    );
+    let data = h
+        .scanner
+        .execute_graphql(&member, query, vars.clone())
+        .await?;
+    assert_eq!(data["searchMatchSeries"]["hits"][0]["showId"], show.id);
+    let preview = &data["previewSeriesMatch"];
+    let mut rows = preview["rows"].as_array().unwrap().clone();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["episodeId"], first.id);
+    for (i, row) in rows.iter_mut().enumerate() {
+        row["episodeRevision"] = preview["episodes"][i]["revision"].clone();
+    }
+    let apply = r#"mutation Apply($file:String!, $show:String!, $rows:[SeriesMatchSelection!]!, $rule:String){
+      applySeriesMatch(fileId:$file,showId:$show,rows:$rows,rememberFolderRevision:$rule){success error}
+    }"#;
+    assert!(preview["folderRevision"].is_string());
+    let args = json!({"file":file.id,"show":show.id,"rows":rows,"rule":preview["folderRevision"]});
+    for stale in [true, false] {
+        let mut changed = args.clone();
+        if stale {
+            changed["rows"][1]["revision"] = json!("expired");
+        } else {
+            changed["rule"] = json!("expired");
+        }
+        let result = h.scanner.execute_graphql(&member, apply, changed).await?;
+        assert_eq!(result["applySeriesMatch"][0]["success"], false, "{result}");
+        assert_eq!(result["applySeriesMatch"][1]["success"], false);
+        assert!(h.media_file_at(&path).await?.episode_id.is_none());
+    }
+    let result = h
+        .scanner
+        .execute_graphql(&member, apply, args.clone())
+        .await?;
+    assert_eq!(result["applySeriesMatch"][0]["success"], true, "{result}");
+    assert_eq!(result["applySeriesMatch"][1]["success"], true);
+    assert_eq!(h.media_file_at(&path).await?.episode_id, Some(first.id));
+    assert_eq!(
+        h.scanner.execute_graphql(&member, apply, args).await?["applySeriesMatch"][0]["success"],
+        false
+    );
+    let review =
+        r#"query($id:String!){matchReview(libraryId:$id){history{batchId} rules{showId}}}"#;
+    let info = h
+        .scanner
+        .execute_graphql(&member, review, json!({"id":h.library.id}))
+        .await?;
+    let history = info["matchReview"]["history"].as_array().unwrap();
+    assert_eq!(history.len(), 3);
+    assert!(
+        history
+            .iter()
+            .all(|d| d["batchId"] == history[0]["batchId"])
+    );
+    assert_eq!(info["matchReview"]["rules"][0]["showId"], show.id);
+    h.scanner
+        .execute_graphql(
+            &member,
+            r#"mutation($id:String!,$batch:String!){undoMatches(libraryId:$id,batchId:$batch)}"#,
+            json!({"id":h.library.id,"batch":history[0]["batchId"]}),
+        )
+        .await?;
+    let info = h
+        .scanner
+        .execute_graphql(&member, review, json!({"id":h.library.id}))
+        .await?;
+    assert!(info["matchReview"]["rules"][0]["showId"].is_null());
+    assert!(h.media_file_at(&path).await?.episode_id.is_none());
+    assert!(
+        MediaFile::get(h.database.pool().pool(), &sibling.id)
+            .await?
+            .unwrap()
+            .episode_id
+            .is_none()
+    );
+    assert!(path.exists());
+    h.stop().await
 }
 
 async fn shows(h: &Harness) -> anyhow::Result<Vec<Show>> {
@@ -528,6 +682,28 @@ async fn low_confidence_case() -> anyhow::Result<()> {
 }
 
 #[test]
+fn missing_hints_and_missing_episodes_remain_distinct_on_retry() -> anyhow::Result<()> {
+    on_big_stack("match-misses", || async {
+        let (h, _) = tv_harness(false).await?;
+        h.write("Unknown.mkv", b"unknown");
+        h.write("Severance.S01E99.mkv", b"absent");
+        for attempt in 1..=2 {
+            let run = h.scan().await?;
+            assert_counters_match_links(&h, &run).await?;
+            assert_eq!((run.matched_count, run.unmatched_count), (0, 2));
+            for code in ["MATCH_MISSING_HINT", "MATCH_MISSING_EPISODE"] {
+                let rows = issues(&h, code).await?;
+                assert_eq!(rows.len(), 1, "{code}");
+                assert_eq!(rows[0].occurrence_count, attempt);
+                assert_eq!(rows[0].scan_run_id, run.id);
+                assert!(rows[0].media_file_id.is_some());
+            }
+        }
+        h.stop().await
+    })
+}
+
+#[test]
 fn a_provider_outage_imports_nothing_and_the_next_scan_links_without_duplicates()
 -> anyhow::Result<()> {
     on_big_stack("match-review-provider", provider_case)
@@ -546,7 +722,14 @@ async fn provider_case() -> anyhow::Result<()> {
     assert!(shows(&h).await?.is_empty());
     // One show, one request: the rest of the show's files wait for the next scan.
     assert_eq!(provider.searches.load(Ordering::SeqCst), 1);
-    assert_eq!(issues(&h, "PROVIDER_REQUEST_FAILED").await?.len(), 1);
+    let failures = issues(&h, "PROVIDER_REQUEST_FAILED").await?;
+    assert_eq!(failures.len(), 2);
+    assert!(
+        failures
+            .iter()
+            .all(|issue| issue.media_file_id.is_some() && !issue.message.contains("Severance"))
+    );
+    assert_ne!(failures[0].media_file_id, failures[1].media_file_id);
     assert!(issues(&h, "MATCH_LOW_CONFIDENCE").await?.is_empty());
 
     provider.fail.store(false, Ordering::SeqCst);
@@ -582,7 +765,13 @@ async fn provider_case() -> anyhow::Result<()> {
                 &mut None,
             )
             .await?;
-        assert!(retry.is_none(), "{retry:?}");
+        let retry = retry.context("missing episode must explain why the retry failed")?;
+        assert!(!retry.success && retry.matched_id.is_none() && retry.hold.is_none());
+        assert_eq!(
+            retry.reason.as_deref(),
+            Some("The selected series has no matching episode.")
+        );
+        assert!(h.media_file_at(&unknown).await?.episode_id.is_none());
     }
     assert_eq!(shows(&h).await?.len(), 1);
     h.stop().await
@@ -691,11 +880,222 @@ async fn large_case() -> anyhow::Result<()> {
     assert_eq!(run.discovered_count, 120);
     assert_counters_match_links(&h, &run).await?;
     assert_eq!((run.matched_count, run.unmatched_count), (120, 0));
-    for (path, episode_id) in &expected {
-        let file = h.media_file_at(&h.root.join(path)).await?;
-        assert_eq!(file.episode_id.as_ref(), Some(episode_id), "{path}");
+    let files = h.media_files().await?;
+    for file in &files {
+        let relative = Path::new(&file.path)
+            .strip_prefix(&h.root)?
+            .to_string_lossy()
+            .replace('\\', "/");
+        assert_eq!(
+            file.episode_id.as_ref(),
+            Some(&expected[&relative]),
+            "{relative}"
+        );
     }
+    // A partial walk includes one repeated ID, but excludes 18 other linked files.
+    let subset = files
+        .iter()
+        .take(102)
+        .chain(files.first())
+        .map(|f| f.id.clone())
+        .collect();
+    assert_eq!(
+        h.scanner
+            .persisted_match_count(&h.library.id, subset)
+            .await?,
+        102
+    );
     assert_eq!(shows(&h).await?.len(), 42);
     assert_eq!(provider.searches.load(Ordering::SeqCst), 0);
+    h.stop().await
+}
+
+#[test]
+fn crisis_group_validates_coverage_before_import() -> anyhow::Result<()> {
+    on_big_stack("crisis-coverage", crisis_case)
+}
+
+async fn crisis_case() -> anyhow::Result<()> {
+    let (h, provider) = tv_harness(false).await?;
+    h.write("Crisis/Season 1/Crisis.S01E01.mkv", b"one");
+    h.write(
+        "Crisis/Season 1/Crisis.S01E13.World's.Best.Dad.mkv",
+        b"thirteen",
+    );
+    let run = h.scan().await?;
+    assert_counters_match_links(&h, &run).await?;
+    assert_eq!(run.matched_count, 2, "{run:?}");
+    assert_eq!(provider.searches.load(Ordering::SeqCst), 1);
+    let imported = shows(&h).await?;
+    assert_eq!(imported.len(), 1);
+    assert_eq!(imported[0].tvmaze_id, Some(3));
+    h.stop().await
+}
+
+#[test]
+fn tied_and_missing_episodes_never_import_a_show() -> anyhow::Result<()> {
+    on_big_stack("crisis-tie", tie_case)
+}
+
+async fn tie_case() -> anyhow::Result<()> {
+    let (h, provider) = tv_harness(false).await?;
+    h.write("Crisis.S01E01.mkv", b"one");
+    h.write("Severance.S01E99.mkv", b"missing");
+    for _ in 0..2 {
+        let run = h.scan().await?;
+        assert_counters_match_links(&h, &run).await?;
+        assert_eq!((run.matched_count, run.unmatched_count), (0, 2));
+        assert_eq!(issues(&h, "MATCH_AMBIGUOUS").await?.len(), 1);
+        assert_eq!(issues(&h, "MATCH_MISSING_EPISODE").await?.len(), 1);
+        assert!(shows(&h).await?.is_empty());
+        assert_eq!(provider.show_lookups.load(Ordering::SeqCst), 0);
+    }
+    h.stop().await
+}
+
+// ---- Copies, films and shows still being made ------------------------------------------------
+
+#[test]
+fn a_second_copy_is_held_instead_of_taking_the_episode_back_and_forth() -> anyhow::Result<()> {
+    on_big_stack("match-review-copy", copy_case)
+}
+
+async fn copy_case() -> anyhow::Result<()> {
+    let (h, _) = tv_harness(false).await?;
+    let show = h.show("Severance", Some(2022)).await?;
+    let pilot = h.episode(&show, 1, 1, "Good News About Hell").await?;
+    h.write("one/Severance.S01E01.720p.mkv", b"small");
+    h.write("two/Severance.S01E01.1080p.mkv", b"larger");
+
+    let first = h.scan().await?;
+    assert_eq!((first.matched_count, first.unmatched_count), (1, 1));
+    let holder = |files: Vec<MediaFile>| {
+        files
+            .into_iter()
+            .filter(|file| file.episode_id.as_deref() == Some(pilot.id.as_str()))
+            .map(|file| file.id)
+            .collect::<Vec<_>>()
+    };
+    let linked = holder(h.media_files().await?);
+    assert_eq!(linked.len(), 1);
+    // The next scan finds things as it left them.
+    let again = h.scan().await?;
+    assert_counters_match_links(&h, &again).await?;
+    assert_eq!(holder(h.media_files().await?), linked);
+    let held = issues(&h, "MATCH_DUPLICATE_COPY").await?;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].occurrence_count, 2);
+
+    // Unmatching the first and choosing the other copy closes the issue.
+    let other = held[0].media_file_id.clone().context("held file")?;
+    h.scanner.unmatch_media_file(&linked[0]).await?;
+    h.scanner
+        .match_media_file(MatchRequest {
+            media_file_id: other.clone(),
+            episode_id: Some(pilot.id.clone()),
+            ..Default::default()
+        })
+        .await?;
+    assert_eq!(holder(h.media_files().await?), [other]);
+    assert!(
+        issues(&h, "MATCH_DUPLICATE_COPY").await?[0]
+            .resolved_at
+            .is_some()
+    );
+    h.stop().await
+}
+
+#[test]
+fn a_film_takes_its_place_back_from_a_file_that_does_not_name_it() -> anyhow::Result<()> {
+    on_big_stack("match-review-film", film_case)
+}
+
+async fn film_case() -> anyhow::Result<()> {
+    let h = Harness::new("movies", "{title} ({year})/{title} ({year}).{ext}", false).await?;
+    let film = h.movie("Dune", 2021).await?;
+    let wrong = h
+        .known_file(&h.write("Ted.2012.DVDRip.avi", b"ted"), None, None)
+        .await?;
+    let system = AuthUser::system_admin();
+    h.scanner
+        .link_movie(&system, &wrong.id, &h.library.id, &film.id, "auto", None)
+        .await?;
+    let right = h
+        .known_file(&h.write("Dune.2021.1080p.mkv", b"dune"), None, None)
+        .await?;
+    let copy = h
+        .known_file(&h.write("Dune (2021).mkv", b"again"), None, None)
+        .await?;
+
+    let result = h.scanner.match_media_file(auto_match(&right)).await?;
+    assert_eq!(result.matched_id.as_deref(), Some(film.id.as_str()));
+    let result = h.scanner.match_media_file(auto_match(&copy)).await?;
+    assert_eq!(result.hold, Some(MatchHold::DuplicateCopy), "{result:?}");
+    let linked: Vec<_> = h
+        .media_files()
+        .await?
+        .into_iter()
+        .filter(|file| file.movie_id.is_some())
+        .map(|file| file.id)
+        .collect();
+    assert_eq!(linked, [right.id]);
+    // The displaced file is no longer that film, and nothing guesses at what it is instead.
+    let result = h.scanner.match_media_file(auto_match(&wrong)).await?;
+    assert!(!result.success, "{result:?}");
+    h.stop().await
+}
+
+#[test]
+fn a_show_still_being_made_gains_episodes_without_enrolling_or_overwriting() -> anyhow::Result<()> {
+    on_big_stack("match-review-refresh", refresh_case)
+}
+
+async fn refresh_case() -> anyhow::Result<()> {
+    use crate::graphql::entities::{Episode, UpdateEpisodeInput, UpdateShowInput};
+    let (h, provider) = tv_harness(false).await?;
+    let pool = h.database.pool().clone();
+    let show = h.show("Severance", Some(2022)).await?;
+    Show::update_by_id(
+        &pool,
+        &show.id,
+        UpdateShowInput {
+            tvmaze_id: Some(Some(1)),
+            status: Some(Some("Running".into())),
+            ..Default::default()
+        },
+    )
+    .await?;
+    let announced = h.episode(&show, 1, 1, "TBA").await?;
+    let named = h.episode(&show, 1, 2, "My own name").await?;
+    Episode::update_by_id(
+        &pool,
+        &named.id,
+        UpdateEpisodeInput {
+            locked_fields: Some(Some(vec!["title".into()])),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let metadata = h.scanner.metadata_service().await?;
+    assert_eq!(metadata.refresh_airing_shows(10).await?, 1);
+    let mut episodes = Episode::query(pool.pool()).fetch_all().await?;
+    episodes.sort_by_key(|episode| episode.episode);
+    let summary: Vec<_> = episodes
+        .iter()
+        .map(|e| (e.episode, e.title.as_deref().unwrap_or(""), e.wanted))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (1, "Episode 1", announced.wanted),
+            (2, "My own name", named.wanted),
+            (3, "Episode 3", false),
+        ]
+    );
+    assert_eq!(episodes[0].air_date.as_deref(), Some("2022-03-01"));
+    // Read a moment ago, so it is not asked for again.
+    assert_eq!(metadata.refresh_airing_shows(10).await?, 0);
+    assert_eq!(provider.episode_lookups.load(Ordering::SeqCst), 1);
     h.stop().await
 }

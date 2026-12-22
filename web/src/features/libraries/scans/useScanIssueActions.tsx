@@ -1,3 +1,4 @@
+import { toast } from "glass-ux/toast";
 import { copyText } from "glass-ux/copy-button";
 import { useMutation } from "@apollo/client/react";
 import { defineActions, type ActionDefinition, type ActionSet } from "glass-ux/actions";
@@ -52,10 +53,26 @@ export function useScanIssueActions(onChanged: () => void, isAdmin: boolean): Ac
     if (isAdmin) {
       actions.push(
         {
-          id: "retry", label: (rows) => plural(rows, "Retry analysis", "Retry {n}"), icon: IconRefresh, group: "manage", priority: 1, bulk: true,
-          visible: (rows) => rows.every((row) => open(row) && row.stage === "ANALYSIS"),
-          run: (rows) => runSelectionAction(rows, "Retry analysis", (row) => row.issueCode, async (row) => check((await retry({ variables: { issueId: row.id } })).data?.retryScanIssue, "Retry failed"), onChanged),
-          successMessage: (rows) => plural(rows, "Analysis retried", "Retried {n} files"),
+          id: "retry", primary: true, label: (rows) => plural(rows, "Retry analysis", "Retry {n}"), icon: IconRefresh, group: "manage", priority: 1, bulk: true,
+          visible: (rows) => rows.every((row) => open(row) && row.stage === "ANALYSIS" && Boolean(row.mediaFile)),
+          run: async (rows) => {
+            let queued = 0;
+            let message = "";
+            await runSelectionAction(rows, "Retry analysis", (row) => row.issueCode, async (row) => {
+              const result = (await retry({ variables: { issueId: row.id } })).data?.retryScanIssue;
+              check(result, "Retry failed");
+              if (result?.queued) queued++;
+              message = result?.message ?? "";
+            }, onChanged);
+            if (rows.length === 1) {
+              if (queued) toast.success(message || "Analysis retry queued");
+              else toast.info(message || "No new retry queued");
+            } else if (queued) {
+              toast.success(`Queued analysis for ${queued} of ${rows.length} files`);
+            } else {
+              toast.info("No new retries queued");
+            }
+          },
         },
         {
           id: "keep-best", label: (rows) => plural(rows, "Keep the better copy", "Keep the better copy of {n}"), icon: IconCheck, group: "manage", priority: 0, bulk: true,

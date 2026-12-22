@@ -13,6 +13,7 @@ export interface LibraryEntity {
   name: string;
   libraryType: string;
   scanning: boolean;
+  scanQueued?: boolean;
   lastScannedAt?: string | null;
   path?: string;
   watchForChanges?: boolean;
@@ -22,6 +23,7 @@ export interface LibraryEntity {
 
 /** What a library is doing, or whether it needs someone. Scanning outranks everything else. */
 export function libraryState(library: LibraryEntity, issues = 0): EntityState {
+  if (library.scanQueued) return { id: "queued", label: "Queued", tone: "info" };
   if (library.scanning) return { id: "scanning", label: "Scanning", tone: "info", activity: true };
   if (issues > 0) return { id: "issues", label: pluralize(issues, "issue"), tone: "warning" };
   if (library.watchForChanges && library.path !== undefined) {

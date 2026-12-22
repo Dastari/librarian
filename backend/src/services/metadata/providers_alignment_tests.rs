@@ -1021,3 +1021,36 @@ async fn track_and_chapter_changes_propagate_through_one_parent_path_to_library(
     }
     f.services.stop_all().await.unwrap();
 }
+
+#[tokio::test]
+async fn movie_import_accepts_provider_artwork_without_sending_private_fields() {
+    let f = Fixture::new().await;
+    let library_id = f.library(&f.owner, "movie-artwork").await;
+    let options = AddMovieOptions {
+        provider: MetadataProvider::Tmdb,
+        provider_id: 42,
+        library_id,
+        user_id: Uuid::parse_str(&f.owner.user_id).unwrap(),
+        monitored: true,
+    };
+    let details: MovieDetails = serde_json::from_value(json!({
+        "provider": MetadataProvider::Tmdb, "provider_id": 42, "title": "Example",
+        "genres": [], "cast_names": [], "cast_members": [], "production_countries": [],
+        "spoken_languages": [], "poster_url": "https://example.invalid/poster.jpg",
+        "backdrop_url": "https://example.invalid/backdrop.jpg"
+    }))
+    .unwrap();
+    let movie = f
+        .metadata
+        .create_movie_from_details(
+            &AuthUser::system_admin_for(&f.owner.user_id),
+            &details,
+            &options,
+        )
+        .await
+        .unwrap();
+    assert_eq!(movie.tmdb_id, Some(42));
+    assert_eq!(movie.library_id, library_id.to_string());
+    assert_eq!(movie.title, "Example");
+    f.services.stop_all().await.unwrap();
+}

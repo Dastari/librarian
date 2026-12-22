@@ -1,11 +1,12 @@
 # Glass UX patch
 
-`glass-ux@0.20.1.patch` is registered in `pnpm-workspace.yaml` and the lockfile.
+`glass-ux@0.20.3.patch` is registered in `pnpm-workspace.yaml` and the lockfile.
 It contains three bounded DataTable additions, one media player addition, one EntityIdentity
 correction, one EntitySettingsDialog addition and the TV remote's table context.
 
-Checked against 0.19.6–0.20.1 on 2026-12-17: none of these was adopted upstream; the patch was
-rebased onto 0.20.1's updated DataTable (rotated headers/column groups/summary rows),
+Rebased onto 0.20.3 on 2026-12-22, where DataTable gained `toolbarMode="compact"`: the sort menu folds in
+compact mode as upstream does, and otherwise only in card view. Checked against 0.19.6–0.20.1 on
+2026-12-17: none of these was adopted upstream; the patch was rebased onto 0.20.1's updated DataTable (rotated headers/column groups/summary rows),
 EntityIdentity (avatar/tags header), and EntitySettingsDialog (tab layouts). 0.19.1 had already
 adopted the settings dialog's `identity` header, which was dropped then. Still patched:
 

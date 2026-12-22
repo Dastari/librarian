@@ -63,6 +63,11 @@ export function useLibraryActions<T extends LibraryEntity>({ settings, open = tr
       run: (rows) => settings(rows[0]!, "files"),
     },
     {
+      id: "explorer", label: "Explorer", icon: IconFolder, group: "open", priority: 3,
+      visible: (rows) => isAdmin && rows.length === 1,
+      run: (rows, context) => context.navigate(`/libraries/${rows[0]!.id}/explorer`),
+    },
+    {
       id: "issues", label: "Scan issues", icon: IconWarning, group: "open", priority: 3,
       visible: (rows) => rows.length === 1,
       run: (rows) => settings(rows[0]!, "issues"),

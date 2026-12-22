@@ -65,6 +65,9 @@ upgrade or when a maintained compatible replacement becomes available, whichever
 
 ## Resolved advisories and refresh history
 
+The 2026-12-22 refresh (`graphql-orm` `workspace-2026.12.18.1` / 0.343.1 and direct/lockfile updates) resolved
+GHSA-6cxv-w26w-mh9p and GHSA-4pxr-w5rj-5m3f, both fixed in `graphql-orm` 0.340.0. The exceptions above still apply.
+
 The 2026-12-17 backend dependency refresh (`graphql-orm` `workspace-2026.12.16.3` / 0.336.0,
 `agql-auth` v0.29.0, and direct/lockfile updates) resolved:
 - **RUSTSEC-2026-0387** (`crypto-bigint` 0.5.5 -> 0.7.12 via `agql-auth` 0.29.0 / `jsonwebtoken` 12.0.0)

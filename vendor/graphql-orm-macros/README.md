@@ -3,12 +3,113 @@ title: "graphql-orm-macros"
 kind: reference
 status: active
 owner: graphql-orm-macros-maintainers
-last_reviewed: 2026-12-16
+last_reviewed: 2026-12-17
 review_by: 2027-02-01
 supersedes: []
 ---
 
 # `graphql-orm-macros`
+
+Version 0.343.1 stays aligned with the runtime for the
+[SQLite no-wait cancellation tests](../../MIGRATION.md#sqlite-no-wait-cancellation-tests-1664)
+(#1664, **No action**). Generated code is unchanged.
+
+Version 0.343.0 stays aligned with the runtime for
+[SQLite no-wait generated mutations](../../MIGRATION.md#sqlite-no-wait-generated-mutations-1659)
+(#1659, **No action**). No macro arguments change.
+
+Version 0.342.1 sets an explicit field naming rule in the shared query hygiene
+fixture so its federation key matches the generated resolver fixture in
+[PascalCase builds](../../MIGRATION.md#compile-tests-under-pascalcase-1650)
+(#1650, **No action**).
+
+Version 0.342.0 adds the codegen-only entity attributes
+`changed_companions = ["ProjectionType", ...]` (source side, with compile-time
+same-table and primary-key assertions) and `changed_source = "companion"`
+(projection side, requiring `schema_policy = "external_read_only"`, enabled
+subscriptions, and no `key_only_deletes`), and permits
+`compose_schema_roots!` read-only root sets to set
+`generated_subscriptions: "all"` when every entity in the set declares
+`changed_source = "companion"` (#184, **No action**).
+See [Macros and attributes](../../docs/reference/graphql-orm/macros-and-attributes.md)
+and [Migration](../../MIGRATION.md#same-table-companion-changed-witnesses-184).
+
+Version 0.341.0 stays aligned with `graphql-orm` for
+[SQLite no-wait transactions](../../MIGRATION.md#sqlite-no-wait-state-machine-transactions-1651)
+(#1651, **No action**). Macro syntax and generated code are unchanged.
+
+Version 0.340.1 fixes handwritten methods in `#[graphql_object_fields]`
+impls (#1647, **No action**). You can use `#[graphql(guard = "Check")]` or
+other supported method options without specifying `name`. The field follows
+the entity's naming rule unless you supply an explicit name.
+
+Version 0.340.0 fixes GHSA-6cxv-w26w-mh9p and GHSA-4pxr-w5rj-5m3f
+(**Action needed — Breaking**). Plain and `object_fields` versions of
+`GraphQLEntity` enforce a strict `#[graphql(...)]` allowlist. Only
+`rename_fields` is accepted on structs and only `name`, `skip` and
+`skip_output` on fields. All other options, including `guard`, `visible`,
+`directive`, `requires_scopes`, `cache_control`, `inaccessible`, `tag`,
+`flatten` and `complexity`, fail compilation. Use ORM policies for access
+checks or [delegate to `SimpleObject`](../../MIGRATION.md#orm-owned-output-options-ghsa-4pxr-w5rj-5m3f)
+with `#[graphql(complex)]`.
+
+Enabled `#[graphql(skip)]` and `#[graphql(skip_output)]` hide persisted scalars
+on ORM-owned and delegated GraphQL objects, including mutation results.
+For readable fields excluded only from create and update inputs, use
+`#[graphql_orm(skip_input)]` and review predicate, order and subscription
+access. Relation storage skips still permit generated resolvers.
+See the [migration guide](../../MIGRATION.md#scalar-output-skips-ghsa-6cxv-w26w-mh9p).
+
+Version 0.339.0 adds `#[graphql_orm(auto_generated = "mssql_identity")]` for
+single-column non-nullable `i16`/`i32`/`i64` SQL Server `IDENTITY` primary keys
+under `backend = "mssql"` and `schema_policy = "external_writable"` (#1644;
+**No action**). Generated create inputs and `INSERT` statements omit the primary
+key (using `DEFAULT VALUES` when no other columns are inserted), guard before
+`INSERT` that the declared primary key has `COLUMNPROPERTY(..., 'IsIdentity') = 1`,
+and append `SELECT CAST(SCOPE_IDENTITY() AS BIGINT) AS [__gom_identity]` with
+checked integer conversion and fail-closed compile-time validation of
+unsupported backends, schema policies, key types, and surfaces (`upsert`,
+`nested_create`, composite keys, `repository_mutations`, `default`, `version`,
+`schema_only`). See
+[Macros and attributes](../../docs/reference/graphql-orm/macros-and-attributes.md)
+and
+[ORM 0.339.0 (#1644)](../../MIGRATION.md#sql-server-identity-primary-keys-on-generated-creates-1644).
+
+Version 0.338.0 (unreleased on `next/breaking`) separates public GraphQL
+`WhereInput` / `OrderByInput` exposure from trusted Rust repository predicates
+(#215; **Action needed — Breaking**), adds the database's `ScopeMatching` to
+generated `schema_builder` helpers and checks it in `compose_schema_roots!`
+(#207), and emits compact condition descriptors and hoisted runtime propagation
+calls for upward `Changed` relations carrying `source_condition` and/or
+`target_condition` while validating at compile time that propagated condition
+columns exist, match their literal types, and remain GraphQL-readable and
+subscribable (#211; **Action needed — Breaking** for `read = false`
+upward-propagated relations with unreadable keys or `subscribe = false` /
+`#[graphql(skip)]` discriminators). Filterable/sortable columns marked
+`read = false`, `#[input_only]`, or `#[graphql(skip)]` emit `#[graphql(skip)]`
+on the generated input structs by default so they remain usable from trusted
+Rust code while staying absent from public GraphQL SDL and operation catalogs
+unless `filter = "public"` or `order = "public"` is explicitly declared.
+`#[graphql_orm(private)]` continues to default to no filter/order (`Disabled`)
+unless `filter = "repository"` / `order = "repository"` is also declared
+(attribute-order independent). Keyset cursors bind only active repository-only
+predicate shape (never values), and readable `filter = "repository"` columns
+keep their generated database indexes. See
+[ORM 0.338.0 (#215)](../../MIGRATION.md#separate-private-repository-predicates-from-public-graphql-filters-215),
+[ORM 0.338.0 (#207)](../../MIGRATION.md#host-scope-matching-for-generated-operation-authorization-207),
+and
+[ORM 0.338.0 (#211)](../../MIGRATION.md#conditional-relation-discriminators-in-changed-propagation-witnesses-211).
+
+Version 0.337.0 passes static `RelationReadScope` metadata from generated
+`GraphQLRelations` resolvers, `#[relation(filter)]` inputs, and
+`#[relation(order_aggregate = ...)]` count orderings to `graphql-orm`'s
+`Database::relation_read_visibility` helper so hosts can opt in to
+relation-scoped `ReadPredicate` narrowing via `RowPolicy::relation_read_predicate`
+(#248; **No action**), and emits commit-witnessed `RelationTransition` records
+for propagated relation updates so generated `Changed` subscriptions can
+invalidate former parents when hosts opt in via
+`RowPolicy::can_read_relation_transition` (#255; **No action**). See
+[ORM 0.337.0](../../MIGRATION.md#03370-relation-scoped-read-predicates-and-committed-relation-transition-invalidation-248-255).
 
 Version 0.336.0 aligns the proc-macro crate version with `graphql-orm` 0.336.0
 (#222; **No action**; no macro code or generated SDL changes). See
@@ -1432,6 +1533,14 @@ metadata. Deleted snapshots additionally require explicit default-deny
 permission alone does not authorize them, including under database RLS.
 See the [subscription migration](../../MIGRATION.md#0441-to-0450-subscriptions-authorize-each-release)
 for deleted preimages, raw event observers, propagation limits and action filters.
+
+Version 0.337.0 also invalidates the former parent when an update moves a
+child away from a propagated relation target, on every generated update path,
+only after commit. The former parent's invalidation requires current source and
+parent authority and the default-deny `RowPolicy::can_read_relation_transition`
+opt-in, which receives the transaction-issued `RelationTransition`. See
+[committed relation transitions](../../docs/reference/graphql-orm/entities-and-relations.md#committed-relation-transitions)
+and the [0.337.0 migration](../../MIGRATION.md#03370-relation-scoped-read-predicates-and-committed-relation-transition-invalidation-248-255).
 
 ## Install from Git
 

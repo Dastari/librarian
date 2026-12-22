@@ -35,7 +35,8 @@ describe("scan progress", () => {
     expect(issueLabel("STORAGE_SLOW")).toBe("Storage too slow");
   });
   it("names the match review issue codes", () => {
-    expect(issueLabel("MATCH_AMBIGUOUS")).toBe("Needs a match: several shows fit");
-    expect(issueLabel("MATCH_LOW_CONFIDENCE")).toBe("Needs a match: no confident show");
+    expect(issueLabel("MATCH_AMBIGUOUS")).toBe("Needs a match: several titles fit");
+    expect(issueLabel("MATCH_LOW_CONFIDENCE")).toBe("Needs a match: no confident title");
+    expect(issueLabel("MATCH_DUPLICATE_COPY")).toBe("Another file is already linked");
   });
 });

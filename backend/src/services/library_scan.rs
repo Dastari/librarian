@@ -54,7 +54,13 @@ use crate::services::ollama::{OllamaClient, OllamaParsedHint, OllamaParserSettin
 use crate::services::quality::{profile, scoring};
 use crate::services::release_match;
 
+pub mod decisions;
 mod digest;
+mod film_match;
+pub mod numbering;
+pub mod tv_evidence;
+mod tv_selection;
+use tv_selection::Choice;
 mod identify;
 mod import_receipts;
 mod listen;
@@ -65,9 +71,11 @@ mod organize_tests;
 pub mod preview;
 mod probe;
 mod progress;
+mod queue;
 mod reconcile;
 #[cfg(test)]
 mod reliability_tests;
+pub(crate) mod series_match;
 mod watch;
 
 use progress::ScanProgress;
@@ -191,6 +199,8 @@ pub enum MatchHold {
     Ambiguous,
     /// A title of the library is close to the file's name but not close enough to link.
     LowConfidence,
+    /// The film or episode the file names already has another file.
+    DuplicateCopy,
 }
 
 impl MatchHold {
@@ -198,6 +208,7 @@ impl MatchHold {
         match self {
             Self::Ambiguous => "MATCH_AMBIGUOUS",
             Self::LowConfidence => "MATCH_LOW_CONFIDENCE",
+            Self::DuplicateCopy => "MATCH_DUPLICATE_COPY",
         }
     }
 }
@@ -805,6 +816,48 @@ struct PendingProviderFallback {
     match_source: String,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+enum ProviderMiss {
+    MissingHint,
+    #[default]
+    NoResult,
+    LowConfidence,
+    MissingEpisode,
+    Failed,
+    Unavailable,
+}
+
+impl ProviderMiss {
+    fn diagnostic(self) -> (&'static str, &'static str) {
+        match self {
+            Self::MissingHint => (
+                "MATCH_MISSING_HINT",
+                "The file lacks the title or numbering required for lookup.",
+            ),
+            Self::NoResult => (
+                "MATCH_NO_RESULT",
+                "Provider matching found no suitable target.",
+            ),
+            Self::LowConfidence => (
+                "MATCH_LOW_CONFIDENCE",
+                "The provider candidate did not meet the confidence threshold.",
+            ),
+            Self::MissingEpisode => (
+                "MATCH_MISSING_EPISODE",
+                "The selected series has no matching episode.",
+            ),
+            Self::Failed => (
+                "PROVIDER_REQUEST_FAILED",
+                "Provider matching failed or was deferred after a group failure.",
+            ),
+            Self::Unavailable => (
+                "TMDB_NOT_CONFIGURED",
+                "Movie matching requires a configured TMDB provider.",
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct ProviderFallbackSummary {
     pending_files: usize,
@@ -815,6 +868,7 @@ struct ProviderFallbackSummary {
     /// Files held for review instead of imported (counted in `unmatched_files` too), for the
     /// scan to record as issues.
     held: Vec<(String, MatchResult)>,
+    misses: Vec<(String, ProviderMiss)>,
 }
 
 impl ProviderFallbackSummary {
@@ -824,6 +878,7 @@ impl ProviderFallbackSummary {
         self.error_files += outcome.error_files;
         self.configuration_blocked |= outcome.configuration_blocked;
         self.held.extend(outcome.held);
+        self.misses.extend(outcome.misses);
     }
 
     fn has_issues(&self) -> bool {
@@ -854,6 +909,8 @@ struct EpisodeCandidateRow {
     id: String,
     show_id: String,
     show_name: String,
+    provider_ids: std::sync::Arc<HashMap<String, String>>,
+    episode_title: Option<String>,
     show_year: Option<i32>,
     season: i32,
     episode: i32,
@@ -1103,11 +1160,11 @@ pub struct LibraryScanService {
     identify_slots: Arc<tokio::sync::Semaphore>,
     /// Listening is the slowest thing identification does, so one book at a time.
     listen_slot: Arc<tokio::sync::Semaphore>,
-    scan_tx: mpsc::Sender<ScanJob>,
-    scan_rx: Arc<Mutex<mpsc::Receiver<ScanJob>>>,
+    scan_queue: Mutex<queue::ScanQueue>,
+    scan_admission: Mutex<()>,
+    scan_ready: tokio::sync::Notify,
     analyze_tx: mpsc::Sender<AnalyzeJob>,
     analyze_rx: Arc<Mutex<mpsc::Receiver<AnalyzeJob>>>,
-    in_progress_scans: Arc<Mutex<HashSet<String>>>,
     queued_analysis: Arc<Mutex<HashSet<String>>>,
     scan_run_update_lock: Arc<Mutex<()>>,
     movie_candidate_cache: Arc<RwLock<HashMap<String, Vec<MovieCandidateRow>>>>,
@@ -1151,7 +1208,6 @@ fn notifications_found(data: &serde_json::Value) -> bool {
 impl LibraryScanService {
     const AUTO_ORGANIZE_MOVIE_CONFIDENCE_GUARD: f64 = 0.93;
     const AUTO_ORGANIZE_MOVIE_TITLE_SIMILARITY_GUARD: f64 = 0.86;
-    const SCAN_QUEUE_CAPACITY: usize = 64;
     const ANALYSIS_QUEUE_CAPACITY: usize = 256;
     /// Must not exceed what a query on the raw pool returns: the ORM clamps an explicit limit to its
     /// default maximum without saying so, and these loops stop at the first short page. At 1,000 they
@@ -1182,7 +1238,6 @@ impl LibraryScanService {
     }
 
     pub fn new(manager: Arc<ServicesManager>, config: LibraryScanServiceConfig) -> Self {
-        let (scan_tx, scan_rx) = mpsc::channel(Self::SCAN_QUEUE_CAPACITY);
         let (analyze_tx, analyze_rx) = mpsc::channel(Self::ANALYSIS_QUEUE_CAPACITY);
 
         Self {
@@ -1197,11 +1252,11 @@ impl LibraryScanService {
             torrent_import_locks: Mutex::new(HashMap::new()),
             identify_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             listen_slot: Arc::new(tokio::sync::Semaphore::new(1)),
-            scan_tx,
-            scan_rx: Arc::new(Mutex::new(scan_rx)),
+            scan_queue: Mutex::default(),
+            scan_admission: Mutex::default(),
+            scan_ready: tokio::sync::Notify::new(),
             analyze_tx,
             analyze_rx: Arc::new(Mutex::new(analyze_rx)),
-            in_progress_scans: Arc::new(Mutex::new(HashSet::new())),
             queued_analysis: Arc::new(Mutex::new(HashSet::new())),
             scan_run_update_lock: Arc::new(Mutex::new(())),
             movie_candidate_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -1663,27 +1718,38 @@ impl LibraryScanService {
         let Ok(database) = self.database().await else {
             return;
         };
-        let issues = LibraryScanIssue::query(database.pool().pool())
-            .filter(LibraryScanIssueWhereInput {
-                library_id: Some(StringFilter {
-                    eq: Some(library.id.clone()),
+        let mut issues = Vec::new();
+        loop {
+            let page = LibraryScanIssue::query(database.pool().pool())
+                .filter(LibraryScanIssueWhereInput {
+                    library_id: Some(StringFilter {
+                        eq: Some(library.id.clone()),
+                        ..Default::default()
+                    }),
+                    resolved_at: Some(graphql_orm::graphql::filters::DateFilter {
+                        is_null: Some(true),
+                        ..Default::default()
+                    }),
+                    issue_code: Some(StringFilter {
+                        eq: Some("TMDB_NOT_CONFIGURED".to_string()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
-                }),
-                issue_code: Some(StringFilter {
-                    eq: Some("TMDB_NOT_CONFIGURED".to_string()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })
-            .fetch_all()
-            .await;
-        let Ok(issues) = issues else {
-            return;
-        };
-        for issue in issues
-            .into_iter()
-            .filter(|issue| issue.resolved_at.is_none())
-        {
+                })
+                .limit(Self::ENTITY_PAGE_SIZE)
+                .offset(issues.len() as i64)
+                .fetch_all()
+                .await;
+            let Ok(page) = page else {
+                return;
+            };
+            let last = page.len() < Self::ENTITY_PAGE_SIZE as usize;
+            issues.extend(page);
+            if last {
+                break;
+            }
+        }
+        for issue in issues {
             let _ = self
                 .update_scan_issue(
                     &issue.id,
@@ -2245,7 +2311,6 @@ impl LibraryScanService {
             info!("Skipping startup scan-state reconciliation because no users exist yet");
             return Ok(());
         };
-        let mut offset = 0usize;
         let limit = 500usize;
         let mut libraries_reset = 0usize;
 
@@ -2266,7 +2331,7 @@ impl LibraryScanService {
                     }"#,
                     serde_json::json!({
                         "where": { "scanning": { "eq": true } },
-                        "page": { "limit": limit, "offset": offset }
+                        "page": { "limit": limit, "offset": 0 }
                     }),
                 )
                 .await?;
@@ -2307,7 +2372,7 @@ impl LibraryScanService {
             if edges.len() < limit {
                 break;
             }
-            offset += limit;
+            // Cleared libraries have left the filter, so the next page is again the first.
         }
 
         info!(
@@ -3462,6 +3527,44 @@ impl LibraryScanService {
         Ok(total)
     }
 
+    // Bound each query by unique IDs so a change scan never counts unrelated files.
+    async fn persisted_match_count(&self, library_id: &str, ids: HashSet<String>) -> Result<usize> {
+        let database = self.database().await?;
+        let mut linked = 0;
+        for page in ids
+            .into_iter()
+            .collect::<Vec<_>>()
+            .chunks(Self::ENTITY_PAGE_SIZE as usize)
+        {
+            let files = MediaFile::query(database.pool().pool())
+                .filter(MediaFileWhereInput {
+                    library_id: Some(StringFilter {
+                        eq: Some(library_id.to_owned()),
+                        ..Default::default()
+                    }),
+                    id: Some(StringFilter {
+                        in_list: Some(page.to_vec()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .limit(Self::ENTITY_PAGE_SIZE)
+                .fetch_all()
+                .await
+                .context("Failed to reconcile scanned media links")?;
+            linked += files
+                .iter()
+                .filter(|file| {
+                    file.episode_id.is_some()
+                        || file.movie_id.is_some()
+                        || file.track_id.is_some()
+                        || file.chapter_id.is_some()
+                })
+                .count();
+        }
+        Ok(linked)
+    }
+
     async fn load_media_files_by_path(
         &self,
         library_id: &str,
@@ -3728,76 +3831,6 @@ impl LibraryScanService {
         }
     }
 
-    pub async fn queue_scan(&self, library_id: &str) -> Result<QueueScanResult> {
-        {
-            let in_progress = self.in_progress_scans.lock().await;
-            if in_progress.contains(library_id) {
-                return Ok(QueueScanResult {
-                    queued: false,
-                    scan_run_id: None,
-                });
-            }
-        }
-        self.queue_scan_with(library_id, ScanScope::Full).await
-    }
-
-    /// Queue a scan of `scope`. Unlike [`queue_scan`](Self::queue_scan) this also queues while
-    /// the library is being scanned: the one running may have walked past the change already, and
-    /// scans of one library run one after another.
-    async fn queue_scan_with(&self, library_id: &str, scope: ScanScope) -> Result<QueueScanResult> {
-        let library = self.get_library(library_id).await?;
-        if let Err(error) = self.compact_scan_history(library_id).await {
-            warn!(
-                library_id,
-                error = %error,
-                "Failed to compact old library scan history"
-            );
-        }
-        let scan_run = self.create_scan_run(&library, &scope).await?;
-        if let Err(error) = self
-            .scan_tx
-            .send(ScanJob {
-                library_id: library_id.to_string(),
-                scan_run_id: scan_run.id.clone(),
-                scope,
-            })
-            .await
-        {
-            let _ = self
-                .update_scan_run(
-                    &scan_run.id,
-                    UpdateLibraryScanRunInput {
-                        status: Some("FAILED".to_string()),
-                        current_stage: Some("QUEUE".to_string()),
-                        finished_at: Some(Some(Utc::now().to_rfc3339())),
-                        error_code: Some(Some("QUEUE_UNAVAILABLE".to_string())),
-                        summary: Some(Some(
-                            "The scan worker queue was unavailable; retry the scan.".to_string(),
-                        )),
-                        ..Default::default()
-                    },
-                )
-                .await;
-            return Err(anyhow::anyhow!("failed to queue scan job: {error}"));
-        }
-        let scan_queue_depth = self
-            .scan_tx
-            .max_capacity()
-            .saturating_sub(self.scan_tx.capacity());
-        info!(
-            library_id,
-            scan_run_id = %scan_run.id,
-            scan_queue_depth,
-            scan_queue_capacity = self.scan_tx.max_capacity(),
-            "Queued library scan"
-        );
-
-        Ok(QueueScanResult {
-            queued: true,
-            scan_run_id: Some(scan_run.id),
-        })
-    }
-
     async fn compact_scan_history(&self, library_id: &str) -> Result<()> {
         let database = self.database().await?;
         let library_filter = StringFilter {
@@ -3818,6 +3851,7 @@ impl LibraryScanService {
 
         for run in runs
             .into_iter()
+            .filter(|run| !matches!(run.status.as_str(), "RUNNING" | "QUEUED"))
             .skip(Self::MAX_SCAN_RUN_HISTORY_PER_LIBRARY)
         {
             // Deleting the run removes its issues in the same transaction
@@ -4934,10 +4968,13 @@ impl LibraryScanService {
             held.reason.as_deref().unwrap_or("The file was held for review."),
             Some(match hold {
                 MatchHold::Ambiguous => {
-                    "Open the file and use Match to choose its episode. If the library holds the same show twice, remove the extra one and retry matching."
+                    "Open the file and use Match to choose its title. If the library holds the same show or film twice, remove the extra one and retry matching."
                 }
                 MatchHold::LowConfidence => {
-                    "Open the file and use Match to choose its episode, or rename the file or its folder to the show's name and retry matching."
+                    "Open the file and use Match to choose its title, or rename the file or its folder to the show or film's name and retry matching."
+                }
+                MatchHold::DuplicateCopy => {
+                    "Keep the copy you prefer and remove the other. To use this file instead, or if the other file is the wrong one, unmatch the other file and then match this one."
                 }
             }),
             Some(details.to_string()),
@@ -4964,6 +5001,11 @@ impl LibraryScanService {
                     in_list: Some(vec![
                         MatchHold::Ambiguous.issue_code().to_string(),
                         MatchHold::LowConfidence.issue_code().to_string(),
+                        MatchHold::DuplicateCopy.issue_code().to_string(),
+                        ProviderMiss::MissingHint.diagnostic().0.to_string(),
+                        ProviderMiss::NoResult.diagnostic().0.to_string(),
+                        ProviderMiss::MissingEpisode.diagnostic().0.to_string(),
+                        ProviderMiss::Failed.diagnostic().0.to_string(),
                     ]),
                     ..Default::default()
                 }),
@@ -5018,6 +5060,10 @@ impl LibraryScanService {
                     eq: Some(scan_run_id.to_string()),
                     ..Default::default()
                 }),
+                media_file_id: media_file_id.map(|id| StringFilter {
+                    eq: Some(id.to_owned()),
+                    ..Default::default()
+                }),
                 issue_code: Some(StringFilter {
                     eq: Some(issue_code.to_string()),
                     ..Default::default()
@@ -5056,6 +5102,10 @@ impl LibraryScanService {
                 }),
                 library_id: Some(StringFilter {
                     eq: Some(library.id.clone()),
+                    ..Default::default()
+                }),
+                media_file_id: media_file_id.map(|id| StringFilter {
+                    eq: Some(id.to_owned()),
                     ..Default::default()
                 }),
                 issue_code: Some(StringFilter {
@@ -5197,6 +5247,43 @@ impl LibraryScanService {
             .unwrap_or(false))
     }
 
+    /// Queue one file's analysis for a scan. Failing to queue it is a scan issue, not a failed scan.
+    async fn queue_scan_analysis(
+        &self,
+        library: &LibraryRow,
+        scan_run_id: &str,
+        media_file_id: &str,
+        path: &str,
+    ) -> Result<bool> {
+        let error = match self
+            .queue_analyze_job_for_run(media_file_id, path, Some(scan_run_id))
+            .await
+        {
+            Ok(queued) => return Ok(queued),
+            Err(error) => error,
+        };
+        warn!(
+            library_id = %library.id,
+            library_name = %library.name,
+            media_file_id,
+            media_file_path = path,
+            error = %error,
+            "Failed to queue analyze job during scan"
+        );
+        self.record_scan_issue(
+            scan_run_id,
+            library,
+            Some(media_file_id),
+            "ANALYSIS",
+            "ANALYSIS_QUEUE_FAILED",
+            "WARNING",
+            "Media analysis could not be queued.",
+            Some("Retry analysis for this file from the scan issue list."),
+        )
+        .await?;
+        Ok(false)
+    }
+
     async fn scan_library_inner(
         self: &Arc<Self>,
         library_id: &str,
@@ -5218,6 +5305,17 @@ impl LibraryScanService {
                 library_id,
                 library.name
             );
+            self.update_scan_run(
+                scan_run_id,
+                UpdateLibraryScanRunInput {
+                    status: Some("CANCELLED".to_string()),
+                    finished_at: Some(Some(Utc::now().to_rfc3339())),
+                    error_code: Some(Some("DUPLICATE_SCAN".to_string())),
+                    summary: Some(Some("This library is already being scanned.".to_string())),
+                    ..Default::default()
+                },
+            )
+            .await?;
             return Ok(());
         }
 
@@ -5357,6 +5455,7 @@ impl LibraryScanService {
         let mut scanned_videos: Vec<(String, String)> = Vec::new();
         let mut scanned_count: usize = 0;
         let mut match_pipeline_error_count: usize = 0;
+        let mut scanned_ids = HashSet::new();
         let mut existing_count: usize = 0;
         let mut matched_count: usize = 0;
         // Files left unlinked on purpose for a person to choose; unmatched, like the files a
@@ -5365,6 +5464,7 @@ impl LibraryScanService {
         let mut analysis_queued_count: usize = 0;
         let mut unchanged_skipped_count: usize = 0;
         let mut run_analysis_ids: Vec<String> = Vec::new();
+        let mut deferred_analysis: Vec<String> = Vec::new();
         let mut discovered_paths: HashSet<String> = HashSet::new();
         let mut discovery_errors: usize = 0;
         let mut storage_unavailable = false;
@@ -5463,7 +5563,9 @@ impl LibraryScanService {
                 sidecar_paths.push(abs_path);
                 continue;
             }
-            discovered_paths.insert(abs_path.clone());
+            if !discovered_paths.insert(abs_path.clone()) {
+                continue;
+            }
             let rel_path = discovered.relative_path;
             let match_source = rel_path.clone().unwrap_or_else(|| {
                 Path::new(&abs_path)
@@ -5485,7 +5587,6 @@ impl LibraryScanService {
                 quality_status,
                 version_changed,
             ) = if let Some(existing) = media_file {
-                existing_count += 1;
                 let is_unmatched = existing.movie_id.is_none()
                     && existing.episode_id.is_none()
                     && existing.track_id.is_none()
@@ -5556,6 +5657,10 @@ impl LibraryScanService {
                 )
             };
 
+            if !scanned_ids.insert(media_file_id.clone()) {
+                continue;
+            }
+            existing_count += usize::from(!is_new_media_file);
             if wants_sidecars {
                 scanned_videos.push((abs_path.clone(), media_file_id.clone()));
             }
@@ -5595,41 +5700,16 @@ impl LibraryScanService {
                 );
             }
 
-            // Queue ffprobe analysis during scans as well.
-            // queue_analyze_job is idempotent and will skip when:
-            // - ffprobe is unavailable
-            // - file is already analyzed
-            // - file is already queued
-            match self
-                .queue_analyze_job_for_run(&media_file_id, &abs_path, Some(scan_run_id))
-                .await
+            // Queue ffprobe analysis during scans as well. A full queue would hold up every
+            // later match behind the probes, so what does not fit waits until matching is done.
+            if self.analyze_tx.capacity() == 0 {
+                deferred_analysis.push(media_file_id.clone());
+            } else if self
+                .queue_scan_analysis(&library, scan_run_id, &media_file_id, &abs_path)
+                .await?
             {
-                Ok(true) => {
-                    analysis_queued_count += 1;
-                    run_analysis_ids.push(media_file_id.clone());
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    warn!(
-                        library_id = %library_id,
-                        library_name = %library.name,
-                        media_file_id = %media_file_id,
-                        media_file_path = %abs_path,
-                        error = %e,
-                        "Failed to queue analyze job during scan"
-                    );
-                    self.record_scan_issue(
-                        scan_run_id,
-                        &library,
-                        Some(&media_file_id),
-                        "ANALYSIS",
-                        "ANALYSIS_QUEUE_FAILED",
-                        "WARNING",
-                        "Media analysis could not be queued.",
-                        Some("Retry analysis for this file from the scan issue list."),
-                    )
-                    .await?;
-                }
+                analysis_queued_count += 1;
+                run_analysis_ids.push(media_file_id.clone());
             }
 
             if !is_new_media_file && !version_changed && !was_unmatched_media_file {
@@ -5702,7 +5782,7 @@ impl LibraryScanService {
                         &m,
                     )
                     .await;
-                    if !m.success && was_unmatched_media_file {
+                    if !m.success && !m.already_matched && was_unmatched_media_file {
                         pending_provider_fallback.push(PendingProviderFallback {
                             media_file_id: media_file_id.clone(),
                             media_path: abs_path.clone(),
@@ -5812,24 +5892,32 @@ impl LibraryScanService {
             self.record_match_hold(scan_run_id, &library, &media_file_id, &held)
                 .await?;
         }
-        if provider_summary.configuration_blocked {
+        let reported_failures = provider_summary
+            .misses
+            .iter()
+            .filter(|(_, miss)| matches!(miss, ProviderMiss::Failed))
+            .count();
+        for (file_id, miss) in std::mem::take(&mut provider_summary.misses) {
+            let (code, message) = miss.diagnostic();
             self.record_scan_issue(
                 scan_run_id,
                 &library,
-                None,
+                Some(&file_id),
                 "PROVIDER_MATCH",
-                "TMDB_NOT_CONFIGURED",
+                code,
                 "WARNING",
-                "Movie matching is blocked because TMDB is not configured.",
-                Some("Add and test a TMDB API key in Settings > Metadata, then rescan."),
+                message,
+                matches!(miss, ProviderMiss::Unavailable)
+                    .then_some("Add and test a TMDB API key in Settings > Metadata, then rescan."),
             )
             .await?;
-        } else {
+        }
+        if !provider_summary.configuration_blocked {
             if normalized_library_type == "movies" {
                 self.resolve_tmdb_configuration_feedback(&auth_user, &library)
                     .await;
             }
-            if provider_summary.error_files > 0 {
+            if provider_summary.error_files > reported_failures {
                 self.record_scan_issue(
                     scan_run_id,
                     &library,
@@ -5987,6 +6075,18 @@ impl LibraryScanService {
             },
         )
         .await?;
+        for id in deferred_analysis {
+            // Organising may have moved the file since it was found.
+            let path = self.get_media_file(&id).await?.path;
+            let queued = tokio::select! {
+                _ = cancel.cancelled() => anyhow::bail!("SCAN_CANCELLED"),
+                queued = self.queue_scan_analysis(&library, scan_run_id, &id, &path) => queued?,
+            };
+            if queued {
+                analysis_queued_count += 1;
+                run_analysis_ids.push(id);
+            }
+        }
         let analysis_settled = self
             .wait_for_analysis_settlement(&run_analysis_ids, Duration::from_secs(120), &cancel)
             .await?;
@@ -6004,6 +6104,11 @@ impl LibraryScanService {
             .await?;
         }
 
+        // Attempts can report success before a later reassignment or removal.
+        let scanned_count = scanned_ids.len();
+        let matched_count = self.persisted_match_count(library_id, scanned_ids).await?;
+        let unmatched_count = scanned_count - matched_count;
+
         // Only a whole-library walk counts as "scanned" for the schedule, which is the watch's
         // safety net.
         self.set_library_scanning(&auth_user, library_id, false, scope.is_full())
@@ -6014,6 +6119,7 @@ impl LibraryScanService {
             .map(|run| run.analysis_failed_count)
             .unwrap_or_default();
         let completed_with_issues = match_pipeline_error_count > 0
+            || unmatched_count > 0
             || provider_summary.has_issues()
             || !analysis_settled
             || analysis_failed > 0
@@ -6047,7 +6153,7 @@ impl LibraryScanService {
                 discovered_count: Some(Self::usize_count(scanned_count)),
                 existing_count: Some(Self::usize_count(existing_count)),
                 matched_count: Some(Self::usize_count(matched_count)),
-                unmatched_count: Some(Self::usize_count(provider_summary.unmatched_files)),
+                unmatched_count: Some(Self::usize_count(unmatched_count)),
                 provider_blocked_count: Some(if provider_summary.configuration_blocked {
                     Self::usize_count(provider_summary.pending_files)
                 } else {
@@ -6071,7 +6177,7 @@ impl LibraryScanService {
                         "Scan completed with issues: {} discovered, {} matched, {} unmatched, {} analysis failures, {} byte-identical duplicates",
                         scanned_count,
                         matched_count,
-                        provider_summary.unmatched_files,
+                        unmatched_count,
                         analysis_failed,
                         duplicate_count
                     )
@@ -6182,21 +6288,15 @@ impl LibraryScanService {
     }
 
     async fn run_scan_worker(self: Arc<Self>, cancel: CancellationToken) {
+        // This is the only scan worker. If it is starting again after a panic, the scan it was
+        // running is over, and its library must not stay marked as busy.
+        self.scan_queue.lock().await.release_all();
         loop {
             if cancel.is_cancelled() {
                 break;
             }
 
-            let job = tokio::select! {
-                _ = cancel.cancelled() => break,
-                job = async {
-                    let mut rx = self.scan_rx.lock().await;
-                    rx.recv().await
-                } => job,
-            };
-
-            let Some(job) = job else {
-                // Channel closed; exit cleanly.
+            let Some(job) = self.next_scan(&cancel).await else {
                 break;
             };
 
@@ -6205,35 +6305,6 @@ impl LibraryScanService {
                 "Scan worker received queued library scan job: library_id={}",
                 job.library_id
             );
-
-            let mut should_run = true;
-            {
-                let mut in_progress = self.in_progress_scans.lock().await;
-                if in_progress.contains(&job.library_id) {
-                    should_run = false;
-                } else {
-                    in_progress.insert(job.library_id.clone());
-                }
-            }
-
-            if !should_run {
-                let _ = self
-                    .update_scan_run(
-                        &job.scan_run_id,
-                        UpdateLibraryScanRunInput {
-                            status: Some("CANCELLED".to_string()),
-                            current_stage: Some("QUEUE".to_string()),
-                            finished_at: Some(Some(Utc::now().to_rfc3339())),
-                            error_code: Some(Some("DUPLICATE_SCAN".to_string())),
-                            summary: Some(Some(
-                                "A scan was already active for this library.".to_string(),
-                            )),
-                            ..Default::default()
-                        },
-                    )
-                    .await;
-                continue;
-            }
 
             if let Err(e) = SCAN_GRAPHQL_ENTITY_OPERATIONS
                 .scope(
@@ -6310,8 +6381,7 @@ impl LibraryScanService {
             self.clear_candidate_caches_for_library(&job.library_id)
                 .await;
 
-            let mut in_progress = self.in_progress_scans.lock().await;
-            in_progress.remove(&job.library_id);
+            self.release_scan(&job.library_id).await;
         }
     }
 
@@ -6701,17 +6771,31 @@ impl LibraryScanService {
         match_type: &str,
         matched_by_user_id: Option<&str>,
     ) -> Result<()> {
-        self.apply_media_file_match_update(
-            auth_user,
-            media_file_id,
-            library_id,
-            "Episode",
-            episode_id,
+        let db = self.database().await?;
+        let actor = if let Some(id) = matched_by_user_id {
+            let user = User::get(db.pool().pool(), &id.to_string())
+                .await?
+                .context("Unknown match actor")?;
+            AuthUser {
+                user_id: user.id,
+                role: Some(user.role),
+                email: None,
+            }
+        } else {
+            auth_user.clone()
+        };
+        decisions::scan_link(
+            db.pool(),
+            library_id.into(),
+            media_file_id.into(),
+            episode_id.into(),
+            match_type.into(),
+            actor,
             None,
-            match_type,
-            matched_by_user_id,
         )
         .await?;
+        self.close_review_issues(media_file_id, "Episode", episode_id)
+            .await;
         Ok(())
     }
 
@@ -6768,19 +6852,22 @@ impl LibraryScanService {
             .map(|(base, _)| base.to_string())
             .unwrap_or(lower);
 
-        let patterns = [
-            r"\b(2160p|1080p|720p|480p)\b",
-            r"\b(x264|x265|h264|h265|hevc|bluray|brrip|webrip|web-dl|dvdrip)\b",
-            r"\b(aac|dts|ddp?5?\.?1?|flac|atmos)\b",
-            r"\b(telesync|telecine|hdts|hdcam|ts|tc)\b",
-            r"\b(sample|trailer|preview)\b",
-        ];
+        static PATTERNS: std::sync::LazyLock<Vec<Regex>> = std::sync::LazyLock::new(|| {
+            [
+                r"\b(2160p|1080p|720p|480p)\b",
+                r"\b(x264|x265|h264|h265|hevc|bluray|brrip|webrip|web-dl|dvdrip)\b",
+                r"\b(aac|dts|ddp?5?\.?1?|flac|atmos)\b",
+                r"\b(telesync|telecine|hdts|hdcam|ts|tc)\b",
+                r"\b(sample|trailer|preview)\b",
+            ]
+            .into_iter()
+            .map(|pattern| Regex::new(pattern).expect("valid match cleanup pattern"))
+            .collect()
+        });
 
         let mut cleaned = no_ext;
-        for p in patterns {
-            if let Ok(re) = Regex::new(p) {
-                cleaned = re.replace_all(&cleaned, " ").to_string();
-            }
+        for re in PATTERNS.iter() {
+            cleaned = re.replace_all(&cleaned, " ").to_string();
         }
 
         cleaned
@@ -6788,13 +6875,6 @@ impl LibraryScanService {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
-    }
-
-    fn extract_title_sequence_number(s: &str) -> Option<i32> {
-        let re = Regex::new(r"\b([0-9]{1,2})\b").ok()?;
-        re.captures(&Self::normalize_for_match(s))
-            .and_then(|c| c.get(1))
-            .and_then(|m| m.as_str().parse::<i32>().ok())
     }
 
     /// Score how well an already-normalized filename hint matches a candidate
@@ -7006,6 +7086,8 @@ impl LibraryScanService {
             .file_stem()
             .and_then(|n| n.to_str())
             .unwrap_or(path);
+        // An underscore counts as part of a word, which would hide the year beside it.
+        let raw_file_name = &raw_file_name.replace('_', " ");
         let without_group = Regex::new(r"-[A-Za-z0-9]{2,}$")
             .ok()
             .map(|re| re.replace(raw_file_name, "").to_string())
@@ -7021,15 +7103,7 @@ impl LibraryScanService {
             .unwrap_or(&file_name);
 
         let year = Self::parse_movie_year_hint(&file_name, parent_name);
-        let base = if let Some(y) = year {
-            let year_re = Regex::new(&format!(r"\b{}\b", y))
-                .ok()
-                .map(|re| re.replace_all(&file_name, " ").to_string())
-                .unwrap_or_else(|| file_name.clone());
-            Self::strip_release_tokens(&year_re)
-        } else {
-            Self::strip_release_tokens(&file_name)
-        };
+        let base = film_match::title_text(&file_name, year);
 
         ParsedMovieHint {
             title: if base.is_empty() { None } else { Some(base) },
@@ -7266,22 +7340,9 @@ impl LibraryScanService {
         &self,
         library_id: &str,
         show_id: &str,
-        path: &str,
+        target: tv_selection::Target,
     ) -> Result<Option<(String, f64)>> {
         let auth_user = self.system_auth_user(None).await?;
-
-        let hint = Self::parse_episode_hint(path);
-        let (season, episode) = match (hint.season, hint.episode) {
-            (Some(s), Some(e)) => (s, e),
-            _ => return Ok(None),
-        };
-
-        let normalized = hint
-            .show_name
-            .as_deref()
-            .map(Self::normalize_for_match)
-            .unwrap_or_else(|| Self::normalize_for_match(path));
-
         let data = self
             .execute_graphql_paged(
                 &auth_user,
@@ -7292,8 +7353,6 @@ impl LibraryScanService {
                     ) {
                         Edges: edges {
                             Node: node {
-                                Name: name
-                                Year: year
                                 Episodes: episodes(
                                     where: {
                                         season: { eq: $season }
@@ -7301,7 +7360,7 @@ impl LibraryScanService {
                                     }
                                     page: { limit: 100 }
                                 ) {
-                                    Edges: edges { Node: node { Id: id } }
+                                    Edges: edges { Node: node { Id: id tvmazeId } }
                                 }
                             }
                         }
@@ -7310,64 +7369,23 @@ impl LibraryScanService {
                 serde_json::json!({
                     "libraryId": library_id,
                     "showId": show_id,
-                    "season": season,
-                    "episode": episode,
+                    "season": target.season,
+                    "episode": target.episode,
                 }),
                 "Shows",
             )
             .await?;
-        let rows: Vec<(String, String, Option<i32>)> = data
-            .get("Shows")
-            .and_then(|v| v.get("Edges"))
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .flat_map(|edge| {
-                let Some(show) = edge.get("Node") else {
-                    return Vec::new();
-                };
-                let show_name = show
-                    .get("Name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let show_year = show.get("Year").and_then(|v| v.as_i64()).map(|v| v as i32);
-                show.get("Episodes")
-                    .and_then(|v| v.get("Edges"))
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(move |episode_edge| {
-                        let node = episode_edge.get("Node")?;
-                        Some((
-                            node.get("Id")?.as_str()?.to_string(),
-                            show_name.clone(),
-                            show_year,
-                        ))
-                    })
-                    .collect::<Vec<_>>()
+        let edges = data["Shows"]["Edges"][0]["Node"]["Episodes"]["Edges"].as_array();
+        Ok(edges
+            .filter(|rows| rows.len() == 1)
+            .map(|rows| &rows[0]["Node"])
+            .filter(|node| {
+                target
+                    .provider_id
+                    .is_none_or(|id| node["tvmazeId"].as_u64() == Some(u64::from(id)))
             })
-            .collect();
-
-        if rows.is_empty() {
-            return Ok(None);
-        }
-
-        let mut best: Option<(String, f64)> = None;
-        for (id, show_name, show_year) in rows {
-            let score =
-                Self::score_episode_show_candidate(&normalized, &show_name, hint.year, show_year);
-            if score > best.as_ref().map(|(_, s)| *s).unwrap_or(0.0) {
-                best = Some((id, score));
-            }
-        }
-
-        // Require a minimum show-name similarity before returning a match at all —
-        // otherwise a file whose S/E numbers happen to line up with a completely
-        // unrelated show would still be returned as "the" match (audit #3).
-        Ok(best.filter(|(_, score)| *score >= 0.70))
+            .and_then(|node| node["Id"].as_str())
+            .map(|id| (id.to_owned(), 1.0)))
     }
 
     /// The library's shows that carry `name` as their title (dots, `&` and a trailing year read
@@ -7503,18 +7521,13 @@ impl LibraryScanService {
     }
 
     fn tv_provider_fingerprint(match_source: &str) -> Option<String> {
-        let hint = Self::parse_episode_hint(match_source);
-        let show_name = hint.show_name?;
-        if show_name.len() < 2 {
+        let series = tv_evidence::parse(match_source).series;
+        if series.name.is_empty() {
             return None;
         }
-        let normalized = Self::normalize_for_match(&show_name);
-        if normalized.is_empty() {
-            return None;
-        }
-        Some(match hint.year {
-            Some(year) => format!("{}|{}", normalized, year),
-            None => normalized,
+        Some(match series.year {
+            Some(y) => format!("{}|{y}", series.name),
+            None => series.name,
         })
     }
 
@@ -7697,6 +7710,11 @@ impl LibraryScanService {
                     Ok(metadata) if !metadata.has_tmdb().await => {
                         summary.unmatched_files = pending_files;
                         summary.configuration_blocked = true;
+                        summary.misses.extend(
+                            pending.iter().map(|item| {
+                                (item.media_file_id.clone(), ProviderMiss::Unavailable)
+                            }),
+                        );
                         self.ensure_tmdb_scan_notification(
                             auth_user,
                             library,
@@ -7718,6 +7736,11 @@ impl LibraryScanService {
                     Err(error) => {
                         summary.unmatched_files = pending_files;
                         summary.error_files = pending_files;
+                        summary.misses.extend(
+                            pending
+                                .iter()
+                                .map(|item| (item.media_file_id.clone(), ProviderMiss::Failed)),
+                        );
                         warn!(
                             library_id = %library.id,
                             library_name = %library.name,
@@ -7740,6 +7763,9 @@ impl LibraryScanService {
                     {
                         grouped.entry(fingerprint).or_default().push(item);
                     } else {
+                        summary
+                            .misses
+                            .push((item.media_file_id, ProviderMiss::MissingHint));
                         skipped_no_fingerprint += 1;
                     }
                 }
@@ -7792,7 +7818,31 @@ impl LibraryScanService {
 
                                 let movie_id = result.matched_id.clone().unwrap_or_default();
                                 for sibling in group.iter().skip(1) {
-                                    if let Err(error) = self
+                                    match self
+                                        .duplicate_copy_hold(
+                                            "Movie",
+                                            &movie_id,
+                                            &sibling.media_file_id,
+                                            Vec::new(),
+                                        )
+                                        .await
+                                    {
+                                        Ok(Some(held)) => {
+                                            outcome.unmatched_files += 1;
+                                            outcome.held.push((sibling.media_file_id.clone(), held));
+                                            continue;
+                                        }
+                                        Ok(None) => {}
+                                        Err(error) => {
+                                            warn!(media_file_id = %sibling.media_file_id, movie_id = %movie_id, error = %error,
+                                                "Could not check whether a film already has a file");
+                                            outcome.misses.push((sibling.media_file_id.clone(), ProviderMiss::Failed));
+                                            outcome.unmatched_files += 1;
+                                            outcome.error_files += 1;
+                                            continue;
+                                        }
+                                    }
+                                    if self
                                         .link_movie(
                                             auth_user,
                                             &sibling.media_file_id,
@@ -7801,19 +7851,11 @@ impl LibraryScanService {
                                             "auto",
                                             None,
                                         )
-                                        .await
+                                        .await.is_err()
                                     {
-                                        warn!(
-                                            media_file_id = %sibling.media_file_id,
-                                            media_path = %sibling.media_path,
-                                            movie_id = %movie_id,
-                                            error = %error,
-                                            "Deferred provider fallback failed to link sibling media file: media_file_id={}, path={}, movie_id={}, error={}",
-                                            sibling.media_file_id,
-                                            sibling.media_path,
-                                            movie_id,
-                                            error
-                                        );
+                                        outcome.misses.push((sibling.media_file_id.clone(), ProviderMiss::Failed));
+                                        warn!(media_file_id = %sibling.media_file_id, movie_id = %movie_id,
+                                            "Deferred provider fallback failed to link sibling media file");
                                         outcome.unmatched_files += 1;
                                         outcome.error_files += 1;
                                         continue;
@@ -7843,21 +7885,28 @@ impl LibraryScanService {
                                     .await;
                                 }
                             }
+                            Ok(Some(result)) if result.hold.is_some() => {
+                                outcome.unmatched_files += group_len;
+                                outcome.held.extend(
+                                    group
+                                        .iter()
+                                        .map(|item| (item.media_file_id.clone(), result.clone())),
+                                );
+                            }
                             Ok(Some(_)) | Ok(None) => {
                                 outcome.unmatched_files += group_len;
+                                outcome.misses.extend(group.iter().map(|item| {
+                                    (item.media_file_id.clone(), ProviderMiss::NoResult)
+                                }));
                             }
-                            Err(error) => {
+                            Err(_) => {
                                 outcome.unmatched_files += group_len;
+                                outcome.misses.extend(group.iter().map(|item| {
+                                    (item.media_file_id.clone(), ProviderMiss::Failed)
+                                }));
                                 outcome.error_files += group_len;
-                                warn!(
-                                    media_file_id = %representative.media_file_id,
-                                    media_path = %representative.media_path,
-                                    error = %error,
-                                    "Deferred movie provider fallback failed: media_file_id={}, path={}, error={}",
-                                    representative.media_file_id,
-                                    representative.media_path,
-                                    error
-                                );
+                                warn!(media_file_id = %representative.media_file_id, library_id = %library.id,
+                                    "Deferred movie provider fallback failed");
                             }
                         }
                         info!(
@@ -7897,9 +7946,17 @@ impl LibraryScanService {
                 let outcomes = stream::iter(groups)
                     .map(|group| async move {
                         let mut outcome = ProviderFallbackSummary::default();
-                        // One title/year fingerprint per group: the first successful import
-                        // has synchronised the show's episodes, so the rest reuse it rather than
-                        // searching and importing once per file.
+                        let paths=group.iter().map(|item|item.match_source.as_str()).collect::<Vec<_>>();
+                        let choice=match self.select_tv_group(&paths).await{
+                            Ok(choice)=>choice,
+                            Err(error)=>{
+                                warn!(library_id=%library.id, source=%group[0].match_source, %error,"TV catalogue lookup failed for scan group");
+                                outcome.error_files=group.len();
+                                outcome.unmatched_files=group.len();
+                                outcome.misses.extend(group.into_iter().map(|item| (item.media_file_id, ProviderMiss::Failed)));
+                                return outcome
+                            }
+                        };
                         let mut synced_show = None;
                         let mut provider_failed = false;
                         for item in group {
@@ -7908,16 +7965,20 @@ impl LibraryScanService {
                                 // the next scan rather than asking again file by file.
                                 outcome.unmatched_files += 1;
                                 outcome.error_files += 1;
+                                outcome.misses.push((item.media_file_id, ProviderMiss::Failed));
                                 continue;
                             }
+                            let mut miss = ProviderMiss::default();
                             match self
-                                .try_provider_create_and_match_episode(
+                                .match_tv_choice(
+                                    &choice,
                                     library,
                                     auth_user,
                                     &item.media_file_id,
                                     &item.media_path,
                                     &item.match_source,
                                     &mut synced_show,
+                                    &mut miss,
                                 )
                                 .await
                             {
@@ -7942,21 +8003,16 @@ impl LibraryScanService {
                                     }
                                 }
                                 Ok(None) => {
+                                    outcome.misses.push((item.media_file_id, miss));
                                     outcome.unmatched_files += 1;
                                 }
-                                Err(error) => {
+                                Err(_) => {
+                                    outcome.misses.push((item.media_file_id.clone(), ProviderMiss::Failed));
                                     provider_failed = true;
                                     outcome.unmatched_files += 1;
                                     outcome.error_files += 1;
-                                    warn!(
-                                        media_file_id = %item.media_file_id,
-                                        media_path = %item.media_path,
-                                        error = %error,
-                                        "Deferred TV provider fallback failed: media_file_id={}, path={}, error={}",
-                                        item.media_file_id,
-                                        item.media_path,
-                                        error
-                                    );
+                                    warn!(media_file_id = %item.media_file_id, library_id = %library.id,
+                                        "Deferred TV provider fallback failed");
                                 }
                             }
                         }
@@ -8069,8 +8125,14 @@ impl LibraryScanService {
             match metadata.search_movies(query, *year).await {
                 Ok(found) => {
                     successful_searches += 1;
-                    if !found.is_empty() {
-                        candidates = found;
+                    // A search by year can return only other films when the name's year is off
+                    // by one, so an unhelpful answer does not end the search.
+                    let settled = !matches!(
+                        film_match::choose(title, hint.year, &found),
+                        film_match::FilmChoice::None
+                    );
+                    candidates.extend(found);
+                    if settled {
                         break;
                     }
                 }
@@ -8113,32 +8175,31 @@ impl LibraryScanService {
             candidates.len()
         );
 
-        let wanted_norm = Self::normalize_for_match(title);
-        let wanted_seq = Self::extract_title_sequence_number(title);
-        let score_candidate = |provider_title: &str, provider_year: Option<i32>| -> f64 {
-            let mut score = jaro_winkler(&wanted_norm, &Self::normalize_for_match(provider_title));
-            if hint.year.is_some() && provider_year == hint.year {
-                score += 0.1;
-            } else if hint.year.is_some() && provider_year.is_some() {
-                score -= 0.2;
+        let best = match film_match::choose(title, hint.year, &candidates) {
+            film_match::FilmChoice::Film(index, score) => {
+                Some((candidates.swap_remove(index), score))
             }
-            let provider_seq = Self::extract_title_sequence_number(provider_title);
-            if wanted_seq != provider_seq {
-                score -= 0.2;
+            film_match::FilmChoice::Tie(films) => {
+                let names = films
+                    .iter()
+                    .take(5)
+                    .map(|index| &candidates[*index])
+                    .map(|film| match film.year {
+                        Some(year) => format!("{} ({year})", film.title),
+                        None => film.title.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                return Ok(Some(MatchResult {
+                    reason: Some(format!(
+                        "Several films have this name and the file does not say which year, so it was not linked: {names}."
+                    )),
+                    hold: Some(MatchHold::Ambiguous),
+                    ..Default::default()
+                }));
             }
-            score
+            film_match::FilmChoice::None => None,
         };
-        let best = candidates
-            .into_iter()
-            .map(|candidate| {
-                let score = score_candidate(&candidate.title, candidate.year);
-                (candidate, score)
-            })
-            .max_by(|(_, a_score), (_, b_score)| {
-                a_score
-                    .partial_cmp(b_score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
 
         let Some((candidate, candidate_score)) = best else {
             if successful_searches == 0 && !provider_errors.is_empty() {
@@ -8168,33 +8229,6 @@ impl LibraryScanService {
             );
             return Ok(None);
         };
-
-        if candidate_score < 0.78 {
-            warn!(
-                media_file_id = %media_file_id,
-                library_id = %library.id,
-                media_path = %media_path,
-                match_source = %match_source,
-                title = %title,
-                parsed_year = ?hint.year,
-                provider_id = candidate.provider_id,
-                provider_title = %candidate.title,
-                provider_year = ?candidate.year,
-                candidate_score = candidate_score,
-                "Movie provider candidate rejected due to low confidence: media_file_id={}, library_id={}, path={}, match_source={}, parsed_title={}, parsed_year={:?}, provider_id={}, provider_title={}, provider_year={:?}, candidate_score={:.3}",
-                media_file_id,
-                library.id,
-                media_path,
-                match_source,
-                title,
-                hint.year,
-                candidate.provider_id,
-                candidate.title,
-                candidate.year,
-                candidate_score
-            );
-            return Ok(None);
-        }
 
         info!(
             media_file_id = %media_file_id,
@@ -8230,6 +8264,12 @@ impl LibraryScanService {
             .await?;
         // Later files in this scan must see the new movie as a local candidate.
         self.movie_candidate_cache.write().await.remove(&library.id);
+        if let Some(held) = self
+            .duplicate_copy_hold("Movie", &movie.id, media_file_id, Vec::new())
+            .await?
+        {
+            return Ok(Some(held));
+        }
         self.link_movie(
             auth_user,
             media_file_id,
@@ -8240,8 +8280,7 @@ impl LibraryScanService {
         )
         .await?;
 
-        let confidence =
-            jaro_winkler(&wanted_norm, &Self::normalize_for_match(&movie.title)).max(0.7);
+        let confidence = candidate_score;
         info!(
             media_file_id = %media_file_id,
             library_id = %library.id,
@@ -8283,14 +8322,68 @@ impl LibraryScanService {
         match_source: &str,
         synced_show: &mut Option<crate::graphql::entities::Show>,
     ) -> Result<Option<MatchResult>> {
+        let choice = if synced_show.is_some() {
+            Choice::Synced
+        } else {
+            self.select_tv_group(&[match_source]).await?
+        };
+        // A single retry has no scan summary to carry the per-file diagnostic.
+        if matches!(choice, Choice::MissingEpisode) {
+            return Ok(Some(MatchResult {
+                reason: Some(ProviderMiss::MissingEpisode.diagnostic().1.to_owned()),
+                ..Default::default()
+            }));
+        }
+        self.match_tv_choice(
+            &choice,
+            library,
+            auth_user,
+            media_file_id,
+            media_path,
+            match_source,
+            synced_show,
+            &mut ProviderMiss::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn match_tv_choice(
+        &self,
+        choice: &Choice,
+        library: &LibraryRow,
+        auth_user: &AuthUser,
+        media_file_id: &str,
+        media_path: &str,
+        match_source: &str,
+        synced_show: &mut Option<crate::graphql::entities::Show>,
+        miss: &mut ProviderMiss,
+    ) -> Result<Option<MatchResult>> {
+        if matches!(choice, Choice::LowConfidence) {
+            *miss = ProviderMiss::LowConfidence;
+            return Ok(None);
+        }
+        if matches!(choice, Choice::MissingEpisode) {
+            *miss = ProviderMiss::MissingEpisode;
+            return Ok(None);
+        }
+        if let Choice::Review(reason) = choice {
+            return Ok(Some(MatchResult {
+                hold: Some(MatchHold::Ambiguous),
+                reason: Some(reason.clone()),
+                ..Default::default()
+            }));
+        }
         if let Some(result) = self
             .provider_create_and_match_episode(
+                choice,
                 library,
                 auth_user,
                 media_file_id,
                 media_path,
                 match_source,
                 synced_show,
+                miss,
             )
             .await?
         {
@@ -8308,93 +8401,48 @@ impl LibraryScanService {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn provider_create_and_match_episode(
         &self,
+        choice: &Choice,
         library: &LibraryRow,
         auth_user: &AuthUser,
         media_file_id: &str,
         media_path: &str,
         match_source: &str,
         synced_show: &mut Option<crate::graphql::entities::Show>,
+        miss: &mut ProviderMiss,
     ) -> Result<Option<MatchResult>> {
-        let hint = Self::parse_episode_hint(match_source);
-        let Some(show_name) = hint.show_name.as_ref().filter(|s| s.len() >= 2) else {
+        *miss = ProviderMiss::MissingHint;
+        let evidence = tv_evidence::parse(match_source);
+        let Some(number) = evidence.numbers.first() else {
             return Ok(None);
         };
-        let (season, episode) = match (hint.season, hint.episode) {
-            (Some(s), Some(e)) => (s, e),
+        *miss = ProviderMiss::NoResult;
+        let target = match (choice, number) {
+            (Choice::Validated(_, coordinates), _) => *coordinates
+                .get(number)
+                .ok_or_else(|| anyhow::anyhow!("Missing validated episode"))?,
+            (Choice::Synced, numbering::Number::Season(s, e)) => tv_selection::Target {
+                season: *s,
+                episode: *e,
+                provider_id: None,
+            },
             _ => return Ok(None),
         };
 
+        let (season, episode) = (target.season, target.episode);
+        let current = self.get_media_file(media_file_id).await?;
+        if current.library_id.as_deref() != Some(&library.id)
+            || Self::should_block_automatic_match(false, current.match_type.as_deref())
+        {
+            return Ok(None);
+        }
         if synced_show.is_none() {
+            let Choice::Validated(candidate, _) = choice else {
+                return Ok(None);
+            };
             let metadata = self.metadata_service().await?;
-            let candidates = match metadata.search_tv_shows(show_name).await {
-                Ok(v) => v,
-                Err(e) => {
-                    warn!(
-                        media_file_id = %media_file_id,
-                        library_id = %library.id,
-                        media_path = %media_path,
-                        show_name = %show_name,
-                        error = %e,
-                        "Provider TV search failed during scan fallback: media_file_id={}, library_id={}, path={}, parsed_show={}, error={}",
-                        media_file_id,
-                        library.id,
-                        media_path,
-                        show_name,
-                        e
-                    );
-                    // A provider that did not answer is a failed request, not "no such show":
-                    // the caller counts it so the scan reports it, and nothing is imported.
-                    return Err(e.context("TV provider search failed"));
-                }
-            };
-
-            let wanted_norm = Self::normalize_for_match(show_name);
-            let score_candidate = |name: &str, year: Option<i32>| -> f64 {
-                let mut s = jaro_winkler(&wanted_norm, &Self::normalize_for_match(name));
-                if hint.year.is_some() && year == hint.year {
-                    s += 0.1;
-                }
-                s
-            };
-            let best = candidates
-                .into_iter()
-                .map(|candidate| {
-                    let score = score_candidate(&candidate.name, candidate.year);
-                    (candidate, score)
-                })
-                .max_by(|(_, a_score), (_, b_score)| {
-                    a_score
-                        .partial_cmp(b_score)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-
-            let Some((candidate, candidate_score)) = best else {
-                return Ok(None);
-            };
-
-            if candidate_score < 0.78 {
-                debug!(
-                    media_file_id = %media_file_id,
-                    library_id = %library.id,
-                    media_path = %media_path,
-                    show_name = %show_name,
-                    provider_id = candidate.provider_id,
-                    provider_name = %candidate.name,
-                    candidate_score = candidate_score,
-                    "TV provider candidate rejected due to low confidence: media_file_id={}, library_id={}, path={}, parsed_show={}, provider_id={}, provider_name={}, candidate_score={:.3}",
-                    media_file_id,
-                    library.id,
-                    media_path,
-                    show_name,
-                    candidate.provider_id,
-                    candidate.name,
-                    candidate_score
-                );
-                return Ok(None);
-            }
-
             // The library may already hold this show under another provider entry, or none (added
             // by hand). Importing would put the same show in twice, so a person chooses instead.
             let same_titles = self
@@ -8482,9 +8530,22 @@ impl LibraryScanService {
         };
 
         if let Some((episode_id, score)) = self
-            .find_episode_match(&library.id, &show.id, media_path)
+            .find_episode_match(&library.id, &show.id, target)
             .await?
         {
+            // Import can take long enough for a manual correction to land.
+            let current = self.get_media_file(media_file_id).await?;
+            if current.library_id.as_deref() != Some(&library.id)
+                || Self::should_block_automatic_match(false, current.match_type.as_deref())
+            {
+                return Ok(None);
+            }
+            if let Some(held) = self
+                .duplicate_copy_hold("Episode", &episode_id, media_file_id, Vec::new())
+                .await?
+            {
+                return Ok(Some(held));
+            }
             self.link_episode(
                 auth_user,
                 media_file_id,
@@ -8528,6 +8589,7 @@ impl LibraryScanService {
             }));
         }
 
+        *miss = ProviderMiss::MissingEpisode;
         Ok(None)
     }
 
@@ -9545,6 +9607,7 @@ impl LibraryScanService {
                                 Id: id
                                 Name: name
                                 Year: year
+                                tvmazeId tvdbId imdbId tmdbId
                             }
                         }
                     }
@@ -9572,7 +9635,23 @@ impl LibraryScanService {
                 continue;
             };
             let show_year = show.get("Year").and_then(|v| v.as_i64()).map(|v| v as i32);
-            shows.insert(show_id.to_string(), (show_name.to_string(), show_year));
+            let mut ids = HashMap::new();
+            for key in ["tvmaze", "tvdb", "tmdb", "imdb"] {
+                let value = &show[format!("{key}Id")];
+                if value.is_number() || value.is_string() {
+                    ids.insert(
+                        key.to_string(),
+                        value
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| value.to_string()),
+                    );
+                }
+            }
+            shows.insert(
+                show_id.to_string(),
+                (show_name.to_string(), show_year, std::sync::Arc::new(ids)),
+            );
         }
         let show_ids = shows.keys().cloned().collect::<Vec<_>>();
         let rows = self
@@ -9580,12 +9659,14 @@ impl LibraryScanService {
             .await?
             .into_iter()
             .filter_map(|episode| {
-                let (show_name, show_year) = shows.get(&episode.show_id)?;
+                let (show_name, show_year, ids) = shows.get(&episode.show_id)?;
                 Some(EpisodeCandidateRow {
                     id: episode.id,
                     show_id: episode.show_id.clone(),
                     show_name: show_name.clone(),
                     show_year: *show_year,
+                    provider_ids: ids.clone(),
+                    episode_title: episode.title,
                     season: episode.season,
                     episode: episode.episode,
                     wanted: episode.wanted,
@@ -9787,15 +9868,7 @@ impl LibraryScanService {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(path);
-        let normalized = hint
-            .title
-            .as_deref()
-            .map(Self::normalize_for_match)
-            .unwrap_or_else(|| Self::normalize_for_match(file_name));
-        let hint_seq = hint
-            .title
-            .as_deref()
-            .and_then(Self::extract_title_sequence_number);
+        let file_title = hint.title.as_deref().unwrap_or(file_name);
 
         let mut out = Vec::new();
         for row in rows {
@@ -9808,33 +9881,14 @@ impl LibraryScanService {
                 continue;
             }
 
-            let title_norm = Self::normalize_for_match(&title);
-            let mut score = if normalized.contains(&title_norm) || title_norm.contains(&normalized)
-            {
-                0.85
-            } else {
-                jaro_winkler(&normalized, &title_norm)
-            };
-
-            if let Some(y) = year {
-                if hint.year == Some(y) {
-                    score += 0.1;
-                } else if hint.year.is_some() {
-                    score -= 0.35;
-                }
-            }
-            let title_seq = Self::extract_title_sequence_number(&title);
-            if hint_seq != title_seq {
-                score -= 0.25;
-            }
-
-            let adjusted =
-                Self::adjust_candidate_score(score.min(1.0), wanted, has_file, wanted_policy);
+            let score = film_match::score(file_title, hint.year, &title, year);
+            let adjusted = Self::adjust_candidate_score(score, wanted, has_file, wanted_policy);
             if adjusted >= 0.4 {
                 let display_name = match year {
                     Some(y) => format!("{} ({})", title, y),
                     None => title.to_string(),
                 };
+                let title_id = target_id.clone();
                 out.push(MatchCandidate {
                     target_type: "Movie".to_string(),
                     target_id,
@@ -9842,8 +9896,8 @@ impl LibraryScanService {
                     score: adjusted,
                     reason: Some("movie title/year heuristic".to_string()),
                     wanted: Some(wanted),
-                    title_id: None,
-                    name_score: None,
+                    title_id: Some(title_id),
+                    name_score: Some(score),
                 });
             }
         }
@@ -9862,20 +9916,30 @@ impl LibraryScanService {
         let rows = self
             .get_or_load_episode_candidate_rows(&auth_user, library_id)
             .await?;
-        let hint = Self::parse_episode_hint(path);
-        let (season, episode) = match (hint.season, hint.episode) {
-            (Some(s), Some(e)) => (s, e),
-            _ => return Ok(Vec::new()),
+        let evidence = tv_evidence::parse(path);
+        let Some(&numbering::Number::Season(season, episode)) = evidence.numbers.first() else {
+            return Ok(Vec::new());
         };
-        let normalized = hint
-            .show_name
-            .as_deref()
-            .map(Self::normalize_for_match)
-            .unwrap_or_else(|| Self::normalize_for_match(path));
-
+        if evidence.conflict || evidence.series.name.is_empty() {
+            return Ok(Vec::new());
+        }
+        let normalized = &evidence.series.name;
         let mut out = Vec::new();
         for row in rows {
             if row.season != season || row.episode != episode {
+                continue;
+            }
+            if evidence
+                .series
+                .ids
+                .iter()
+                .any(|(key, value)| row.provider_ids.get(key) != Some(value))
+                || evidence
+                    .series
+                    .year
+                    .zip(row.show_year)
+                    .is_some_and(|(a, b)| a != b)
+            {
                 continue;
             }
             let target_id = row.id;
@@ -9891,13 +9955,29 @@ impl LibraryScanService {
             // otherwise any file whose S/E numbers line up with a wanted episode
             // of a completely different show would still clear the auto-link
             // threshold (audit #3).
-            let score =
-                Self::score_episode_show_candidate(&normalized, &show_name, hint.year, show_year);
+            let mut score = Self::score_episode_show_candidate(
+                normalized,
+                &show_name,
+                evidence.series.year,
+                show_year,
+            );
+            if !evidence.title.is_empty()
+                && row
+                    .episode_title
+                    .as_ref()
+                    .is_some_and(|title| Self::normalize_show_title(title) == evidence.title)
+            {
+                score += 0.03;
+            }
+            if !evidence.series.ids.is_empty() {
+                score = 1.0;
+            }
             let mut adjusted =
                 Self::adjust_candidate_score(score.min(1.0), wanted, has_file, wanted_policy);
             // Names that are only alike ("The Boys" and "The Bear") never link on their own:
             // the provider, or a person, says whether they are the same show.
-            if !Self::show_title_is_named(&normalized, &show_name) {
+            if evidence.series.ids.is_empty() && !Self::show_title_is_named(normalized, &show_name)
+            {
                 adjusted = adjusted.min(AUTO_LINK_MIN_SCORE - 0.01);
             }
             if adjusted >= 0.45 {
@@ -10134,11 +10214,14 @@ impl LibraryScanService {
             .join(", ");
         match hold {
             MatchHold::Ambiguous => format!(
-                "More than one show fits this file equally well, so it was not linked: {names}."
+                "More than one title fits this file equally well, so it was not linked: {names}."
             ),
             MatchHold::LowConfidence => format!(
-                "The closest show in the library only resembles the file's name and the provider placed it nowhere else, so the file was not linked: {names}."
+                "The closest title in the library only resembles the file's name and the provider placed it nowhere else, so the file was not linked: {names}."
             ),
+            MatchHold::DuplicateCopy => {
+                format!("This title already has a file, so this copy was not linked: {names}.")
+            }
         }
     }
 
@@ -10619,13 +10702,18 @@ impl LibraryScanService {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&media_file.path);
-        // "Show/Season 02/05 - Title.mkv" and "Show/Specials/01.mkv" name the show, season and
-        // special only through their folders, which a bare original name has lost.
+        // Preserve series identity tags and year alongside the original file name.
+        let with_folder;
         let match_source = if normalized_library_type == "tv"
-            && Self::parse_episode_hint(match_source).episode.is_none()
-            && Self::parse_episode_hint(&media_file.path).episode.is_some()
+            && Path::new(match_source).file_name() == Some(std::ffi::OsStr::new(match_source))
         {
-            media_file.path.as_str()
+            with_folder = Path::new(&media_file.path).with_file_name(match_source);
+            let source = with_folder.to_str().unwrap_or(match_source);
+            if tv_evidence::parse(source).numbers.is_empty() {
+                media_file.path.as_str()
+            } else {
+                source
+            }
         } else {
             match_source
         };
@@ -10867,6 +10955,43 @@ impl LibraryScanService {
             });
         }
 
+        if request.auto_match && existing_link.is_none() && normalized_library_type == "tv" {
+            let db = self.database().await?;
+            let rule_target = decisions::rule_target(db.pool(), &library, &media_file.path).await?;
+            if matches!(rule_target, decisions::FolderTarget::Review) {
+                return Ok(MatchResult {
+                    hold: Some(MatchHold::Ambiguous),
+                    reason: Some("The saved folder rule could not identify one available episode. Review the series and episode numbering or edit the folder rule.".into()),
+                    ..Default::default()
+                });
+            }
+            if let decisions::FolderTarget::Link(target, rule) = rule_target {
+                decisions::scan_link(
+                    db.pool(),
+                    library_id.clone(),
+                    request.media_file_id.clone(),
+                    target.clone(),
+                    "folder".into(),
+                    auth_user.clone(),
+                    Some(rule),
+                )
+                .await?;
+                self.close_review_issues(&request.media_file_id, "Episode", &target)
+                    .await;
+                return Ok(MatchResult {
+                    success: true,
+                    auto_matched: true,
+                    already_matched: false,
+                    matched_type: Some("Episode".into()),
+                    matched_id: Some(target),
+                    confidence: 1.0,
+                    reason: Some("Confirmed series folder".into()),
+                    candidates: vec![],
+                    hold: None,
+                });
+            }
+        }
+
         let mut candidates = Vec::new();
         if method_set.contains(&MatchMethod::Filename)
             || method_set.contains(&MatchMethod::Metadata)
@@ -10929,6 +11054,17 @@ impl LibraryScanService {
             && let Some(best) = candidates.first()
             && best.score >= AUTO_LINK_MIN_SCORE
         {
+            if let Some(held) = self
+                .duplicate_copy_hold(
+                    &best.target_type,
+                    &best.target_id,
+                    &request.media_file_id,
+                    candidates.clone(),
+                )
+                .await?
+            {
+                return Ok(held);
+            }
             self.apply_link_for_candidate(&auth_user, &request.media_file_id, &library_id, best)
                 .await?;
             return Ok(MatchResult {
@@ -12353,6 +12489,7 @@ impl LibraryScanService {
         book_choice: Option<(Option<&str>, &BookImportChoice)>,
         patch: Option<&ImportLinkPatch>,
     ) -> Result<SourceProcessSummary> {
+        let source_import = import;
         let info_hash = import.info_hash.as_str();
         let link = &import.link;
         let owner_id = import.owner_id.clone();
@@ -13036,8 +13173,33 @@ impl LibraryScanService {
                 });
             let target_path_string = target_path.to_string_lossy().to_string();
             let match_type = Self::import_match_type(&selected.candidate);
-            if let Err(error) = self
-                .apply_media_file_match_update(
+            let update = if selected.candidate.target_type == "Episode" {
+                let db = self.database().await?;
+                let result = decisions::import_episode(
+                    db.pool(),
+                    source_import,
+                    decisions::EpisodePlacement {
+                        library: selected.library.id.clone(),
+                        file: media_file_id.clone(),
+                        target: selected.candidate.target_id.clone(),
+                        source: file.source_path.clone(),
+                        path: target_path_string.clone(),
+                        relative: relative_path.clone(),
+                        kind: match_type.into(),
+                    },
+                )
+                .await;
+                if result.is_ok() {
+                    self.close_review_issues(
+                        &media_file_id,
+                        "Episode",
+                        &selected.candidate.target_id,
+                    )
+                    .await;
+                }
+                result
+            } else {
+                self.apply_media_file_match_update(
                     auth_user,
                     &media_file_id,
                     &selected.library.id,
@@ -13048,7 +13210,8 @@ impl LibraryScanService {
                     None,
                 )
                 .await
-            {
+            };
+            if let Err(error) = update {
                 failed += 1;
                 let _ = self
                     .upsert_pending_file_match(
@@ -19359,9 +19522,14 @@ mod tests {
             matched_files: 2,
             unmatched_files: 2,
             error_files: 1,
+            misses: vec![("file".into(), super::ProviderMiss::Failed)],
             ..Default::default()
         });
 
+        assert_eq!(
+            summary.misses[0].1.diagnostic().0,
+            "PROVIDER_REQUEST_FAILED"
+        );
         assert_eq!(summary.pending_files, 4);
         assert_eq!(summary.matched_files, 2);
         assert_eq!(summary.unmatched_files, 2);
@@ -19691,7 +19859,7 @@ mod tests {
             "Fallout (2024)/Season 02/Fallout - S02E04 - The Demon in the Snow.mkv",
         );
 
-        assert_eq!(first, Some("fallout".to_string()));
+        assert_eq!(first, Some("fallout|2024".to_string()));
         assert_eq!(first, second);
     }
 
@@ -19920,7 +20088,15 @@ mod tests {
             let terminal =
                 terminal.ok_or_else(|| anyhow::anyhow!("scan run did not complete in time"))?;
             assert_eq!(terminal.status, "COMPLETED_WITH_ISSUES");
-            assert!(terminal.provider_blocked_count >= 1);
+            assert_eq!(terminal.provider_blocked_count, 1);
+            assert_eq!(
+                (
+                    terminal.discovered_count,
+                    terminal.matched_count,
+                    terminal.unmatched_count
+                ),
+                (1, 0, 1)
+            );
         }
 
         let media_files = MediaFile::query(database.pool().pool())
@@ -19952,6 +20128,7 @@ mod tests {
             .await?;
         // The second scan finds the same problem: it's the same issue, seen twice, not a new row.
         assert_eq!(issues.len(), 1, "a repeated problem stays one issue");
+        assert_eq!(issues[0].media_file_id.as_ref(), Some(&media_files[0].id));
         assert_eq!(issues[0].occurrence_count, 2);
         assert!(issues[0].resolved_at.is_none());
 
@@ -20068,8 +20245,16 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        configured_terminal
+        let terminal = configured_terminal
             .ok_or_else(|| anyhow::anyhow!("configured scan did not complete in time"))?;
+        assert_eq!(
+            (
+                terminal.discovered_count,
+                terminal.matched_count,
+                terminal.unmatched_count
+            ),
+            (1, 1, 0)
+        );
 
         let linked_files = MediaFile::query(database.pool().pool())
             .filter(MediaFileWhereInput {
