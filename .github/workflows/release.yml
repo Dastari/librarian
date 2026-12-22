@@ -12,8 +12,8 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  # One job per platform on a runner of that platform. Emulating arm64 on an amd64 runner ran out
-  # of memory in the final link after hours, which left releases without an image.
+  # One job per platform on a runner of that platform: emulating arm64 took hours and ran out of
+  # memory, which left releases without an image.
   build-image:
     # Pre-release tags (v0.3.3-dev.1, v0.4.0-rc.1) are test builds: binaries only, no image.
     if: ${{ !(startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-')) }}
@@ -34,6 +34,15 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # Compiling the backend peaks close to the runner's memory.
+      - name: Add swap
+        run: |
+          sudo fallocate -l 12G /swapfile-build
+          sudo chmod 600 /swapfile-build
+          sudo mkswap /swapfile-build
+          sudo swapon /swapfile-build
+          free -h
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
@@ -67,16 +76,20 @@ jobs:
           cache-from: type=gha,scope=image-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=image-${{ matrix.arch }}
 
+      # Uses the image's own health check, so a wrong address there fails here too.
       - name: Start the image
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          docker run -d --name librarian -p 3000:3000 \
+          docker run -d --name librarian -p 3000:3000 --health-interval 2s \
             -e JWT_SECRET="$(openssl rand -hex 32)" \
             -e LIBRARIAN_SOURCE_CREDENTIAL_KEY="$(openssl rand -base64 32)" \
             "${IMAGE}@${DIGEST}"
-          for _ in $(seq 60); do
-            if curl -fsS http://localhost:3000/healthz; then exit 0; fi
+          for _ in $(seq 90); do
+            if [ "$(docker inspect -f '{{.State.Health.Status}}' librarian)" = healthy ]; then
+              curl -fsS -o /dev/null http://localhost:3000/
+              exit 0
+            fi
             sleep 1
           done
           docker logs librarian
@@ -396,7 +409,7 @@ jobs:
 
           1. Download the docker-compose file:
           ```bash
-          curl -O https://raw.githubusercontent.com/${{ github.repository }}/main/docker-compose.dist.yml
+          curl -O https://raw.githubusercontent.com/${{ github.repository }}/${{ github.ref_name }}/docker-compose.dist.yml
           ```
 
           2. Create a `.env` file:

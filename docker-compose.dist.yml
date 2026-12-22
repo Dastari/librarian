@@ -51,7 +51,7 @@ services:
       - ${MEDIA_PATH:-/path/to/media}:/media:ro
       - ${DOWNLOADS_PATH:-./downloads}:/downloads
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3000/healthz"]
+      test: ["CMD", "curl", "-f", "http://localhost:3000/api/healthz"]
       interval: 30s
       timeout: 10s
       retries: 3
