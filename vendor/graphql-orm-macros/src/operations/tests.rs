@@ -1744,6 +1744,19 @@ mod create_acknowledge_tests {
     }
 
     #[test]
+    fn create_receipt_uses_a_dedicated_output_and_signature() {
+        for (backend, policy) in lanes() {
+            for (name, options, fields) in shapes() {
+                let options = format!(r#"{options}, create_receipt = "host::Receipt""#);
+                let tokens = generated(backend, policy, name, &options, fields);
+                assert!(tokens.contains(&format!("Create{name}ReceiptResult")));
+                assert!(tokens.contains("create_receipt="));
+                assert!(!tokens.contains("__release_graphql_replayed_mutation_output"));
+            }
+        }
+    }
+
+    #[test]
     fn undeclared_entities_keep_their_result_shape_and_signature() {
         for (backend, policy) in lanes() {
             for (name, options, fields) in shapes() {
@@ -1809,6 +1822,37 @@ mod create_acknowledge_tests {
 
 mod conditional_propagation_expansion {
     use super::*;
+
+    #[test]
+    fn hidden_source_pair_checks_every_backend() {
+        for backend in crate::backend::enabled_backends() {
+            let backend = backend.name();
+            let policy = if backend == "mssql" {
+                r#", schema_policy = "external_writable""#
+            } else {
+                ""
+            };
+            let input: syn::DeriveInput = syn::parse_str(&format!(r#"
+                #[graphql_entity(backend = "{backend}", table = "entries", plural = "Entries"{policy})]
+                struct Entry {{
+                    #[primary_key] #[sortable] id: i32,
+                    target_id: i32,
+                    #[graphql(skip)] #[graphql_orm(read = false, subscribe = false)]
+                    partition: String,
+                    #[graphql(skip)] #[graphql_orm(read = false)]
+                    #[relation(target = "Parent", from = ["target_id", "partition"], to = ["id", "tenant"],
+                               propagate_change = "up", emit_fk = false,
+                               hidden_source_key(from = "partition", to = "tenant"))]
+                    parent: Option<Parent>,
+                }}
+            "#)).unwrap();
+            let tokens = generate_graphql_operations(&input).unwrap().to_string();
+            assert!(tokens.contains("HiddenSource"));
+            assert!(tokens.contains("marked : & [false , true]"));
+            assert!(!tokens.contains("propagate_relation_transition_hop"));
+            assert!(!tokens.contains("__record_relation_write"));
+        }
+    }
 
     #[test]
     fn conditional_propagation_hoists_hop_logic_and_normalizes_target_conditions_per_backend() {
@@ -2494,4 +2538,98 @@ mod mssql_identity_pk_tests {
             "{err}"
         );
     }
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn create_preparation_is_explicit_and_limited_to_standalone_creates() {
+    let generate = |on: &str, prepare: &str, extra: &str| {
+        let input = syn::parse_str(&format!(
+            r#"#[graphql_entity(backend = "sqlite", table = "notes",
+                transient_input(type = "Review", on = "{on}", required = false {prepare}))]
+            struct Note {{
+                #[primary_key] #[sortable] id: String, title: String, {extra}
+            }}"#
+        ))
+        .unwrap();
+        generate_graphql_operations(&input).map(|tokens| tokens.to_string())
+    };
+    let opt_in = r#", prepare_create = "review::prepare""#;
+    let default = generate("create", "", "").unwrap();
+    assert!(default.contains("__run_generated_create_with_transient"));
+    assert!(!default.contains("prepare_create=true"));
+    let prepared = generate("create,update", opt_in, "").unwrap();
+    assert!(prepared.contains("__run_generated_prepared_create"));
+    assert!(prepared.contains("prepare_create=true"));
+    assert!(prepared.contains("__run_generated_update_with_transient"));
+    for error in [
+        generate("update", opt_in, "").unwrap_err(),
+        generate("create", opt_in, r#"#[relation(target = "Line", from = "id", to = "note_id", multiple, nested_create)] lines: Vec<Line>,"#).unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("standalone create"), "{error}");
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn create_receipt_rejects_ambiguous_or_unavailable_create_contracts() {
+    for (options, fields, expected) in [
+        ("create_acknowledge = true", "", "mutually exclusive"),
+        (r#"create_receipt = "Other""#, "", "only be declared once"),
+        (r#"mutation_shapes = "delete""#, "", "standalone"),
+        (
+            "",
+            r#"#[relation(target = "Line", from = "id", to = "note_id", multiple, nested_create)] lines: Vec<Line>,"#,
+            "standalone",
+        ),
+    ] {
+        let input = syn::parse_str(&format!(
+            r#"#[graphql_entity(backend = "sqlite", table = "notes", create_receipt = "Receipt", {options})]
+            struct Note {{
+                #[primary_key] #[sortable] id: String, title: String, {fields}
+            }}"#
+        )).unwrap();
+        let err = generate_graphql_operations(&input).unwrap_err().to_string();
+        assert!(err.contains(expected), "{err}");
+    }
+}
+
+#[cfg(feature = "mssql")]
+#[test]
+fn external_create_receipt_selects_pre_checkout_runner() {
+    let generate = |options: &str| {
+        let input = syn::parse_str(&format!(
+            r#"#[graphql_entity(backend = "mssql", schema_policy = "external_writable",
+            table = "dbo.notes", external_create_receipt = "Receipt", {options})]
+            struct Note {{
+                #[primary_key] #[sortable] id: String, title: String,
+            }}"#
+        ))
+        .unwrap();
+        generate_graphql_operations(&input).map(|tokens| tokens.to_string())
+    };
+    let tokens = generate("").unwrap();
+    assert!(tokens.contains("__run_generated_external_receipt_create"));
+    assert!(tokens.contains("external_create_receipt="));
+    for option in [
+        "create_acknowledge = true",
+        r#"create_receipt = "Other""#,
+        r#"external_create_receipt = "Other""#,
+        r#"mutation_shapes = "delete""#,
+    ] {
+        assert!(generate(option).is_err(), "{option}");
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn external_create_receipt_requires_sql_server() {
+    let input = syn::parse_quote! {
+        #[graphql_entity(backend = "sqlite", table = "notes", external_create_receipt = "Receipt")]
+        struct Note {
+            #[primary_key] #[sortable] id: String, title: String,
+        }
+    };
+    let error = generate_graphql_operations(&input).unwrap_err().to_string();
+    assert!(error.contains("requires SQL Server"), "{error}");
 }

@@ -3,7 +3,7 @@ allowBuilds:
   sharp: true
 
 patchedDependencies:
-  glass-ux@0.20.3: patches/glass-ux@0.20.3.patch
+  glass-ux@0.20.4: patches/glass-ux@0.20.4.patch
 
 # Patched releases of transitive build/test tooling flagged by `pnpm audit` (v0.3.0).
 overrides:

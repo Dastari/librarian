@@ -42,6 +42,9 @@ pub(in crate::operations) struct CreateInput<'a> {
     /// `create_acknowledge = true`: the `Before` hook may acknowledge without
     /// writing and the result reports `replayed` (#1618).
     pub(in crate::operations) create_acknowledge: bool,
+    pub(in crate::operations) external_create_receipt: bool,
+    pub(in crate::operations) transient_required: bool,
+    pub(in crate::operations) create_receipt: Option<&'a syn::Path>,
     /// `auto_generated = "mssql_identity"`: SQL Server assigns the integer primary key.
     pub(in crate::operations) mssql_identity_pk: bool,
     pub(in crate::operations) result_error_code_none: &'a TokenStream,
@@ -53,6 +56,7 @@ pub(in crate::operations) struct CreateInput<'a> {
     pub(in crate::operations) transient_argument: &'a TokenStream,
     pub(in crate::operations) transient_store: &'a TokenStream,
     pub(in crate::operations) has_transient_input: bool,
+    pub(in crate::operations) prepare_create: Option<(&'a syn::Path, bool)>,
 }
 
 pub(in crate::operations) fn create(
@@ -92,6 +96,9 @@ pub(in crate::operations) fn create(
         create_output_authorization,
         create_replayed_output_authorization,
         create_acknowledge,
+        create_receipt,
+        external_create_receipt,
+        transient_required,
         mssql_identity_pk,
         result_error_code_none,
         notify_on_created,
@@ -102,12 +109,24 @@ pub(in crate::operations) fn create(
         transient_argument,
         transient_store,
         has_transient_input,
+        prepare_create,
     } = input;
     let nested_fields = nested_parent.map(Parent::fields);
     let nested_assertions = nested_parent.map(Parent::assertions);
     // Only a create input with a public member is a valid GraphQL input. Upsert
     // shares it and is generated only where create is.
     let graphql_create_input_definition = if generates_public_create {
+        let receipt_result = create_receipt.map(|receipt| {
+            let name = result_type.to_string();
+            crate::wrapper_object::wrapper_object(quote! {
+                /// Authorized, immutable create receipt from the application journal.
+                #[graphql(name = #name, rename_fields = #field_case_rule)]
+                pub struct #result_type {
+                    pub receipt: #receipt,
+                    pub replayed: bool,
+                }
+            })
+        });
         let input_struct = crate::input_object::input_object(quote! {
             #[derive(Clone, Debug)]
             #[graphql(name = #create_input_str, rename_fields = #field_case_rule)]
@@ -117,6 +136,7 @@ pub(in crate::operations) fn create(
             }
         });
         quote! {
+            #receipt_result
             #nested_assertions
             #input_struct
 
@@ -422,7 +442,69 @@ pub(in crate::operations) fn create(
                 }
             }
         };
-        if has_transient_input {
+        if has_transient_input || create_receipt.is_some() {
+            let run = if external_create_receipt {
+                let transient = if !has_transient_input {
+                    quote! { ::std::option::Option::<()>::None }
+                } else if transient_required {
+                    quote! { ::std::option::Option::Some(__gom_transient.0) }
+                } else {
+                    quote! { __gom_transient.map(|arg| arg.0) }
+                };
+                quote! {
+                    ::graphql_orm::__private::write_pipeline::__run_generated_external_receipt_create::<#adapter_name, #create_receipt, _>(
+                        ctx,
+                        #create_scope_arguments,
+                        || input.into(),
+                        #transient,
+                        &__gom_outcome,
+                    )
+                }
+            } else if let Some((prepare, required)) = prepare_create {
+                let runner = if let Some(receipt) = create_receipt {
+                    quote! { __run_generated_prepared_receipt_create::<#adapter_name, #receipt, _, _> }
+                } else {
+                    quote! { __run_generated_prepared_create::<#adapter_name, _, _> }
+                };
+                let transient = if required {
+                    quote! { &__gom_arg.0 }
+                } else {
+                    quote! { __gom_arg.as_ref().map(|arg| &arg.0) }
+                };
+                quote! {
+                    ::graphql_orm::__private::write_pipeline::#runner(
+                        ctx,
+                        #create_scope_arguments,
+                        || input.into(),
+                        __gom_transient,
+                        |ctx, input, __gom_arg| ::std::boxed::Box::pin(#prepare(ctx, input, #transient)),
+                        move |hook_ctx, __gom_transient| {
+                            #transient_store
+                            ::std::result::Result::Ok(())
+                        },
+                        &__gom_outcome,
+                    )
+                }
+            } else {
+                let runner = if let Some(receipt) = create_receipt {
+                    quote! { __run_generated_receipt_create::<#adapter_name, #backend_marker, #receipt> }
+                } else {
+                    quote! { __run_generated_create_with_transient::<#adapter_name, #backend_marker> }
+                };
+                quote! {
+                    ::graphql_orm::__private::write_pipeline::#runner(
+                        ctx,
+                        #create_scope_arguments,
+                        || input.into(),
+                        move |hook_ctx| {
+                            let _ = &hook_ctx;
+                            #transient_store
+                            ::std::result::Result::Ok(())
+                        },
+                        &__gom_outcome,
+                    )
+                }
+            };
             let transient_default_check = transient_arg_name.map(|name| {
                 quote! {
                     if let ::std::result::Result::Err(__gom_err) =
@@ -444,16 +526,7 @@ pub(in crate::operations) fn create(
                 // `__gom_write` is the create resolver's pre-existing binding.
                 let (__gom_write, entity, db) = match {
                     #adapter
-                    ::graphql_orm::__private::write_pipeline::__run_generated_create_with_transient::<#adapter_name, #backend_marker>(
-                        ctx,
-                        #create_scope_arguments,
-                        || input.into(),
-                        move |hook_ctx| {
-                            #transient_store
-                            ::std::result::Result::Ok(())
-                        },
-                        &__gom_outcome,
-                    )
+                    #run
                 }.await {
                     ::std::result::Result::Ok(__gom_ok) => __gom_ok,
                     ::std::result::Result::Err(__gom_err) => {
@@ -485,7 +558,21 @@ pub(in crate::operations) fn create(
     } else {
         TokenStream::new()
     };
-    let release_and_notify = if create_acknowledge {
+    let release_and_notify = if create_receipt.is_some() {
+        let notify = (!notify_on_created.is_empty()).then(|| {
+            quote! {
+                if let ::std::option::Option::Some(entity) = entity {
+                    let pool = db.pool();
+                    #notify_on_created
+                }
+            }
+        });
+        quote! {
+            let _ = db;
+            let result = #result_type { receipt: __gom_write, replayed: entity.is_none() };
+            #notify
+        }
+    } else if create_acknowledge {
         quote! {
             // An acknowledged replay wrote nothing: its row is re-read from
             // the database under the read policy and nothing is notified.

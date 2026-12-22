@@ -22,12 +22,41 @@ pub(super) fn generated_resolver_schema_signature(
     serde_rename_all: Option<&str>,
     auto_generated_pk: bool,
 ) -> syn::Result<String> {
+    let mut hidden = std::collections::HashSet::new();
+    for field in fields {
+        for pair in parse_field_metadata(field)?.relation_hidden_source_keys {
+            hidden.insert(pair.from);
+        }
+    }
     let mut field_signatures = Vec::new();
     for field in fields {
         // The operations derive has already rejected non-named fields.
         let field_name = field.ident.as_ref().expect("named fields validated");
         let rust_name = field_name.to_string();
         let meta = parse_field_metadata(field)?;
+        if hidden.contains(&rust_name) {
+            let db = meta.db_column.as_deref().unwrap_or(&rust_name);
+            let matches =
+                |v: &str| v.eq_ignore_ascii_case(db) || v.eq_ignore_ascii_case(&rust_name);
+            if entity_meta.keyset.as_deref().is_some_and(|k| {
+                k.split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(matches)
+            }) || entity_meta
+                .upsert
+                .as_ref()
+                .is_some_and(|u| u.columns.iter().any(|n| matches(n)))
+                || entity_meta
+                    .upsert_bound_keys
+                    .iter()
+                    .any(|k| matches(&k.field))
+            {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "hidden_source_key cannot participate in a cursor or upsert key",
+                ));
+            }
+            continue;
+        }
         let graphql_name =
             graphql_field_name(&meta, &rust_name, graphql_rename_fields, serde_rename_all);
         let field_type = &field.ty;
@@ -145,6 +174,9 @@ pub(super) fn generated_resolver_schema_signature(
         signature.push_str(&format!("upsert_bound_key={:?}\n", key.field));
     }
     if let Some(transient) = &entity_meta.transient_input {
+        if transient.prepare_create.is_some() {
+            signature.push_str("prepare_create=true\n");
+        }
         let ty = &transient.ty;
         if transient.on.is_upsert_only() {
             signature.push_str(&format!(
@@ -173,6 +205,12 @@ pub(super) fn generated_resolver_schema_signature(
     }
     if entity_meta.upsert_acknowledge.is_some() {
         signature.push_str("upsert_acknowledge=true\n");
+    }
+    if let Some(receipt) = &entity_meta.create_receipt {
+        if entity_meta.external_create_receipt {
+            signature.push_str("external_");
+        }
+        signature.push_str(&format!("create_receipt={}\n", quote!(#receipt)));
     }
     if entity_meta.create_acknowledge.is_some() {
         signature.push_str("create_acknowledge=true\n");
@@ -272,6 +310,21 @@ pub(super) fn emit_generated_write_config(
         });
         // Committed relation transitions (#255): record each write before
         // its `After` hooks run.
+        let queue_request = has_propagation.then(|| quote! {
+            fn __gom_queue_request<'a>(
+                request: &'a ::graphql_orm::async_graphql::Context<'_>,
+                hook_ctx: &'a mut ::graphql_orm::graphql::orm::MutationContext<'_, #backend_marker>,
+                action: ::graphql_orm::graphql::orm::ChangeAction,
+                before: ::std::option::Option<&'a Self>,
+                entity: &'a Self,
+                columns: ::std::option::Option<&'a [&'static str]>,
+            ) -> impl ::std::future::Future<Output = ::graphql_orm::Result<bool>> + Send + 'a {
+                async move {
+                    Self::__gom_queue_changed_event_with_before(hook_ctx, action, before, entity, columns, ::std::option::Option::Some(request)).await?;
+                    ::std::result::Result::Ok(true)
+                }
+            }
+        });
         let record_source = has_propagation.then(|| {
             quote! {
                 Self::__gom_record_relation_write(hook_ctx, action, before, after)?;
@@ -303,6 +356,7 @@ pub(super) fn emit_generated_write_config(
                 type Backend = #backend_marker;
                 #requires_entity_policy
                 #note_relation_write
+                #queue_request
 
                 fn __gom_write_operation(
                     kind: ::graphql_orm::graphql::orm::GeneratedWriteKind,
@@ -378,6 +432,7 @@ pub(super) struct MetadataAndFederationInput<'a> {
     pub(super) single_read_operation_authorization: &'a proc_macro2::TokenStream,
     pub(super) create_mutation_name: &'a str,
     pub(super) create_operation_description: &'a str,
+    pub(super) create_result_type: &'a syn::Ident,
     pub(super) result_type: &'a syn::Ident,
     pub(super) create_operation_authorization: &'a proc_macro2::TokenStream,
     pub(super) subscription_name: &'a str,
@@ -472,6 +527,7 @@ pub(super) fn emit_operation_metadata_and_federation(
         single_read_operation_authorization,
         create_mutation_name,
         create_operation_description,
+        create_result_type,
         result_type,
         create_operation_authorization,
         subscription_name,
@@ -695,7 +751,7 @@ pub(super) fn emit_operation_metadata_and_federation(
             "create",
             create_mutation_name,
             create_operation_description,
-            quote! { #result_type },
+            quote! { #create_result_type },
             create_operation_authorization,
         )
     };

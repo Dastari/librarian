@@ -3,12 +3,46 @@ title: "graphql-orm-macros"
 kind: reference
 status: active
 owner: graphql-orm-macros-maintainers
-last_reviewed: 2026-12-17
+last_reviewed: 2026-12-21
 review_by: 2027-02-01
 supersedes: []
 ---
 
 # `graphql-orm-macros`
+
+Version 0.351.0 keeps the macros aligned with the runtime for
+[commit gates on external creates](../../MIGRATION.md#commit-gates-for-external-receipts-1697)
+(#1697, **No action**).
+
+Version 0.350.0 uses [shared subscription dispatch](../../MIGRATION.md#shared-subscription-dispatch-677)
+to reduce generated code per entity (#677, **No action**).
+
+Version 0.349.0 supports `external_create_receipt` for
+[standalone SQL Server creates](../graphql-orm/README.md#external-sql-server-create-receipts)
+(#1690, **No action**).
+
+Version 0.348.0 keeps the macros aligned with the ORM for [SQL Server commit gates](../../MIGRATION.md#sql-server-commit-gates-1689)
+(#1689, **No action**).
+
+Version 0.347.0 adds [hidden source keys for upward changes](../../MIGRATION.md#hidden-source-keys-for-upward-changes-1655)
+(#1655, **No action**).
+
+Version 0.346.0 adds `create_receipt = "path::Receipt"` for a standalone
+GraphQL create (#1680, **No action**). The generated create returns only
+`receipt` and `replayed`. See the [host contract](../graphql-orm/README.md#immutable-create-receipts).
+
+Version 0.345.0 adds `prepare_create = "path"` inside `transient_input`
+for [standalone SQLite creates](../graphql-orm/README.md#sqlite-create-preparation)
+(#1675, **No action**). The generated resolver passes typed references
+to the callback. The GraphQL arguments and result shape stay the same.
+
+Version 0.344.0 reuses the `DatabaseOrderBy` defaults for
+[unbound ordering](../../MIGRATION.md#unbound-ordering-677) to reduce
+generated code (#677, **No action**).
+
+Version 0.343.2 stays aligned with the runtime for the
+[compile test lockfile fix](../../MIGRATION.md#compile-test-lockfiles-1666)
+(#1666, **No action**). Generated code is unchanged.
 
 Version 0.343.1 stays aligned with the runtime for the
 [SQLite no-wait cancellation tests](../../MIGRATION.md#sqlite-no-wait-cancellation-tests-1664)

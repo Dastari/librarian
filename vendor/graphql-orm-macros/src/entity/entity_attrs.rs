@@ -278,6 +278,7 @@ pub(crate) fn parse_entity_metadata(attrs: &[syn::Attribute]) -> syn::Result<Ent
                     let mut name: Option<(String, proc_macro2::Span)> = None;
                     let mut on: Option<(TransientInputOperations, proc_macro2::Span)> = None;
                     let mut required = None;
+                    let mut prepare_create = None;
                     let mut max_bytes = None;
                     let mut max_nodes = None;
                     meta.parse_nested_meta(|option| {
@@ -340,6 +341,12 @@ pub(crate) fn parse_entity_metadata(attrs: &[syn::Attribute]) -> syn::Result<Ent
                                 *slot = true;
                             }
                             on = Some((ops, lit.span()));
+                        } else if option.path.is_ident("prepare_create") {
+                            if prepare_create.is_some() {
+                                return Err(option.error("transient_input prepare_create may only be declared once"));
+                            }
+                            let lit: syn::LitStr = option.value()?.parse()?;
+                            prepare_create = Some(lit.parse::<syn::Path>()?);
                         } else if option.path.is_ident("required") {
                             if required.is_some() {
                                 return Err(option.error("transient_input required may only be declared once"));
@@ -369,7 +376,7 @@ pub(crate) fn parse_entity_metadata(attrs: &[syn::Attribute]) -> syn::Result<Ent
                             }
                             *slot = Some(value);
                         } else {
-                            return Err(option.error("unsupported transient_input option; expected type, on, name, required, max_bytes or max_nodes"));
+                            return Err(option.error("unsupported transient_input option; expected type, on, name, required, prepare_create, max_bytes or max_nodes"));
                         }
                         Ok(())
                     })?;
@@ -389,6 +396,7 @@ pub(crate) fn parse_entity_metadata(attrs: &[syn::Attribute]) -> syn::Result<Ent
                         name_span,
                         on,
                         on_span,
+                        prepare_create,
                         required: required.unwrap_or(true),
                         max_bytes: max_bytes.unwrap_or(TRANSIENT_INPUT_DEFAULT_MAX_BYTES),
                         max_nodes: max_nodes.unwrap_or(TRANSIENT_INPUT_DEFAULT_MAX_NODES),
@@ -406,6 +414,16 @@ pub(crate) fn parse_entity_metadata(attrs: &[syn::Attribute]) -> syn::Result<Ent
                         return Err(syn::Error::new(lit.span(), "upsert_acknowledge accepts only true; omit it to keep every upsert a write"));
                     }
                     metadata.upsert_acknowledge = Some(meta.path.span());
+                } else if meta.path.is_ident("create_receipt") || meta.path.is_ident("external_create_receipt") {
+                    metadata.external_create_receipt = meta.path.is_ident("external_create_receipt");
+                    if attribute_name == "repository_entity" {
+                        return Err(meta.error("create_receipt requires a GraphQL entity"));
+                    }
+                    if metadata.create_receipt.is_some() {
+                        return Err(meta.error("a create receipt may only be declared once per entity (create_receipt or external_create_receipt)"));
+                    }
+                    let lit: syn::LitStr = meta.value()?.parse()?;
+                    metadata.create_receipt = Some(lit.parse()?);
                 } else if meta.path.is_ident("create_acknowledge") {
                     if attribute_name == "repository_entity" {
                         return Err(meta.error("create_acknowledge requires a GraphQL entity"));
