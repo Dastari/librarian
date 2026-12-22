@@ -1365,6 +1365,42 @@ async fn provider_import_case() -> anyhow::Result<()> {
     h.stop().await
 }
 
+#[test]
+fn matching_does_not_wait_for_a_full_analysis_queue() -> anyhow::Result<()> {
+    on_big_stack("scan-backpressure", scan_backpressure_case)
+}
+
+async fn scan_backpressure_case() -> anyhow::Result<()> {
+    let h = Harness::new("movies", MOVIE_PATTERN, false).await?;
+    let film = h.movie("Example", 2024).await?;
+    let path = h.write("Example (2024).mkv", b"video");
+    let permits = h
+        .scanner
+        .analyze_tx
+        .reserve_many(LibraryScanService::ANALYSIS_QUEUE_CAPACITY)
+        .await?;
+    let queued = h.scanner.queue_scan(&h.library.id).await?;
+    let id = queued.scan_run_id.context("no scan run")?;
+    let settling = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let run = LibraryScanRun::get(h.database.pool().pool(), &id)
+                .await?
+                .context("scan run vanished")?;
+            if run.current_stage == "ANALYSIS_SETTLE" || run.finished_at.is_some() {
+                return anyhow::Ok(run);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert_eq!(settling.current_stage, "ANALYSIS_SETTLE");
+    assert!(settling.finished_at.is_none());
+    assert_eq!(settling.analysis_queued_count, 0);
+    assert_eq!(h.media_file_at(&path).await?.movie_id, Some(film.id));
+    drop(permits);
+    h.stop().await
+}
+
 // Held, corrected and retried episode matches (#72, Q170) use this harness.
 #[path = "match_review_tests.rs"]
 mod match_review;

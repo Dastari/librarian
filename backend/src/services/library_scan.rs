@@ -2311,7 +2311,6 @@ impl LibraryScanService {
             info!("Skipping startup scan-state reconciliation because no users exist yet");
             return Ok(());
         };
-        let mut offset = 0usize;
         let limit = 500usize;
         let mut libraries_reset = 0usize;
 
@@ -2332,7 +2331,7 @@ impl LibraryScanService {
                     }"#,
                     serde_json::json!({
                         "where": { "scanning": { "eq": true } },
-                        "page": { "limit": limit, "offset": offset }
+                        "page": { "limit": limit, "offset": 0 }
                     }),
                 )
                 .await?;
@@ -2373,7 +2372,7 @@ impl LibraryScanService {
             if edges.len() < limit {
                 break;
             }
-            offset += limit;
+            // Cleared libraries have left the filter, so the next page is again the first.
         }
 
         info!(
@@ -3852,6 +3851,7 @@ impl LibraryScanService {
 
         for run in runs
             .into_iter()
+            .filter(|run| !matches!(run.status.as_str(), "RUNNING" | "QUEUED"))
             .skip(Self::MAX_SCAN_RUN_HISTORY_PER_LIBRARY)
         {
             // Deleting the run removes its issues in the same transaction
@@ -5247,6 +5247,43 @@ impl LibraryScanService {
             .unwrap_or(false))
     }
 
+    /// Queue one file's analysis for a scan. Failing to queue it is a scan issue, not a failed scan.
+    async fn queue_scan_analysis(
+        &self,
+        library: &LibraryRow,
+        scan_run_id: &str,
+        media_file_id: &str,
+        path: &str,
+    ) -> Result<bool> {
+        let error = match self
+            .queue_analyze_job_for_run(media_file_id, path, Some(scan_run_id))
+            .await
+        {
+            Ok(queued) => return Ok(queued),
+            Err(error) => error,
+        };
+        warn!(
+            library_id = %library.id,
+            library_name = %library.name,
+            media_file_id,
+            media_file_path = path,
+            error = %error,
+            "Failed to queue analyze job during scan"
+        );
+        self.record_scan_issue(
+            scan_run_id,
+            library,
+            Some(media_file_id),
+            "ANALYSIS",
+            "ANALYSIS_QUEUE_FAILED",
+            "WARNING",
+            "Media analysis could not be queued.",
+            Some("Retry analysis for this file from the scan issue list."),
+        )
+        .await?;
+        Ok(false)
+    }
+
     async fn scan_library_inner(
         self: &Arc<Self>,
         library_id: &str,
@@ -5268,6 +5305,17 @@ impl LibraryScanService {
                 library_id,
                 library.name
             );
+            self.update_scan_run(
+                scan_run_id,
+                UpdateLibraryScanRunInput {
+                    status: Some("CANCELLED".to_string()),
+                    finished_at: Some(Some(Utc::now().to_rfc3339())),
+                    error_code: Some(Some("DUPLICATE_SCAN".to_string())),
+                    summary: Some(Some("This library is already being scanned.".to_string())),
+                    ..Default::default()
+                },
+            )
+            .await?;
             return Ok(());
         }
 
@@ -5416,6 +5464,7 @@ impl LibraryScanService {
         let mut analysis_queued_count: usize = 0;
         let mut unchanged_skipped_count: usize = 0;
         let mut run_analysis_ids: Vec<String> = Vec::new();
+        let mut deferred_analysis: Vec<String> = Vec::new();
         let mut discovered_paths: HashSet<String> = HashSet::new();
         let mut discovery_errors: usize = 0;
         let mut storage_unavailable = false;
@@ -5651,41 +5700,16 @@ impl LibraryScanService {
                 );
             }
 
-            // Queue ffprobe analysis during scans as well.
-            // queue_analyze_job is idempotent and will skip when:
-            // - ffprobe is unavailable
-            // - file is already analyzed
-            // - file is already queued
-            match self
-                .queue_analyze_job_for_run(&media_file_id, &abs_path, Some(scan_run_id))
-                .await
+            // Queue ffprobe analysis during scans as well. A full queue would hold up every
+            // later match behind the probes, so what does not fit waits until matching is done.
+            if self.analyze_tx.capacity() == 0 {
+                deferred_analysis.push(media_file_id.clone());
+            } else if self
+                .queue_scan_analysis(&library, scan_run_id, &media_file_id, &abs_path)
+                .await?
             {
-                Ok(true) => {
-                    analysis_queued_count += 1;
-                    run_analysis_ids.push(media_file_id.clone());
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    warn!(
-                        library_id = %library_id,
-                        library_name = %library.name,
-                        media_file_id = %media_file_id,
-                        media_file_path = %abs_path,
-                        error = %e,
-                        "Failed to queue analyze job during scan"
-                    );
-                    self.record_scan_issue(
-                        scan_run_id,
-                        &library,
-                        Some(&media_file_id),
-                        "ANALYSIS",
-                        "ANALYSIS_QUEUE_FAILED",
-                        "WARNING",
-                        "Media analysis could not be queued.",
-                        Some("Retry analysis for this file from the scan issue list."),
-                    )
-                    .await?;
-                }
+                analysis_queued_count += 1;
+                run_analysis_ids.push(media_file_id.clone());
             }
 
             if !is_new_media_file && !version_changed && !was_unmatched_media_file {
@@ -6051,6 +6075,18 @@ impl LibraryScanService {
             },
         )
         .await?;
+        for id in deferred_analysis {
+            // Organising may have moved the file since it was found.
+            let path = self.get_media_file(&id).await?.path;
+            let queued = tokio::select! {
+                _ = cancel.cancelled() => anyhow::bail!("SCAN_CANCELLED"),
+                queued = self.queue_scan_analysis(&library, scan_run_id, &id, &path) => queued?,
+            };
+            if queued {
+                analysis_queued_count += 1;
+                run_analysis_ids.push(id);
+            }
+        }
         let analysis_settled = self
             .wait_for_analysis_settlement(&run_analysis_ids, Duration::from_secs(120), &cancel)
             .await?;
