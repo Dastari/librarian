@@ -23,6 +23,8 @@ use crate::graphql::entities::{
 };
 use crate::services::ServicesManager;
 use crate::services::http_client::{self, OutboundHttpProfile};
+use crate::services::lan_advertise::WEB_URL_KEY;
+use crate::services::torrent::database::get_setting_string;
 
 /// The `action_type` of a notification that says an import can be played.
 pub const READY_ACTION: &str = "imported";
@@ -308,7 +310,8 @@ fn page(body: &str) -> String {
     )
 }
 
-fn digest(to: &str, items: &[(i64, Kind, Notification)]) -> Mail {
+/// `home` is the saved web address, linked when there is one.
+fn digest(to: &str, items: &[(i64, Kind, Notification)], home: Option<&str>) -> Mail {
     let count = |kind| items.iter().filter(|item| item.1 == kind).count();
     let subject = match (items, count(Kind::Ready), count(Kind::Attention)) {
         ([only], _, _) => only.2.title.clone(),
@@ -344,8 +347,19 @@ fn digest(to: &str, items: &[(i64, Kind, Notification)]) -> Mail {
         text.push('\n');
         html.push_str("</ul>");
     }
-    text.push_str("Open Librarian to see everything.\n");
-    html.push_str("<p>Open Librarian to see everything.</p>");
+    match home {
+        Some(home) => {
+            text.push_str(&format!("Open Librarian: {home}\n"));
+            html.push_str(&format!(
+                "<p><a href=\"{}\">Open Librarian</a></p>",
+                escape(home)
+            ));
+        }
+        None => {
+            text.push_str("Open Librarian to see everything.\n");
+            html.push_str("<p>Open Librarian to see everything.</p>");
+        }
+    }
     Mail {
         to: to.to_string(),
         subject: subject.chars().take(200).collect(),
@@ -377,6 +391,11 @@ async fn deliver(
         })
         .fetch_all()
         .await?;
+    let home = get_setting_string(db, WEB_URL_KEY)
+        .await
+        .ok()
+        .flatten()
+        .filter(|url| !url.is_empty());
     for user in users {
         let Some(address) = user
             .email
@@ -418,7 +437,7 @@ async fn deliver(
         let Some(last) = items.last().map(|item| item.0) else {
             continue;
         };
-        let sent = mailer.send(&digest(address, &items)).await;
+        let sent = mailer.send(&digest(address, &items, home.as_deref())).await;
         let next = match &sent {
             Ok(()) => Delivery {
                 cursor: last,

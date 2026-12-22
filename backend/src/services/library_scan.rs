@@ -3108,10 +3108,15 @@ impl LibraryScanService {
                         by_sample.entry(sample).or_default().push(candidate);
                     }
                 }
-                by_sample
-                    .into_values()
-                    .filter(|group| group.len() > 1)
-                    .collect()
+                // A file whose sample matches no other is finished with. Counting it here keeps the
+                // progress moving when nothing needs a full read.
+                let (matching, settled): (Vec<_>, Vec<_>) =
+                    by_sample.into_values().partition(|group| group.len() > 1);
+                if !settled.is_empty() {
+                    let input = progress.advance(settled.len());
+                    self.maybe_persist_scan_progress(scan_run_id, input).await;
+                }
+                matching
             };
             let mut by_hash: HashMap<String, Vec<DuplicateCandidate>> = HashMap::new();
             for candidate in same_sample.into_iter().flatten() {

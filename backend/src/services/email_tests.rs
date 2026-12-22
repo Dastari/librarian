@@ -220,6 +220,12 @@ async fn what_was_turned_off_and_what_is_old_is_left_out() {
     row.notify_attention = false;
     assert_eq!(titles(&row, now), ["Ready"]);
     assert!(titles(&row, now + TimeDelta::hours(25)).is_empty());
+
+    let items = due(&row, &Delivery::default(), all.clone(), now);
+    let linked = digest("a@b.test", &items, Some("https://tv.example.test"));
+    assert_eq!(linked.subject, "Ready");
+    assert!(linked.html.contains("<a href=\"https://tv.example.test\">"));
+    assert!(!digest("a@b.test", &items, None).html.contains("<a "));
 }
 
 #[test]

@@ -626,17 +626,23 @@ async fn renaming_a_quality_profile_does_not_re_evaluate_anything() {
     assign_library_profile(&db, &library, Some(&profile)).await;
     let file = media_file(&db, &library, 1, None, None).await;
     analyse_at_720p(&db, &file).await;
-    // Plant a status no evaluation would produce: only a recompute can overwrite it.
-    MediaFile::update_by_id(
-        &db,
-        &file.id,
-        UpdateMediaFileInput {
-            quality_status: Some(Some("planted".to_string())),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
+    // Plant a status no evaluation would produce: only a recompute can overwrite it. Assigning the
+    // profile above started one in the background, so plant again until that has passed.
+    eventually("the planted status to stay", || async {
+        MediaFile::update_by_id(
+            &db,
+            &file.id,
+            UpdateMediaFileInput {
+                quality_status: Some(Some("planted".to_string())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        status(&db, &file).await.as_deref() == Some("planted")
+    })
+    .await;
 
     QualityProfile::update_by_id(
         &db,

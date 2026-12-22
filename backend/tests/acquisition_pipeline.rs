@@ -581,6 +581,37 @@ fn a_completed_pack_is_imported_into_the_library_and_samples_are_skipped() {
             list_tree(&world.library_path)
         );
 
+        // One "ready" notification for the import, not one per file. It is written just after the
+        // status, so give it a moment.
+        let mut ready = json!([]);
+        for _ in 0..50 {
+            ready = admin
+                .query(
+                    r#"{ notifications(where: { actionType: { eq: "imported" } }) { edges { node { title message notificationType } } } }"#,
+                    json!({}),
+                )
+                .await["notifications"]["edges"]
+                .clone();
+            if ready.as_array().is_some_and(|rows| !rows.is_empty()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(ready.as_array().map(Vec::len), Some(1), "{ready}");
+        let ready = &ready[0]["node"];
+        assert_eq!(ready["notificationType"], "SUCCESS");
+        assert!(
+            ready["title"]
+                .as_str()
+                .unwrap()
+                .starts_with("2 files from "),
+            "{ready}"
+        );
+        assert!(
+            ready["message"].as_str().unwrap().contains("S01E02"),
+            "{ready}"
+        );
+
         app.shutdown().await;
         indexer.shutdown().await;
     });
