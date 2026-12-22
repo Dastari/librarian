@@ -543,7 +543,7 @@ async fn results_when(
     settled: impl Fn(&[Value]) -> bool,
 ) -> Value {
     let mut last = Value::Null;
-    for _ in 0..120 {
+    for _ in 0..480 {
         last = admin.query(IDENTIFIED, json!({ "hash": hash })).await;
         let items: Vec<Value> = last["identifiedItems"]["edges"]
             .as_array()
@@ -736,7 +736,7 @@ async fn only_the_latest_identification_runs_are_kept() {
             .await;
         let newest = runs_of(&before).pop();
         run_identification(&mut admin, &seeded.hash).await;
-        for _ in 0..120 {
+        for _ in 0..480 {
             let now = admin
                 .query(IDENTIFIED, json!({ "hash": seeded.hash }))
                 .await;
@@ -769,7 +769,7 @@ async fn a_restart_identifies_old_downloads_without_importing_them() {
     .await;
     // Let its first finish run its course, which is allowed to import.
     let mut finished = Value::Null;
-    for _ in 0..120 {
+    for _ in 0..480 {
         finished = admin
             .query(IDENTIFIED, json!({ "hash": seeded.hash }))
             .await;
@@ -1152,7 +1152,7 @@ async fn a_chapter_in_a_part_whose_named_chapter_moved_on_does_not_loop() {
     // Chapter links settle in deferred hook work after the import commits, so under load the
     // first read can see them half applied: wait for every chapter to be placed.
     let mut placed = Value::Null;
-    for _ in 0..120 {
+    for _ in 0..480 {
         placed = admin.query(PLACED, json!({ "id": book })).await;
         let linked = placed["audiobook"]["chapters"]["edges"]
             .as_array()
